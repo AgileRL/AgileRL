@@ -17,7 +17,6 @@ CLIENT_VERSION_HEADER = "X-Arena-Client-Version"
 CLIENT_UPDATE_HEADER = "X-Arena-Client-Update"
 UPGRADE_REQUIRED_ERROR = "client_upgrade_required"
 UPGRADE_COMMAND = "pip install -U agilerl"
-SNOWFLAKE_UPGRADE_COMMAND = 'pip install -U "agilerl[snowflake]"'
 
 
 def is_upgrade_required(status_code: int, raw: str) -> bool:

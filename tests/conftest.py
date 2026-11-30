@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import sys
@@ -16,27 +15,9 @@ from typing import Any
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# Snowflake puts each procedure IMPORTS file on the path, so app_code modules
-# import each other by bare name.
-sys.path.insert(
-    0, str(Path(__file__).resolve().parents[1] / "snowflake_app" / "app_code")
-)
 
 from agilerl.auth import ArenaOAuth2
 from agilerl.models import model_info
-
-# The Native App modules import Snowpark, which only the snowflake extra installs.
-if (
-    importlib.util.find_spec("snowflake") is None
-    or importlib.util.find_spec("snowflake.snowpark") is None
-):
-    collect_ignore = [
-        "test_snowflake_app_billing.py",
-        "test_snowflake_app_config.py",
-        "test_snowflake_app_keys.py",
-        "test_snowflake_app_manifest.py",
-        "test_snowflake_app_runs.py",
-    ]
 
 
 @pytest.fixture(autouse=True)

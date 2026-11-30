@@ -12,7 +12,6 @@ import pytest
 
 from agilerl.client_version import (
     CLIENT_UPDATE_HEADER,
-    SNOWFLAKE_UPGRADE_COMMAND,
     announce_update,
     print_update_notice,
     upgrade_required_message,
@@ -50,16 +49,12 @@ class TestPrintUpdateNotice:
             "Run: pip install -U agilerl\n"
         )
 
-    def test_the_snowflake_command_is_shown_when_given(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_a_given_command_is_shown(self, capsys: pytest.CaptureFixture[str]) -> None:
         response = httpx.Response(200, headers={CLIENT_UPDATE_HEADER: "9.9.9"})
 
-        print_update_notice(response, SNOWFLAKE_UPGRADE_COMMAND)
+        print_update_notice(response, "uv tool upgrade agilerl")
 
-        assert capsys.readouterr().err.endswith(
-            'Run: pip install -U "agilerl[snowflake]"\n'
-        )
+        assert capsys.readouterr().err.endswith("Run: uv tool upgrade agilerl\n")
 
     @pytest.mark.parametrize("headers", [{}, {CLIENT_UPDATE_HEADER: " "}])
     def test_no_newer_release_prints_nothing(

@@ -41,24 +41,10 @@ Documentation = "https://docs.arena.agilerl.com/"
 Repository = "https://github.com/AgileRL/AgileRL"
 Issues = "https://github.com/AgileRL/AgileRL/issues"
 
-[project.optional-dependencies]
-# Snowpark requires protobuf<6.34 and vLLM 0.32 pins protobuf==7.36.1 on s390x.
-snowflake = [
-    "snowflake-connector-python>=4.8,<4.9; platform_machine != 's390x'",
-    "snowflake-snowpark-python; platform_machine != 's390x'",
-]
-# Model Registry calls and the parquet export run inside the Snowflake job.
-snowflake-job = [
-    "agilerl[snowflake]; platform_machine != 's390x'",
-    "pyarrow; platform_machine != 's390x'",
-    "snowflake-ml-python>=2.8.0; platform_machine != 's390x'",
-]
-
 [project.scripts]
 arena = "agilerl.cli:main"
 
 [dependency-groups]
-# test_snowflake_publish_job builds a tiny transformers model with torch.
 dev = [
     "jsonschema>=4",
     # test_reward_check runs reward files that import numpy.
@@ -68,8 +54,6 @@ dev = [
     "pytest-env>=1.2.0",
     "pytest-timeout>=2.3.1",
     "pytest-xdist>=3.5",
-    "torch>=2.13.0",
-    "transformers>=5.16.1",
 ]
 
 [tool.uv.workspace]
@@ -177,9 +161,6 @@ allow-star-arg-any = true
 "scripts/*.py" = ["ALL"]
 ".github/**" = [
     "INP001",        # standalone CI scripts, not a package
-]
-"snowflake_app/**" = [
-    "S608",          # SQL values pass through setup_sql.string_literal
 ]
 "scripts/**" = [
     "INP001",        # standalone scripts, not a package

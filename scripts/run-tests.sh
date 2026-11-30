@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run pytest on tests/ and snowflake_app/tests/, or on the paths given.
+# Run pytest on tests/, or on the paths given.
 # Usage: run-tests.sh [no-parallel] [cov] [junit] [pytest args or test paths...]
 set -euo pipefail
 
@@ -14,15 +14,13 @@ for arg in "$@"; do
     no-parallel) flags+=("-o" "addopts=") ;;
     cov) flags+=("--cov=agilerl" "--cov-report=term-missing") ;;
     junit) flags+=("--junitxml=junit.xml") ;;
-    tests | tests/* | snowflake_app/tests | snowflake_app/tests/*) targets+=("$arg") ;;
+    tests | tests/*) targets+=("$arg") ;;
     *) pytest_args+=("$arg") ;;
   esac
 done
 
 if ((${#targets[@]} == 0)); then
-  targets=(tests snowflake_app/tests)
+  targets=(tests)
 fi
 
-# Native App tests import snowflake_app from this directory.
-PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
-  uv run python -m pytest "${targets[@]}" ${pytest_args[@]+"${pytest_args[@]}"} "${flags[@]}"
+uv run python -m pytest "${targets[@]}" ${pytest_args[@]+"${pytest_args[@]}"} "${flags[@]}"

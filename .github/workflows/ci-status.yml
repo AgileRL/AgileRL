@@ -7,7 +7,6 @@ on:
         paths:
             - agilerl/**
             - tests/**
-            - snowflake_app/**
             - .github/workflows/**
             - pyproject.toml
             - uv.lock

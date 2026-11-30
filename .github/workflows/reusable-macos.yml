@@ -10,9 +10,6 @@ permissions:
 jobs:
     tests:
         runs-on: macos-26
-        env:
-            # Native App tests import snowflake_app from the repository root.
-            PYTHONPATH: ${{ github.workspace }}
         steps:
             - uses: actions/checkout@v5
             - uses: astral-sh/setup-uv@v7
@@ -20,9 +17,9 @@ jobs:
                   enable-cache: true
                   python-version: '3.13'
             - name: Install dependencies
-              run: uv sync --locked --group dev --extra snowflake-job
+              run: uv sync --locked --group dev
             - name: Run tests
-              run: uv run --no-sync python -m pytest tests snowflake_app/tests --import-mode=importlib --junitxml=junit-macos.xml
+              run: uv run --no-sync python -m pytest tests --import-mode=importlib --junitxml=junit-macos.xml
             - name: Upload junit
               if: always()
               uses: actions/upload-artifact@v4
