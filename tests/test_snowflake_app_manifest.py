@@ -520,6 +520,17 @@ class TestSetupScriptObjects:
         ]
         assert SETUP_SQL.index("ALTER TABLE app_state.usage_items") > create
 
+    def test_metrics_step_column_is_added_on_upgrade(self) -> None:
+        create = SETUP_SQL.index("CREATE TABLE IF NOT EXISTS app_state.arena_metrics")
+
+        added = re.findall(
+            r"ALTER TABLE app_state\.arena_metrics ADD COLUMN IF NOT EXISTS (\w+) (\w+);",
+            SETUP_SQL,
+        )
+
+        assert added == [("STEP", "NUMBER")]
+        assert SETUP_SQL.index("ALTER TABLE app_state.arena_metrics") > create
+
     def test_arena_procedures_get_the_app_integration_after_they_are_created(
         self,
     ) -> None:

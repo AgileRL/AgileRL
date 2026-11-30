@@ -74,7 +74,7 @@ class MetricsPublisher:
         if len(complete) == self.published_bytes:
             return True
         copy = self.scratch / "metrics.jsonl"
-        copy.write_bytes(complete)
+        copy.write_bytes(with_steps(complete))
         published = upload_with_retries(
             partial(self._merge, copy), final, self.sleep, self.retry_on
         )
@@ -304,6 +304,29 @@ def manifest_columns(path: Path) -> dict[str, str] | None:
     return dict(environment.columns)
 
 
+def with_steps(lines: bytes) -> bytes:
+    """Add each metrics row's training step as ``step``.
+
+    The step is the row's ``agent_<n>/steps`` value, or ``agent_<n>/eval_step``
+    on a held-out eval row. A row holds one agent's report, and rows with
+    neither, such as hyperparameters, get ``null``.
+
+    :param lines: Complete JSONL lines from the trainer's metrics file.
+    :return: The lines, each with a top-level ``step``.
+    """
+    rows = []
+    for line in lines.splitlines():
+        row = json.loads(line)
+        steps = [
+            value
+            for name, value in row["metrics"].items()
+            if name.endswith(("/steps", "/eval_step"))
+        ]
+        row["step"] = max(steps) if steps else None
+        rows.append(json.dumps(row) + "\n")
+    return "".join(rows).encode("utf-8")
+
+
 def metrics_merge_sql(run_id: str, metrics_table: str, runs_stage: str) -> str:
     """MERGE new JSONL rows into the metrics table on ``(RUN_ID, SEQ)``.
 
@@ -322,12 +345,13 @@ def metrics_merge_sql(run_id: str, metrics_table: str, runs_stage: str) -> str:
         f"'{run_id}' AS RUN_ID, "
         "$1:seq::NUMBER AS SEQ, "
         "$1:time::TIMESTAMP_TZ AS TIME, "
-        "$1:metrics AS METRICS "
+        "$1:metrics AS METRICS, "
+        "$1:step::NUMBER AS STEP "
         f"FROM {stage}/metrics.jsonl (FILE_FORMAT => '{file_format}')"
         ") AS s "
         "ON t.RUN_ID = s.RUN_ID AND t.SEQ = s.SEQ "
-        "WHEN NOT MATCHED THEN INSERT (RUN_ID, SEQ, TIME, METRICS) "
-        "VALUES (s.RUN_ID, s.SEQ, s.TIME, s.METRICS)"
+        "WHEN NOT MATCHED THEN INSERT (RUN_ID, SEQ, TIME, METRICS, STEP) "
+        "VALUES (s.RUN_ID, s.SEQ, s.TIME, s.METRICS, s.STEP)"
     )
 
 

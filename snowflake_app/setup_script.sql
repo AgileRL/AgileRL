@@ -149,6 +149,8 @@ CREATE TABLE IF NOT EXISTS app_state.arena_metrics (
   TIME TIMESTAMP_TZ,
   METRICS VARIANT
 );
+-- Training step of each row; NULL for rows without one and rows from earlier versions.
+ALTER TABLE app_state.arena_metrics ADD COLUMN IF NOT EXISTS STEP NUMBER;
 
 -- Runs and deployments app_code.reconcile_usage bills until each settles.
 CREATE TABLE IF NOT EXISTS app_state.usage_items (

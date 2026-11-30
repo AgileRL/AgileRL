@@ -215,7 +215,7 @@ SELECT arena_app.app_state.math_agent_v1!__CALL__(
 
 | Table | Role | Contents |
 |---|---|---|
-| `app_state.arena_metrics` | `app_user` | Training metrics for each run. |
+| `app_state.arena_metrics` | `app_user` | Training metrics for each run: `step` is the training step a row reports (NULL on rows that report no step), `metrics` its values. |
 | `app_state.usage_items` | `app_admin` | Runs and served models the app bills. `unbilled_reason` says why a run was not charged. |
 | `app_state.billed_hours` | `app_admin` | One row per billed usage hour. |
 | `app_state.served_models` | `app_admin` | What each inference service serves. |
@@ -283,7 +283,7 @@ Reinforcement learning (GRPO, CISPO) needs at least 2 GPUs: one trains while ano
 CALL arena_app.app_code.status('<run_id>');
 CALL arena_app.app_code.logs('<run_id>');
 
-SELECT seq, time, metrics
+SELECT step, time, metrics
 FROM arena_app.app_state.arena_metrics
 WHERE run_id = '<run_id>'
 ORDER BY seq;

@@ -32,12 +32,17 @@ from agilerl.snowflake.job_entry import (
     source_from_document,
     trainer_command,
     trainer_env,
+    with_steps,
 )
 from agilerl.snowflake.source import QuerySource, TableSource
 
 RUN_ID = "arena-20261109163457-abc123"
 JOB_ID = str(job_id_from_run_id(RUN_ID))
 RETRY_ON = (OSError,)
+ROW_1 = '{"seq": 1, "metrics": {"agent_0/steps": 1, "agent_0/loss": 0.5}}\n'
+ROW_2 = '{"seq": 2, "metrics": {"agent_0/lr": 0.1}}\n'
+PUT_1 = b'{"seq": 1, "metrics": {"agent_0/steps": 1, "agent_0/loss": 0.5}, "step": 1}\n'
+PUT_2 = b'{"seq": 2, "metrics": {"agent_0/lr": 0.1}, "step": null}\n'
 NETWORK = {
     "pretrained_model_name_or_path": "Qwen/Qwen3.5-0.8B",
     "max_context_length": 128,
@@ -274,7 +279,7 @@ class TestMetricsPublisherPublish:
         # Arrange
         session = Session()
         publisher = self._publisher(tmp_path, session)
-        publisher.metrics_path.write_bytes(b'{"seq": 1}\n{"seq": 2')
+        publisher.metrics_path.write_text(ROW_1 + '{"seq": 2', encoding="utf-8")
 
         # Act
         result = publisher.publish(final=False)
@@ -285,7 +290,7 @@ class TestMetricsPublisherPublish:
             {
                 "stage": f"@ARENA.TRAINING.RUNS/{RUN_ID}",
                 "name": "metrics.jsonl",
-                "data": b'{"seq": 1}\n',
+                "data": PUT_1,
             }
         ]
         assert "ON t.RUN_ID = s.RUN_ID AND t.SEQ = s.SEQ" in session.statements[0]
@@ -294,17 +299,17 @@ class TestMetricsPublisherPublish:
     def test_unchanged_lines_are_not_merged_again(self, tmp_path: Path) -> None:
         session = Session()
         publisher = self._publisher(tmp_path, session)
-        publisher.metrics_path.write_bytes(b'{"seq": 1}\n')
+        publisher.metrics_path.write_text(ROW_1, encoding="utf-8")
         publisher.publish(final=False)
-        publisher.metrics_path.write_bytes(b'{"seq": 1}\n{"se')
+        publisher.metrics_path.write_text(ROW_1 + '{"se', encoding="utf-8")
 
         publisher.publish(final=False)
-        publisher.metrics_path.write_bytes(b'{"seq": 1}\n{"seq": 2}\n')
+        publisher.metrics_path.write_text(ROW_1 + ROW_2, encoding="utf-8")
         publisher.publish(final=True)
 
         assert [item["data"] for item in session.puts] == [
-            b'{"seq": 1}\n',
-            b'{"seq": 1}\n{"seq": 2}\n',
+            PUT_1,
+            PUT_1 + PUT_2,
         ]
         assert len(session.statements) == 2
         assert session.closed == 2
@@ -329,9 +334,9 @@ class TestMetricsPublisherPublish:
         )
 
         # Act
-        publisher.metrics_path.write_bytes(b'{"seq": 1}\n')
+        publisher.metrics_path.write_text(ROW_1, encoding="utf-8")
         publisher.publish(final=False)
-        publisher.metrics_path.write_bytes(b'{"seq": 1}\n{"seq": 2}\n')
+        publisher.metrics_path.write_text(ROW_1 + ROW_2, encoding="utf-8")
         publisher.publish(final=True)
 
         # Assert
@@ -348,7 +353,7 @@ class TestMetricsPublisherPublish:
     def test_transient_failure_is_retried(self, tmp_path: Path) -> None:
         session = Session(failures=2)
         publisher = self._publisher(tmp_path, session)
-        publisher.metrics_path.write_text('{"seq": 1}\n', encoding="utf-8")
+        publisher.metrics_path.write_text(ROW_1, encoding="utf-8")
 
         assert publisher.publish(final=False) is True
         assert len(session.puts) == 1
@@ -356,7 +361,7 @@ class TestMetricsPublisherPublish:
     def test_non_final_failure_waits_for_the_next_pass(self, tmp_path: Path) -> None:
         session = Session(failures=3)
         publisher = self._publisher(tmp_path, session)
-        publisher.metrics_path.write_text('{"seq": 1}\n', encoding="utf-8")
+        publisher.metrics_path.write_text(ROW_1, encoding="utf-8")
 
         assert publisher.publish(final=False) is False
         assert publisher.publish(final=False) is True
@@ -364,13 +369,39 @@ class TestMetricsPublisherPublish:
 
     def test_final_failure_raises(self, tmp_path: Path) -> None:
         publisher = self._publisher(tmp_path, Session(failures=99))
-        publisher.metrics_path.write_text('{"seq": 1}\n', encoding="utf-8")
+        publisher.metrics_path.write_text(ROW_1, encoding="utf-8")
 
         with pytest.raises(OSError, match="stage unavailable"):
             publisher.publish(final=True)
 
 
+class TestWithSteps:
+    def test_adds_the_agent_step_count_as_step(self) -> None:
+        assert with_steps((ROW_1 + ROW_2).encode()) == PUT_1 + PUT_2
+
+    def test_eval_rows_take_their_eval_step(self) -> None:
+        line = b'{"seq": 4, "metrics": {"agent_0/eval_step": 20.0, "agent_0/eval_score": 0.7}}\n'
+
+        assert json.loads(with_steps(line))["step"] == 20.0
+
+    def test_null_metrics_stay_null(self) -> None:
+        line = b'{"seq": 3, "metrics": {"agent_1/steps": 4, "agent_1/kl": null}}\n'
+
+        assert json.loads(with_steps(line)) == {
+            "seq": 3,
+            "metrics": {"agent_1/steps": 4, "agent_1/kl": None},
+            "step": 4,
+        }
+
+
 class TestMetricsMergeSql:
+    def test_inserts_the_step_column(self) -> None:
+        sql = metrics_merge_sql(RUN_ID, "ARENA_METRICS", "@ARENA.TRAINING.RUNS")
+
+        assert "$1:step::NUMBER AS STEP" in sql
+        assert "INSERT (RUN_ID, SEQ, TIME, METRICS, STEP)" in sql
+        assert "VALUES (s.RUN_ID, s.SEQ, s.TIME, s.METRICS, s.STEP)" in sql
+
     def test_bare_table_uses_arena_json_format(self) -> None:
         assert metrics_file_format("ARENA_METRICS") == "ARENA_JSON"
         sql = metrics_merge_sql(RUN_ID, "ARENA_METRICS", "@ARENA.TRAINING.RUNS")
@@ -452,7 +483,7 @@ class TestRunJob:
                 {"PROMPT": "two", "RESPONSE": "b"},
             ]
         )
-        (tmp_path / "metrics.jsonl").write_text('{"seq": 1}\n', encoding="utf-8")
+        (tmp_path / "metrics.jsonl").write_text(ROW_1, encoding="utf-8")
 
         # Act
         code = run_job(
@@ -545,7 +576,7 @@ class TestRunJob:
                 raise ValueError(msg)
 
         monkeypatch.setattr(job_entry.subprocess, "Popen", Running)
-        (tmp_path / "metrics.jsonl").write_text('{"seq": 1}\n', encoding="utf-8")
+        (tmp_path / "metrics.jsonl").write_text(ROW_1, encoding="utf-8")
 
         # Act
         with pytest.raises(ValueError, match="metrics table missing"):
