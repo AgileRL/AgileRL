@@ -2873,6 +2873,45 @@ class TestAwsProviderMethods:
                 run=run,
             )
 
+    def test_cluster_outputs_uses_the_resolved_executable(self, tmp_path: Path) -> None:
+        argv_seen: list[str] = []
+
+        def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            argv_seen.extend(argv)
+            (tmp_path / "kubeconfig").write_text("apiVersion: v1\n", encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        def fail_which(_name: str) -> None:
+            msg = "the AWS CLI must not be resolved twice"
+            raise AssertionError(msg)
+
+        with (
+            patch(
+                "agilerl.byoc.provisioning.providers.aws.provider.resolve_aws_executable",
+                return_value="/usr/bin/aws",
+            ),
+            patch(
+                "agilerl.byoc.provisioning.providers.aws.kubeconfig.shutil.which",
+                side_effect=fail_which,
+            ),
+        ):
+            AWS.cluster_outputs(
+                {
+                    "cluster_name": "eks-byoc",
+                    "context": "ctx",
+                    "cluster_id": "id",
+                    "region": "eu-west-1",
+                    "cluster_endpoint": "https://example",
+                    "storage_access_key_id": "AKIA",
+                    "storage_secret_access_key": "secret",
+                    "worker_node_group_ids": {},
+                },
+                tmp_path,
+                run=run,
+            )
+
+        assert argv_seen[0] == "/usr/bin/aws"
+
     def test_cluster_outputs_nonzero_exit(self, tmp_path: Path) -> None:
         def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(argv, 1, "", "denied")

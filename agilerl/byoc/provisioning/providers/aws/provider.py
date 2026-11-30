@@ -326,13 +326,15 @@ class AwsProvider:
         if not isinstance(cluster_name, str) or not isinstance(region, str):
             msg = "Terraform outputs cluster_name and region must be strings."
             raise click.ClickException(msg)
-        if resolve_aws_executable() is None:
+        executable = resolve_aws_executable()
+        if executable is None:
             msg = "AWS CLI not found. Install it and add aws to PATH."
             raise click.ClickException(msg)
         argv = build_eks_kubeconfig_argv(
             cluster_name=cluster_name,
             region=region,
             kubeconfig_path=kubeconfig_path,
+            executable=executable,
         )
         try:
             result = run(argv, check=False, text=True)
