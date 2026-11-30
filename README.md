@@ -17,8 +17,8 @@ Bring your own data and tasks. Upload your own datasets, or recorded conversatio
 It's fast, too: in our [benchmarks](https://agilerl.com/blog/arena-finishes-awm-in-11-hours), Arena trains faster than the leading open-source RL libraries.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AgileRL/AgileRL/main/.github/images/awm-scatter-cost-dark.png">
-  <img src="https://raw.githubusercontent.com/AgileRL/AgileRL/main/.github/images/awm-scatter-cost.png" alt="Held-out eval accuracy against GPU cost on the AWM benchmark: Arena reaches 42.2 for about $1,100; Prime-RL 33.9, Miles 23.7, TRL 21.9, ART 17.5 and verl 16.6 each cost $3,100 or more." width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AgileRL/AgileRL/main/.github/images/awm-scatter-hours-dark.png">
+  <img src="https://raw.githubusercontent.com/AgileRL/AgileRL/main/.github/images/awm-scatter-hours.png" alt="Held-out eval accuracy against training hours on the AWM benchmark: Arena reaches 42.2 in about 12 hours; Prime-RL 33.9, Miles 23.7 and ART 17.5 were stopped after 48 hours, TRL 21.9 and verl 16.6 took over 30." width="100%">
 </picture>
 
 ## What the CLI gives you
