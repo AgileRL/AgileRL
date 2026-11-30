@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import lazy_loader as lazy
 
 from agilerl import _framework_guard
-from agilerl.models import AgentType
+from agilerl.models import AgentType, __version__
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -38,4 +38,11 @@ def __getattr__(name: str) -> object:
     return lazy_getattr(name)
 
 
-__all__ = ["Agent", "AgentType", "ArenaClient", "console", "error_console"]
+__all__ = [
+    "Agent",
+    "AgentType",
+    "ArenaClient",
+    "__version__",
+    "console",
+    "error_console",
+]

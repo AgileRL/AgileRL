@@ -11,6 +11,9 @@ import pytest
 import agilerl
 from agilerl import _framework_guard
 
+PIN_HINT = r'\.venv-agilerl2/bin/pip install "agilerl<3"'
+RENAME_HINT = r"agilerl\.arena was renamed"
+
 
 class TestIsFrameworkModule:
     @pytest.mark.parametrize(
@@ -65,15 +68,21 @@ class TestAgilerlArenaImports:
 
     @pytest.mark.parametrize(
         "statement",
-        ["import agilerl.arena", "from agilerl.arena import ArenaClient"],
+        [
+            "import agilerl.arena",
+            "import agilerl.arena.client",
+            "from agilerl.arena import ArenaClient",
+            "from agilerl.arena.client import ArenaClient",
+        ],
     )
     def test_1x_import_names_the_rename(self, statement):
         with pytest.raises(ModuleNotFoundError) as raised:
             exec(statement, {})
 
         message = str(raised.value)
-        assert "The SDK is now the agilerl package (formerly agilerl-arena)" in message
-        assert "import 'agilerl' instead of 'agilerl.arena'" in message
+        assert "agilerl.arena was renamed" in message
+        assert "drop '.arena' from the import" in message
+        assert "agilerl.arena.client -> agilerl.client" in message
         assert "from agilerl import ArenaClient" in message
         assert "agilerl<3" not in message
 
@@ -83,7 +92,7 @@ class TestFrameworkImportGuard:
         "name", ["agilerl.algorithms", "agilerl.algorithms.ppo", "agilerl.utils.utils"]
     )
     def test_2x_import_names_the_framework_pin(self, name):
-        with pytest.raises(ModuleNotFoundError, match=r"pip install 'agilerl<3'"):
+        with pytest.raises(ModuleNotFoundError, match=PIN_HINT):
             importlib.import_module(name)
 
     def test_2x_from_import_names_the_framework_pin(self):
@@ -95,8 +104,16 @@ class TestFrameworkImportGuard:
     def test_pin_advice_restores_the_arena_command_in_place(self):
         message = _framework_guard.pin_message("No module named 'agilerl.algorithms'")
 
+        python = sys.executable
         assert "python -m venv .venv-agilerl2" in message
-        assert "pip install --force-reinstall --no-deps 'agilerl-arena<2'" in message
+        assert (
+            f'{python} -m pip install --force-reinstall --no-deps "agilerl-arena<2"'
+            in message
+        )
+        assert (
+            f'uv pip install --python {python} --reinstall --no-deps "agilerl-arena<2"'
+            in message
+        )
 
     @pytest.mark.parametrize(
         "name", ["agilerl.cli", "agilerl.utils", "agilerl.models.env", "agilerl.typing"]
@@ -120,7 +137,7 @@ class TestFrameworkImportGuard:
         ],
     )
     def test_2x_name_from_import_names_the_framework_pin(self, statement):
-        with pytest.raises(ModuleNotFoundError, match=r"pip install 'agilerl<3'"):
+        with pytest.raises(ModuleNotFoundError, match=PIN_HINT):
             exec(statement, {})
 
     @pytest.mark.parametrize("name", ["training", "algorithms"])
@@ -206,12 +223,12 @@ class TestFrameworkImportGuard:
         try:
             with pytest.raises(
                 ModuleNotFoundError,
-                match=r"import 'agilerl' instead of 'agilerl\.arena'",
+                match=RENAME_HINT,
             ):
                 importlib.import_module("agilerl.arena")
             with pytest.raises(
                 ModuleNotFoundError,
-                match=r"import 'agilerl' instead of 'agilerl\.arena'",
+                match=RENAME_HINT,
             ):
                 importlib.import_module("agilerl.arena.client")
             assert "agilerl.arena.client" not in sys.modules
@@ -230,7 +247,7 @@ class TestFrameworkImportGuard:
         try:
             with pytest.raises(
                 ModuleNotFoundError,
-                match=r"import 'agilerl' instead of 'agilerl\.arena'",
+                match=RENAME_HINT,
             ):
                 importlib.import_module("agilerl.arena")
         finally:
@@ -253,7 +270,7 @@ class TestFrameworkImportGuard:
         try:
             with pytest.raises(
                 ModuleNotFoundError,
-                match=r"import 'agilerl' instead of 'agilerl\.arena'",
+                match=RENAME_HINT,
             ):
                 importlib.import_module("agilerl.arena.client")
             assert "agilerl.arena.client" not in sys.modules

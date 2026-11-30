@@ -32,10 +32,12 @@ It's fast, too: in our [benchmarks](https://agilerl.com/blog/arena-finishes-awm-
 ## Install
 
 ```bash
-pip install agilerl
+uv tool install agilerl
 ```
 
-`agilerl` supports Python 3.10 to 3.13. To train inside your own Snowflake account, use the Arena Native App from the Snowflake Marketplace.
+This installs the `arena` command in its own environment. To use the Python SDK (`from agilerl import ArenaClient`) in a project, run `uv add agilerl` instead. `pip install agilerl` also works.
+
+`agilerl` supports Python 3.10 to 3.14. To train inside your own Snowflake account, use the Arena Native App from the Snowflake Marketplace.
 
 ## Quickstart
 
@@ -54,14 +56,25 @@ The [Arena CLI guide](https://docs.arena.agilerl.com/cli) covers every command, 
 
 ## Migrating from `agilerl-arena`
 
-If you were using `agilerl-arena`, uninstall it first, then install `agilerl`:
+Uninstall `agilerl-arena` the way you installed it, then install `agilerl`. Both packages ship the `arena` command, so uninstalling `agilerl-arena` removes it.
+
+If you installed it with pip:
 
 ```bash
 pip uninstall -y agilerl-arena
 pip install -U --force-reinstall agilerl
 ```
 
-Both packages ship the `arena` command, so uninstalling `agilerl-arena` removes it. `--force-reinstall` puts it back even when `agilerl` is already installed, for example after the CLI upgraded itself.
+`--force-reinstall` puts the `arena` command back even when `agilerl` is already installed, for example after the CLI upgraded itself.
+
+If you installed it as a uv tool:
+
+```bash
+uv tool uninstall agilerl-arena
+uv tool install agilerl
+```
+
+If `uv tool install` says `arena` already exists, for example from a pip install, add `--force`.
 
 Then change your imports from `agilerl.arena.*` to `agilerl.*`, for example `from agilerl import ArenaClient`.
 
@@ -74,11 +87,15 @@ python -m venv .venv-agilerl2
 .venv-agilerl2/bin/pip install 'agilerl<3'
 ```
 
+With uv: `uv venv .venv-agilerl2 && uv pip install --python .venv-agilerl2 'agilerl<3'`.
+
 To downgrade an environment that already has `agilerl` 3, reinstall `agilerl-arena` 1.x afterwards. Both it and `agilerl` 3 ship the `arena` command, and removing `agilerl` 3 deletes it:
 
 ```bash
-pip install 'agilerl<3' && pip install --force-reinstall --no-deps 'agilerl-arena<2'
+python -m pip install 'agilerl<3' && python -m pip install --force-reinstall --no-deps 'agilerl-arena<2'
 ```
+
+Run it with that environment's `python`. With uv, name the environment: `uv pip install --python .venv 'agilerl<3' && uv pip install --python .venv --reinstall --no-deps 'agilerl-arena<2'`.
 
 The 2.x releases are in the [PyPI release history](https://pypi.org/project/agilerl/#history), and their source is under the `v2.*` [tags on GitHub](https://github.com/AgileRL/AgileRL/tags).
 

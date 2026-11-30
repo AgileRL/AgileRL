@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import httpx
 import pytest
 
+from agilerl import install_commands
 from agilerl.client_version import (
     CLIENT_UPDATE_HEADER,
     announce_update,
@@ -46,13 +48,27 @@ class TestPrintUpdateNotice:
         assert captured.out == ""
         assert captured.err == (
             f"agilerl 9.9.9 is available (you have {__version__}). "
-            "Run: pip install -U agilerl\n"
+            f"Run: {sys.executable} -m pip install -U agilerl\n"
         )
 
-    def test_a_given_command_is_shown(self, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_a_given_requirement_is_shown(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         response = httpx.Response(200, headers={CLIENT_UPDATE_HEADER: "9.9.9"})
 
-        print_update_notice(response, "uv tool upgrade agilerl")
+        print_update_notice(response, "agilerl[dev]")
+
+        assert capsys.readouterr().err.endswith(
+            f'Run: {sys.executable} -m pip install -U "agilerl[dev]"\n'
+        )
+
+    def test_a_uv_tool_install_is_told_to_upgrade_the_tool(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(install_commands, "install_method", lambda: "uv tool")
+        response = httpx.Response(200, headers={CLIENT_UPDATE_HEADER: "9.9.9"})
+
+        print_update_notice(response)
 
         assert capsys.readouterr().err.endswith("Run: uv tool upgrade agilerl\n")
 

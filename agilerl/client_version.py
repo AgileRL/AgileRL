@@ -11,12 +11,12 @@ from functools import cache
 import httpx
 
 from agilerl.exceptions import ArenaAPIError
+from agilerl.install_commands import DISTRIBUTION, upgrade_hint
 from agilerl.models import __version__
 
 CLIENT_VERSION_HEADER = "X-Arena-Client-Version"
 CLIENT_UPDATE_HEADER = "X-Arena-Client-Update"
 UPGRADE_REQUIRED_ERROR = "client_upgrade_required"
-UPGRADE_COMMAND = "pip install -U agilerl"
 
 
 def is_upgrade_required(status_code: int, raw: str) -> bool:
@@ -42,26 +42,27 @@ def upgrade_required_message(raw: str) -> str:
 
 
 def print_update_notice(
-    response: httpx.Response, command: str = UPGRADE_COMMAND
+    response: httpx.Response, requirement: str = DISTRIBUTION
 ) -> None:
     """Print one stderr line when Arena names a newer release. Fits an httpx response hook.
 
     :param response: Arena response.
-    :param command: Upgrade command shown to the user.
+    :param requirement: What to upgrade, ``agilerl`` with any extras.
     """
     latest = response.headers.get(CLIENT_UPDATE_HEADER, "").strip()
     if latest:
-        announce_update(latest, command)
+        announce_update(latest, requirement)
 
 
 @cache
-def announce_update(latest: str, command: str) -> None:
+def announce_update(latest: str, requirement: str) -> None:
     """Print the newer-release line. Cached, so it prints once per process.
 
     :param latest: Newest agilerl release.
-    :param command: Upgrade command shown to the user.
+    :param requirement: What to upgrade, ``agilerl`` with any extras.
     """
     print(
-        f"agilerl {latest} is available (you have {__version__}). Run: {command}",
+        f"agilerl {latest} is available (you have {__version__}). "
+        f"Run: {upgrade_hint(requirement)}",
         file=sys.stderr,
     )

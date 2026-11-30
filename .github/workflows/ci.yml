@@ -43,7 +43,8 @@ jobs:
     linux:
         uses: ./.github/workflows/reusable-linux.yml
         with:
-            pythons: ${{ (inputs.scope == 'affected' || github.event_name == 'pull_request') && '["3.13"]' || '["3.10", "3.11", "3.12", "3.13"]' }}
+            pythons: ${{ (inputs.scope == 'affected' || github.event_name == 'pull_request') && '["3.13"]' || '["3.10", "3.11", "3.12", "3.13", "3.14"]'
+                }}
     macos:
         if: inputs.scope == 'full' || github.event_name == 'schedule'
         uses: ./.github/workflows/reusable-macos.yml

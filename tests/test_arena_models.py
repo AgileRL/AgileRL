@@ -10,7 +10,7 @@ import inspect
 import logging
 import pkgutil
 import warnings
-from importlib.metadata import PackageNotFoundError
+from importlib.metadata import PackageNotFoundError, version
 from io import StringIO
 from unittest.mock import patch
 
@@ -18,6 +18,7 @@ import pytest
 import yaml
 from pydantic import BaseModel, ValidationError
 
+import agilerl
 from agilerl.models import (
     MANIFEST_REGISTRY,
     CheckpointExportSpec,
@@ -1295,6 +1296,9 @@ class TestPackageVersionFallback:
             importlib.reload(models)
             assert models.__version__ == "0+unknown"
         importlib.reload(models)
+
+    def test_agilerl_exports_the_distribution_version(self) -> None:
+        assert agilerl.__version__ == version("agilerl")
 
 
 class TestTrainingSpec:

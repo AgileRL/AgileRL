@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -4167,7 +4168,7 @@ class TestArenaClientVersionSignals:
         # Assert
         assert capsys.readouterr().err == (
             f"agilerl 9.9.9 is available (you have {__version__}). "
-            "Run: pip install -U agilerl\n"
+            f"Run: {sys.executable} -m pip install -U agilerl\n"
         )
 
 

@@ -16,6 +16,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from agilerl import install_commands
 from agilerl.auth import ArenaOAuth2
 from agilerl.models import model_info
 
@@ -78,6 +79,13 @@ def _restore_arena_url_overrides() -> Generator[None, None, None]:
         ArenaOAuth2.KEYCLOAK_URL,
         ArenaOAuth2._KEYCLOAK_URL_OVERRIDE,
     ) = saved
+
+
+@pytest.fixture(autouse=True)
+def install_method(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Upgrade commands as for a pip install, whatever installed the test environment."""
+    monkeypatch.setattr(install_commands, "install_method", lambda: "pip")
+    return "pip"
 
 
 @pytest.fixture(autouse=True)

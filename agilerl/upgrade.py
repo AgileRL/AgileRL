@@ -14,7 +14,8 @@ from importlib import metadata
 import click
 from packaging.requirements import Requirement
 
-DISTRIBUTION = "agilerl"
+from agilerl.install_commands import DISTRIBUTION, command_text, upgrade_command
+
 CLI_MODULE = "agilerl.cli"
 AUTO_UPGRADE_ENV = "ARENA_AUTO_UPGRADE"
 UPGRADE_RETRIED_ENV = "ARENA_UPGRADE_RETRIED"
@@ -24,12 +25,13 @@ def offer_upgrade(description: str) -> None:
     """Offer to upgrade agilerl, then re-run the command on the new release.
 
     Prompts on a TTY, or upgrades without asking when ``ARENA_AUTO_UPGRADE=1``.
+    Upgrades the way agilerl was installed: ``uv tool``, ``uv pip`` or pip.
     Returns without upgrading otherwise, or after one re-run already happened.
     On Windows the upgraded command runs in a child process and this process
     exits with that command's status.
 
     :param description: Arena's 426 description, which names the pip command.
-    :raises click.exceptions.Exit: The user declined, or pip failed.
+    :raises click.exceptions.Exit: The user declined, or the install failed.
     :raises SystemExit: Windows, with the status of the re-run command.
     """
     if os.environ.get(UPGRADE_RETRIED_ENV):
@@ -42,11 +44,10 @@ def offer_upgrade(description: str) -> None:
     if not auto and not click.confirm("Upgrade agilerl now?", default=True, err=True):
         raise click.exceptions.Exit(1)
     requirement = upgrade_requirement(description)
-    result = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-U", requirement], check=False
-    )
+    command = upgrade_command(requirement)
+    result = subprocess.run(command, check=False)
     if result.returncode != 0:
-        click.echo(f'The upgrade failed. Run: pip install -U "{requirement}"', err=True)
+        click.echo(f"The upgrade failed. Run: {command_text(command)}", err=True)
         raise click.exceptions.Exit(1)
     os.environ[UPGRADE_RETRIED_ENV] = "1"
     _reexec_cli()

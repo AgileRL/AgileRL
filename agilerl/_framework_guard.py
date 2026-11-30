@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from importlib.machinery import ModuleSpec, PathFinder
 from types import ModuleType
 
+from agilerl.install_commands import command_text
+
 # Top-level agilerl 2.x framework packages that are not agilerl 3 modules.
 FRAMEWORK_PACKAGES = frozenset(
     {
@@ -45,28 +47,29 @@ def pin_message(missing: str) -> str:
     :param missing: What failed to import, e.g. ``No module named 'agilerl.algorithms'``.
     :return: ``missing`` followed by the pin instructions.
     """
+    python = command_text([sys.executable])
     return (
         f"{missing}. agilerl 3 is the Arena CLI and SDK; the AgileRL RL framework "
         "is agilerl 2.x. To keep using it, install agilerl<3 in a separate "
-        "virtualenv: python -m venv .venv-agilerl2 && "
-        ".venv-agilerl2/bin/pip install 'agilerl<3'. To downgrade this environment "
-        "instead: pip install 'agilerl<3' && "
-        "pip install --force-reinstall --no-deps 'agilerl-arena<2'"
+        'virtualenv: python -m venv .venv-agilerl2 && .venv-agilerl2/bin/pip install "agilerl<3" '
+        '(with uv: uv venv .venv-agilerl2 && uv pip install --python .venv-agilerl2 "agilerl<3"). '
+        f'To downgrade this environment instead: {python} -m pip install "agilerl<3" && '
+        f'{python} -m pip install --force-reinstall --no-deps "agilerl-arena<2" '
+        f'(with uv: uv pip install --python {python} "agilerl<3" && '
+        f'uv pip install --python {python} --reinstall --no-deps "agilerl-arena<2")'
     )
 
 
-def rename_message(missing: str, fullname: str) -> str:
+def rename_message(missing: str) -> str:
     """Append the agilerl-arena rename to an import failure under ``agilerl.arena``.
 
-    :param missing: What failed to import, e.g. ``No module named 'agilerl.arena.client'``.
-    :param fullname: The ``agilerl.arena`` module path that failed.
-    :return: ``missing`` followed by the agilerl 3 module to import instead.
+    :param missing: What failed to import, e.g. ``No module named 'agilerl.arena'``.
+    :return: ``missing`` followed by how to rename the import.
     """
-    renamed = "agilerl" + fullname.removeprefix("agilerl.arena")
     return (
-        f"{missing}. The SDK is now the agilerl package (formerly agilerl-arena): "
-        f"imports drop '.arena', so import {renamed!r} instead of {fullname!r}, "
-        "e.g. from agilerl import ArenaClient"
+        f"{missing}. agilerl.arena was renamed: the SDK is now the agilerl package "
+        "(formerly agilerl-arena), so drop '.arena' from the import (for example "
+        "agilerl.arena.client -> agilerl.client, or from agilerl import ArenaClient)"
     )
 
 
@@ -124,7 +127,7 @@ class FrameworkImportGuard:
             is not on ``path`` (named ``agilerl``), or an ``agilerl.arena`` path.
         """
         if is_renamed_module(fullname):
-            message = rename_message(f"No module named {fullname!r}", fullname)
+            message = rename_message(f"No module named {fullname!r}")
             raise ModuleNotFoundError(message, name=fullname)
         if is_framework_module(fullname):
             if PathFinder.find_spec(fullname, path, target) is not None:
