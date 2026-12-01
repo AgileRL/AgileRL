@@ -6617,6 +6617,38 @@ class TestClusterSpecErrors:
         ):
             apply_cluster_spec_overrides(_nebius_spec(), placement="spot")
 
+    def test_validates_and_normalizes_arena_and_name_overrides(self) -> None:
+        spec = _nebius_spec()
+
+        with pytest.raises(
+            ValueError,
+            match=r"terraform_state\.bucket must not be the experiment-data bucket",
+        ):
+            apply_cluster_spec_overrides(
+                spec, storage_bucket=spec.terraform_state.bucket
+            )
+
+        with pytest.raises(ValueError, match="bare DNS name"):
+            apply_cluster_spec_overrides(spec, domain="https://bad.example.com/")
+
+        with pytest.raises(ValueError, match="at least 1 character"):
+            apply_cluster_spec_overrides(spec, name="   ")
+
+        with pytest.raises(ValueError, match="non-empty string"):
+            apply_cluster_spec_overrides(spec, storage_bucket="   ")
+
+        updated = apply_cluster_spec_overrides(
+            spec,
+            domain="Inference.Override.Example.Com.",
+            storage_prefix="   ",
+            tls_secret_name="   ",
+            ingress_class_name="   ",
+        )
+        assert updated.arena.inference.domain == "inference.override.example.com"
+        assert updated.arena.storage.prefix is None
+        assert updated.arena.inference.tls_secret_name is None
+        assert updated.arena.gateway.ingress_class_name is None
+
     def test_rejects_aws_block_for_nebius(self) -> None:
         with pytest.raises(ValueError, match="aws block is not allowed"):
             ClusterSpec.model_validate(
