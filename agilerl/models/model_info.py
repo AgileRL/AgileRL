@@ -55,6 +55,8 @@ ModelModality = Literal["text", "vision"]
 VLLM_LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
 # vLLM fused MoE LoRA rejects ranks above this.
 FUSED_MOE_LORA_MAX_RANK = 128
+# Smallest context length Arena runs a model at, when its window allows.
+CONTEXT_LENGTH_FLOOR = 1024
 
 # vLLM 0.32 reasoning parser per Hugging Face model_type of a thinking model.
 # vLLM enforces thinking_token_budget by forcing the parser's reasoning-end token.
@@ -399,6 +401,12 @@ class ModelInfo(BaseModel):
 
     @computed_field
     @property
+    def context_length_options(self) -> list[int]:
+        """Context lengths Arena runs this model at; see :func:`context_length_options`."""
+        return context_length_options(self.max_context_length)
+
+    @computed_field
+    @property
     def hidden_dim(self) -> int:
         """GRAM estimator hidden size."""
         return self.text_config["hidden_size"]
@@ -559,6 +567,23 @@ SUPPORTED_MODEL_INFO: Mapping[str, ModelInfo] = {
 
 # The model Arena's starting manifest trains when the request names none.
 DEFAULT_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
+
+
+def context_length_options(catalog_max: int) -> list[int]:
+    """The context lengths Arena runs a model at: powers of 2 from 1024 up to its window, plus the window.
+
+    :param catalog_max: The model's context window.
+    :return: The allowed context lengths, ascending; just the window when it is below 1024.
+    """
+    if catalog_max < CONTEXT_LENGTH_FLOOR:
+        return [catalog_max]
+    options = [
+        CONTEXT_LENGTH_FLOOR << n
+        for n in range((catalog_max // CONTEXT_LENGTH_FLOOR).bit_length())
+    ]
+    if options[-1] != catalog_max:
+        options.append(catalog_max)
+    return options
 
 
 def catalog_lora_modules(hub_id: str) -> list[str]:

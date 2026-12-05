@@ -24,7 +24,11 @@ from agilerl.models.manifest import (
     mutates,
     validated_run_manifest,
 )
-from agilerl.models.model_info import SUPPORTED_MODEL_INFO
+from agilerl.models.model_info import (
+    CONTEXT_LENGTH_FLOOR,
+    SUPPORTED_MODEL_INFO,
+    context_length_options,
+)
 from agilerl.models.networks import target_modules_warnings
 from agilerl.models.registry import did_you_mean
 from agilerl.models.training import classic_only_key_warnings
@@ -487,18 +491,16 @@ def context_length_errors(manifest: TrainingManifest) -> list[dict[str, str]]:
     if entry is None:
         return []
     catalog_max = entry.max_context_length
-    floor = 1024
-    if catalog_max < floor:
-        options = [catalog_max]
-        requirement = f"{catalog_max}"
-    else:
-        options = [floor << n for n in range((catalog_max // floor).bit_length())]
-        requirement = f"a power of 2 between {floor} and {catalog_max}"
-        if options[-1] != catalog_max:
-            options.append(catalog_max)
-            requirement += f", or {catalog_max}"
+    options = context_length_options(catalog_max)
     if network.max_context_length in options:
         return []
+    if catalog_max < CONTEXT_LENGTH_FLOOR:
+        requirement = f"{catalog_max}"
+    else:
+        requirement = f"a power of 2 between {CONTEXT_LENGTH_FLOOR} and {catalog_max}"
+        # A window that is not a power of 2 is an option of its own.
+        if catalog_max & (catalog_max - 1):
+            requirement += f", or {catalog_max}"
     return [not_allowed("network.max_context_length", requirement, options)]
 
 

@@ -23,6 +23,7 @@ from agilerl.models.model_info import (
     SUPPORTED_MODEL_INFO,
     ModelInfo,
     catalog_lora_modules,
+    context_length_options,
     resolve_reasoning_parser,
     supported_path,
 )
@@ -619,6 +620,30 @@ class TestCatalogLoraModules:
             ValueError, match="'org/custom-model' is not in the Arena model catalog"
         ):
             catalog_lora_modules("org/custom-model")
+
+
+class TestContextLengthOptions:
+    @pytest.mark.parametrize(
+        ("catalog_max", "expected"),
+        [
+            (4096, [1024, 2048, 4096]),
+            (40960, [1024, 2048, 4096, 8192, 16384, 32768, 40960]),
+            (1024, [1024]),
+            (512, [512]),
+        ],
+        ids=["power-of-2-window", "other-window", "floor-window", "below-floor"],
+    )
+    def test_powers_of_2_from_the_floor_plus_the_window(
+        self, catalog_max: int, expected: list[int]
+    ) -> None:
+        assert context_length_options(catalog_max) == expected
+
+    def test_catalog_dump_lists_the_model_options(self) -> None:
+        # Act
+        dumped = SUPPORTED_MODEL_INFO["Qwen/Qwen3-4B"].model_dump(mode="json")
+
+        # Assert
+        assert dumped["context_length_options"] == context_length_options(40960)
 
 
 class TestFinetuningNetworkSpecExpertDefault:
