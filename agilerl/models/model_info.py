@@ -57,6 +57,21 @@ VLLM_LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
 FUSED_MOE_LORA_MAX_RANK = 128
 # Smallest context length Arena runs a model at, when its window allows.
 CONTEXT_LENGTH_FLOOR = 1024
+# mamba-ssm's Triton kernels index the Mamba2 in_proj output with int32
+# offsets, so one kernel call holds at most this many elements: tokens times
+# the in_proj width.
+MAMBA_KERNEL_MAX_ELEMENTS = 2**31 - 1
+# Mamba2 config keys per Hugging Face text model_type: heads, head dim,
+# groups and state size.
+MAMBA2_CONFIG_KEYS: Mapping[str, tuple[str, str, str, str]] = {
+    "nemotron_h": ("mamba_num_heads", "mamba_head_dim", "n_groups", "ssm_state_size"),
+    "granitemoehybrid": (
+        "mamba_n_heads",
+        "mamba_d_head",
+        "mamba_n_groups",
+        "mamba_d_state",
+    ),
+}
 
 # vLLM 0.32 reasoning parser per Hugging Face model_type of a thinking model.
 # vLLM enforces thinking_token_budget by forcing the parser's reasoning-end token.
@@ -393,17 +408,62 @@ class ModelInfo(BaseModel):
         """Hugging Face ``model_type``."""
         return self.config["model_type"]
 
+    @property
+    def context_window(self) -> int:
+        """Context window the checkpoint supports."""
+        return self.text_config["max_position_embeddings"]
+
+    @property
+    def mamba_in_proj_width(self) -> int | None:
+        """Output width of a Mamba2 hybrid's ``in_proj``; None for a model without Mamba2 layers.
+
+        ``2 * d_inner + 2 * n_groups * d_state + n_heads``, where ``d_inner`` is
+        ``n_heads * head_dim``.
+        """
+        keys = MAMBA2_CONFIG_KEYS.get(self.text_config["model_type"])
+        if keys is None or self.architecture not in (ARCH_HYBRID, ARCH_HYBRID_MOE):
+            return None
+        heads, head_dim, groups, state = (self.text_config[key] for key in keys)
+        return 2 * heads * head_dim + 2 * groups * state + heads
+
+    @property
+    def mamba_kernel_tokens(self) -> int | None:
+        """Most tokens one Mamba2 kernel call takes; None for a model without Mamba2 layers."""
+        width = self.mamba_in_proj_width
+        return None if width is None else MAMBA_KERNEL_MAX_ELEMENTS // width
+
     @computed_field
     @property
     def max_context_length(self) -> int:
-        """Context window the checkpoint supports."""
-        return self.text_config["max_position_embeddings"]
+        """The most context Arena runs this model at: the last of its options."""
+        return self.context_length_options[-1]
 
     @computed_field
     @property
     def context_length_options(self) -> list[int]:
-        """Context lengths Arena runs this model at; see :func:`context_length_options`."""
-        return context_length_options(self.max_context_length)
+        """Context lengths Arena runs this model at.
+
+        The window's options (see :func:`context_length_options`), and for a
+        Mamba2 hybrid only those one kernel call takes.
+        """
+        options = context_length_options(self.context_window)
+        limit = self.mamba_kernel_tokens
+        if limit is None:
+            return options
+        return [option for option in options if option <= limit]
+
+    @property
+    def context_limit_reason(self) -> str | None:
+        """Why Arena runs this model at less than its window; None when it runs the whole window."""
+        limit = self.mamba_kernel_tokens
+        if limit is None or self.max_context_length == self.context_window:
+            return None
+        return (
+            f"Arena runs {self.hub_id} at up to {self.max_context_length} tokens "
+            "of context: its Mamba2 layers run mamba-ssm kernels that index "
+            "memory with 32-bit offsets, which overflow on a sequence over "
+            f"{limit} tokens."
+        )
 
     @computed_field
     @property

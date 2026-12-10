@@ -475,7 +475,9 @@ def context_length_errors(manifest: TrainingManifest) -> list[dict[str, str]]:
     """Arena takes an LLM ``max_context_length`` from the catalog model's options.
 
     The options are the powers of 2 from 1024 up to the model's context window,
-    plus the window itself; a window below 1024 is the only option.
+    plus the window itself; a window below 1024 is the only option. A Mamba2
+    hybrid's options stop at what one kernel call takes, and asking for more
+    says why.
 
     :param manifest: A validated manifest.
     :type manifest: TrainingManifest
@@ -501,7 +503,10 @@ def context_length_errors(manifest: TrainingManifest) -> list[dict[str, str]]:
         # A window that is not a power of 2 is an option of its own.
         if catalog_max & (catalog_max - 1):
             requirement += f", or {catalog_max}"
-    return [not_allowed("network.max_context_length", requirement, options)]
+    record = not_allowed("network.max_context_length", requirement, options)
+    if network.max_context_length > catalog_max and entry.context_limit_reason:
+        record["message"] += f". {entry.context_limit_reason}"
+    return [record]
 
 
 def run_errors(manifest: TrainingManifest) -> list[dict[str, str]]:

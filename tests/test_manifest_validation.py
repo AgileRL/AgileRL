@@ -3391,6 +3391,38 @@ class TestVerdictArenaOptions:
             "network.max_context_length"
         ]
 
+    def test_says_why_a_mamba2_hybrid_runs_no_longer_context(self) -> None:
+        hub_id = "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"
+        document = manifest(
+            GRPO,
+            network={
+                "pretrained_model_name_or_path": hub_id,
+                "max_context_length": 131072,
+            },
+        )
+
+        result = verdict(document)
+
+        assert [error["path"] for error in result["errors"]] == [
+            "network.max_context_length"
+        ]
+        message = result["errors"][0]["message"]
+        assert message.startswith("must be a power of 2 between 1024 and 65536.")
+        assert message.endswith(SUPPORTED_MODEL_INFO[hub_id].context_limit_reason)
+
+    def test_takes_a_mamba2_hybrid_at_its_most_context(self) -> None:
+        document = manifest(
+            GRPO,
+            network={
+                "pretrained_model_name_or_path": "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+                "max_context_length": 65536,
+            },
+        )
+
+        result = verdict(document)
+
+        assert result["ok"] is True, result
+
     def test_warns_when_the_context_is_the_filled_default(self) -> None:
         document = copy.deepcopy(GRPO)
         del document["network"]["max_context_length"]

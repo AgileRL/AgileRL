@@ -16,6 +16,7 @@ from agilerl.models.model_info import (
     ARCH_HYBRID,
     ARCH_HYBRID_MOE,
     ARCH_MOE,
+    MAMBA_KERNEL_MAX_ELEMENTS,
     NON_REASONING_MODEL_TYPES,
     REASONING_PARSERS,
     STATUS_DEPRECATED,
@@ -75,7 +76,7 @@ class TestSupportedModelInfo:
 
         assert entry.model_type == "nemotron_h"
         assert entry.num_params == 3973556832
-        assert entry.max_context_length == 262144
+        assert entry.context_window == 262144
         assert entry.lora_ranks == (1, 8, 16, 32, 64, 128, 256, 320, 512)
         assert (entry.hidden_dim, entry.vocab_size, entry.num_hidden_layers) == (
             3136,
@@ -206,7 +207,7 @@ class TestModelInfoConfig:
         )
         assert gemma.max_context_length == 131072
         assert super_vl.num_hidden_layers == 88
-        assert super_vl.max_context_length == 1048576
+        assert super_vl.context_window == 1048576
 
     def test_dump_includes_derived_fields(self) -> None:
         dumped = SUPPORTED_MODEL_INFO["Qwen/Qwen3-4B"].model_dump()
@@ -644,6 +645,53 @@ class TestContextLengthOptions:
 
         # Assert
         assert dumped["context_length_options"] == context_length_options(40960)
+
+
+class TestMamba2ContextCap:
+    @pytest.mark.parametrize(
+        ("hub_id", "in_proj_width", "max_context_length"),
+        [
+            ("nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16", 17504, 65536),
+            ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", 10304, 131072),
+            ("nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16", 18560, 65536),
+            ("ibm-granite/granite-4.0-h-tiny", 6448, 131072),
+        ],
+    )
+    def test_offers_no_context_one_kernel_call_cannot_take(
+        self, hub_id: str, in_proj_width: int, max_context_length: int
+    ) -> None:
+        entry = SUPPORTED_MODEL_INFO[hub_id]
+
+        assert entry.mamba_in_proj_width == in_proj_width
+        assert entry.max_context_length == max_context_length
+        assert entry.context_length_options[-1] == max_context_length
+        assert max_context_length * in_proj_width <= MAMBA_KERNEL_MAX_ELEMENTS
+
+    def test_a_capped_model_says_its_limit_and_why(self) -> None:
+        entry = SUPPORTED_MODEL_INFO["nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"]
+
+        assert entry.context_window == 262144
+        assert entry.context_limit_reason == (
+            "Arena runs nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16 at up to 65536 tokens "
+            "of context: its Mamba2 layers run mamba-ssm kernels that index memory "
+            "with 32-bit offsets, which overflow on a sequence over 122685 tokens."
+        )
+
+    @pytest.mark.parametrize(
+        "hub_id",
+        [
+            "Qwen/Qwen3.5-4B",
+            "ibm-granite/granite-4.0-micro",
+            "ibm-granite/granite-4.0-h-tiny",
+        ],
+    )
+    def test_models_that_take_their_whole_window_are_not_capped(
+        self, hub_id: str
+    ) -> None:
+        entry = SUPPORTED_MODEL_INFO[hub_id]
+
+        assert entry.max_context_length == entry.context_window
+        assert entry.context_limit_reason is None
 
 
 class TestFinetuningNetworkSpecExpertDefault:
