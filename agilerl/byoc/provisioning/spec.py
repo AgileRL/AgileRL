@@ -340,53 +340,63 @@ def _arena_with_overrides(
     spec: ClusterSpec, overrides: ClusterSpecOverrides
 ) -> ArenaSpec:
     """Return arena settings with explicit CLI values applied."""
-    storage = spec.arena.storage.model_copy(
-        update=_present_fields(
-            {
-                "endpoint": overrides.get("storage_endpoint"),
-                "bucket": overrides.get("storage_bucket"),
-                "prefix": overrides.get("storage_prefix"),
-                "secret_name": overrides.get("storage_secret_name"),
-            }
-        )
-    )
-    inference = spec.arena.inference.model_copy(
-        update=_present_fields(
-            {
-                "domain": overrides.get("domain"),
-                "hostname_template": overrides.get("hostname_template"),
-                "tls_secret_name": overrides.get("tls_secret_name"),
-            }
-        )
-    )
-    gateway = spec.arena.gateway.model_copy(
-        update=_present_fields(
-            {
-                "ingress_class_name": overrides.get("ingress_class_name"),
-                "parent_refs": overrides.get("gateway_api_parent_refs"),
-            }
-        )
-    )
-    workloads = spec.arena.workloads.model_copy(
-        update=_present_fields(
-            {
-                "preprocessing_resource_class": overrides.get(
-                    "preprocessing_resource_class"
-                ),
-                "ray_data_storage_class_name": overrides.get(
-                    "ray_data_storage_class_name"
-                ),
-                "ray_data_pvc_size": overrides.get("ray_data_pvc_size"),
-            }
-        )
-    )
-    return spec.arena.model_copy(
-        update={
-            "storage": storage,
-            "inference": inference,
-            "gateway": gateway,
-            "workloads": workloads,
+    storage = ArenaStorageSpec.model_validate(
+        {
+            **spec.arena.storage.model_dump(),
+            **_present_fields(
+                {
+                    "endpoint": overrides.get("storage_endpoint"),
+                    "bucket": overrides.get("storage_bucket"),
+                    "prefix": overrides.get("storage_prefix"),
+                    "secret_name": overrides.get("storage_secret_name"),
+                }
+            ),
         }
+    )
+    inference = ArenaInferenceSpec.model_validate(
+        {
+            **spec.arena.inference.model_dump(),
+            **_present_fields(
+                {
+                    "domain": overrides.get("domain"),
+                    "hostname_template": overrides.get("hostname_template"),
+                    "tls_secret_name": overrides.get("tls_secret_name"),
+                }
+            ),
+        }
+    )
+    gateway = ArenaGatewaySpec.model_validate(
+        {
+            **spec.arena.gateway.model_dump(),
+            **_present_fields(
+                {
+                    "ingress_class_name": overrides.get("ingress_class_name"),
+                    "parent_refs": overrides.get("gateway_api_parent_refs"),
+                }
+            ),
+        }
+    )
+    workloads = ArenaWorkloadsSpec.model_validate(
+        {
+            **spec.arena.workloads.model_dump(),
+            **_present_fields(
+                {
+                    "preprocessing_resource_class": overrides.get(
+                        "preprocessing_resource_class"
+                    ),
+                    "ray_data_storage_class_name": overrides.get(
+                        "ray_data_storage_class_name"
+                    ),
+                    "ray_data_pvc_size": overrides.get("ray_data_pvc_size"),
+                }
+            ),
+        }
+    )
+    return ArenaSpec(
+        storage=storage,
+        inference=inference,
+        gateway=gateway,
+        workloads=workloads,
     )
 
 
@@ -419,12 +429,15 @@ def apply_cluster_spec_overrides(
         else:
             msg = "placement must be in-cluster or ephemeral."
         raise ValueError(msg) from exc
-    return spec.model_copy(
-        update={
-            "name": name.strip() if name else spec.name,
-            "values": values,
-            "arena": _arena_with_overrides(spec, overrides),
-        }
+    return ClusterSpec(
+        provider=spec.provider,
+        name=spec.name if name is None else name.strip(),
+        module_version=spec.module_version,
+        terraform_state=spec.terraform_state,
+        arena=_arena_with_overrides(spec, overrides),
+        values=values,
+        nebius=spec.nebius,
+        aws=spec.aws,
     )
 
 
