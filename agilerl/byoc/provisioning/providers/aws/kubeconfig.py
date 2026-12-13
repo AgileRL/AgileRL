@@ -18,9 +18,15 @@ def build_eks_kubeconfig_argv(
     cluster_name: str,
     region: str,
     kubeconfig_path: Path,
+    executable: str | None = None,
 ) -> list[str]:
-    """Return ``aws eks update-kubeconfig`` arguments."""
-    executable = resolve_aws_executable()
+    """Return ``aws eks update-kubeconfig`` arguments.
+
+    ``executable`` is the AWS CLI path a caller already resolved; when omitted,
+    it is resolved from ``PATH``.
+    """
+    if executable is None:
+        executable = resolve_aws_executable()
     if executable is None:
         msg = "AWS CLI not found."
         raise FileNotFoundError(msg)
