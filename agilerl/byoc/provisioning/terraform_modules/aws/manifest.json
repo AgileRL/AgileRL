@@ -2,13 +2,15 @@
   "schema": 1,
   "name": "arena-cluster-aws",
   "provider": "aws",
-  "version": "1.0.0",
+  "version": "2.7.1",
   "orchestration": "aws.v1",
   "terraform_version": ">= 1.10.0",
   "archive": "module.tar.gz",
-  "digest": "sha256:de07fbdd1a63857af1fadb255e31a89eb57c9e2ab1415f7d90acd082736b2d20",
+  "digest": "sha256:77161eac527b92d94290254eb3d1ae1302c2a1a653fc3c4a00ea954bbb17a61c",
   "files": [
     "aws_load_balancer_controller_iam.json",
+    "job_regions.tf",
+    "jobs.tf",
     "main.tf",
     "outputs.tf",
     "variables.tf"

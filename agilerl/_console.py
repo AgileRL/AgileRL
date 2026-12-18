@@ -3,9 +3,8 @@
 
 """Rich consoles and logging setup for the CLI.
 
-Kept out of ``agilerl.__init__`` so importing the manifest contract does
-not pull in rich or install a log handler as a side effect: the platform's
-submit preflight imports ``agilerl.models`` and nothing else.
+Loaded lazily from ``agilerl.__init__``, so ``import agilerl`` does not pull
+in rich or install a log handler as a side effect.
 """
 
 from __future__ import annotations

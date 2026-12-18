@@ -1,0 +1,1277 @@
+# Copyright 2026 AgileRL
+# SPDX-License-Identifier: Apache-2.0
+
+"""``arena clusters destroy``: one storage flag, and the state found from Arena's spec.
+
+The cluster, its network and its job projects always go. The data bucket, its
+IAM and the Terraform state bucket go only with ``--delete-storage``; the
+state goes last, since it tracks the storage. AWS callers are checked before
+using state or Kubernetes.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import cast
+
+import click
+import pytest
+
+from agilerl.byoc.provisioning import provisioner as provisioner_module
+from agilerl.byoc.provisioning.providers import get_provider
+from agilerl.byoc.provisioning.providers.aws import access as aws_access
+from agilerl.byoc.provisioning.providers.aws import provider as aws_provider
+from agilerl.byoc.provisioning.providers.aws import terraform as aws_terraform
+from agilerl.byoc.provisioning.providers.aws.jobs import regions_with_gpu_quota
+from agilerl.byoc.provisioning.providers.aws.provisioner import (
+    bootstrap_provisioner,
+    caller_policy,
+    require_caller_account,
+)
+from agilerl.byoc.provisioning.providers.aws.terraform import (
+    bucket_exists,
+    delete_access_keys,
+    delete_terraform_state_bucket,
+    delete_tfstate_user,
+    terraform_state_bucket_exists,
+)
+from agilerl.byoc.provisioning.providers.base import (
+    BeforeDestroy,
+    CreatedProjectsQuery,
+    DestroyDeferred,
+    DestroyExclusions,
+    InstallCni,
+)
+from agilerl.byoc.provisioning.providers.gcp import gcloud as gcp_gcloud
+from agilerl.byoc.provisioning.providers.gcp import provider as gcp_provider
+from agilerl.byoc.provisioning.providers.nebius import provider as nebius_provider
+from agilerl.byoc.provisioning.providers.nebius import terraform as nebius_terraform
+from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
+from agilerl.byoc.provisioning.spec import ClusterSpec
+from agilerl.byoc.provisioning.terraform import TerraformRunner
+
+from .test_aws_install_policy import ACCOUNT, PROVISIONER_ARN, allows, iam_actions
+from .test_provisioned_cluster_spec import AWS_SPEC, GCP_SPEC, NEBIUS_SPEC
+
+NEBIUS = ClusterSpec.from_dict(NEBIUS_SPEC)
+AWS = ClusterSpec.from_dict(AWS_SPEC)
+GCP = ClusterSpec.from_dict(GCP_SPEC)
+STORAGE_PROJECT = "project-storage"
+# What the cluster spec holds once provisioning has made both projects.
+MADE = replace(
+    NEBIUS,
+    nebius=replace(
+        NEBIUS.nebius_cloud(),
+        project_id="project-arena",
+        storage_project_id=STORAGE_PROJECT,
+    ),
+)
+KEYS = nebius_terraform.TerraformStateCredentials("state-key", "state-secret")
+
+
+@dataclass
+class FakeProvider:
+    """A cloud that records the destroy steps; it made both of its projects."""
+
+    steps: list[tuple[str, object]] = field(default_factory=list)
+    state_bucket: bool = True
+
+    def remote_state_available(self, _spec: ClusterSpec) -> bool:
+        return self.state_bucket
+
+    def prepare(
+        self, spec: ClusterSpec, state_dir: Path, **_: object
+    ) -> tuple[ClusterSpec, Path]:
+        return spec, state_dir
+
+    def created_projects(self, _query: CreatedProjectsQuery) -> tuple[bool, bool]:
+        return (True, True)
+
+    def refuse_while_job_vms(self, _spec: ClusterSpec) -> None:
+        self.steps.append(("refuse", None))
+
+    def before_destroy(self, _query: BeforeDestroy) -> None:
+        self.steps.append(("before", None))
+
+    def destroy_exclusions(self, query: DestroyExclusions) -> tuple[str, ...]:
+        return () if query.delete_storage else ("bucket",)
+
+    def destroy_deferred(self, query: DestroyDeferred) -> None:
+        self.steps.append(("deferred", query.delete_storage))
+
+    def finish_destroy(self, _spec: ClusterSpec, **kwargs: object) -> None:
+        self.steps.append(("finish", kwargs))
+
+
+@dataclass
+class FakeRunner:
+    """Terraform as far as destroy uses it."""
+
+    destroyed: list[tuple[str, ...]] = field(default_factory=list)
+
+    def initialize(self, _work_dir: Path, _spec: ClusterSpec) -> None:
+        return None
+
+    def state_list(self, _work_dir: Path) -> tuple[str, ...]:
+        return ("cluster", "bucket")
+
+    def destroy(self, _work_dir: Path, exclude: tuple[str, ...] = ()) -> None:
+        self.destroyed.append(exclude)
+
+
+@pytest.mark.parametrize("delete_storage", [False, True])
+def test_destroy_keeps_the_storage_and_its_project_unless_asked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, delete_storage: bool
+) -> None:
+    cloud = FakeProvider()
+    runner = FakeRunner()
+    monkeypatch.setattr(provisioner_module, "get_provider", lambda _name: cloud)
+
+    destroyed = ClusterProvisioner(cast("TerraformRunner", runner)).destroy(
+        NEBIUS, tmp_path, delete_storage=delete_storage
+    )
+
+    assert destroyed
+    assert runner.destroyed == [() if delete_storage else ("bucket",)]
+    assert cloud.steps == [
+        ("refuse", None),
+        ("before", None),
+        ("deferred", delete_storage),
+        (
+            "finish",
+            {
+                "delete_compute_project": True,
+                "delete_storage_project": delete_storage,
+                "delete_storage": delete_storage,
+                "state_dir": tmp_path,
+            },
+        ),
+    ]
+
+
+def test_destroy_checks_for_job_vms_then_tears_down_then_lets_the_provider_delete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cloud = FakeProvider()
+    runner = FakeRunner()
+    monkeypatch.setattr(provisioner_module, "get_provider", lambda _name: cloud)
+
+    def teardown() -> None:
+        assert runner.destroyed == []
+        cloud.steps.append(("teardown", None))
+
+    ClusterProvisioner(cast("TerraformRunner", runner)).destroy(
+        NEBIUS, tmp_path, before_teardown=teardown
+    )
+
+    assert [step for step, _ in cloud.steps][:3] == ["refuse", "teardown", "before"]
+    assert runner.destroyed == [("bucket",)]
+
+
+def test_a_refused_teardown_leaves_the_provider_with_nothing_deleted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cloud = FakeProvider()
+    runner = FakeRunner()
+    monkeypatch.setattr(provisioner_module, "get_provider", lambda _name: cloud)
+
+    def refused() -> None:
+        msg = "Work is live."
+        raise click.ClickException(msg)
+
+    with pytest.raises(click.ClickException, match="Work is live"):
+        ClusterProvisioner(cast("TerraformRunner", runner)).destroy(
+            NEBIUS, tmp_path, before_teardown=refused
+        )
+
+    assert [step for step, _ in cloud.steps] == ["refuse"]
+    assert runner.destroyed == []
+
+
+def test_a_destroy_the_provider_refuses_never_tears_down(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class Refusing(FakeProvider):
+        def refuse_while_job_vms(self, _spec: ClusterSpec) -> None:
+            msg = "Job VMs remain."
+            raise click.ClickException(msg)
+
+    torn_down: list[bool] = []
+    monkeypatch.setattr(provisioner_module, "get_provider", lambda _name: Refusing())
+
+    with pytest.raises(click.ClickException, match="Job VMs remain"):
+        ClusterProvisioner(cast("TerraformRunner", FakeRunner())).destroy(
+            NEBIUS, tmp_path, before_teardown=lambda: torn_down.append(True)
+        )
+
+    assert torn_down == []
+
+
+@pytest.mark.parametrize("delete_storage", [False, True])
+def test_destroy_again_deletes_only_storage_an_earlier_destroy_left_when_asked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, delete_storage: bool
+) -> None:
+    cloud = FakeProvider(state_bucket=False)
+    runner = FakeRunner()
+    monkeypatch.setattr(provisioner_module, "get_provider", lambda _name: cloud)
+
+    destroyed = ClusterProvisioner(cast("TerraformRunner", runner)).destroy(
+        NEBIUS, tmp_path, delete_storage=delete_storage
+    )
+
+    assert not destroyed
+    assert runner.destroyed == []
+    finish = {
+        "delete_compute_project": True,
+        "delete_storage_project": True,
+        "delete_storage": True,
+        "state_dir": tmp_path,
+    }
+    assert cloud.steps == ([("finish", finish)] if delete_storage else [])
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_aws_destroy_opens_the_state_only_while_its_bucket_exists(
+    monkeypatch: pytest.MonkeyPatch, exists: bool
+) -> None:
+    monkeypatch.setattr(
+        aws_provider,
+        "require_caller_account",
+        lambda _account, cluster_teardown=False: None,
+    )
+    monkeypatch.setattr(
+        aws_provider, "terraform_state_bucket_exists", lambda _spec: exists
+    )
+
+    assert get_provider("aws").remote_state_available(AWS) is exists
+
+
+@pytest.fixture
+def nebius_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """The Nebius deletes ``finish_destroy`` makes, in order."""
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(nebius_provider, "nebius_project_exists", lambda _id: True)
+    for name in (
+        "delete_project_compute_disks",
+        "delete_nebius_project",
+        "delete_project_storage_buckets",
+    ):
+        monkeypatch.setattr(
+            nebius_provider,
+            name,
+            lambda project_id, name=name: calls.append((name, project_id)),
+        )
+    for name in (
+        "delete_ephemeral_regions",
+        "delete_tfstate_iam",
+        "delete_terraform_state_bucket",
+    ):
+        monkeypatch.setattr(
+            nebius_provider,
+            name,
+            lambda spec, name=name: calls.append((name, spec.name)) or [],
+        )
+    return calls
+
+
+def test_nebius_destroy_deletes_everything_else_past_a_project_nebius_keeps(
+    nebius_calls: list[tuple[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    kept = "Nebius project project-arena, kept by its default public IP pool pool-1"
+
+    def delete_project(project_id: str) -> str | None:
+        nebius_calls.append(("delete_nebius_project", project_id))
+        return kept if project_id == "project-arena" else None
+
+    monkeypatch.setattr(nebius_provider, "delete_nebius_project", delete_project)
+
+    get_provider("nebius").finish_destroy(
+        MADE,
+        delete_compute_project=True,
+        delete_storage_project=True,
+        delete_storage=True,
+        state_dir=tmp_path,
+    )
+
+    assert nebius_calls == [
+        ("delete_project_compute_disks", "project-arena"),
+        ("delete_nebius_project", "project-arena"),
+        ("delete_ephemeral_regions", NEBIUS.name),
+        ("delete_tfstate_iam", NEBIUS.name),
+        ("delete_terraform_state_bucket", NEBIUS.name),
+        ("delete_project_storage_buckets", STORAGE_PROJECT),
+        ("delete_nebius_project", STORAGE_PROJECT),
+    ]
+    output = " ".join(capsys.readouterr().out.split())
+    assert f"{kept}." in output
+    assert (
+        "Ask Nebius support to delete it, then run this destroy again with --delete-storage"
+        in output
+    )
+
+
+def test_nebius_destroy_takes_the_job_projects_and_keeps_the_storage(
+    nebius_calls: list[tuple[str, str]], tmp_path: Path
+) -> None:
+
+    get_provider("nebius").finish_destroy(
+        MADE,
+        delete_compute_project=True,
+        delete_storage_project=False,
+        delete_storage=False,
+        state_dir=tmp_path,
+    )
+
+    assert nebius_calls == [
+        ("delete_project_compute_disks", "project-arena"),
+        ("delete_nebius_project", "project-arena"),
+        ("delete_ephemeral_regions", NEBIUS.name),
+    ]
+
+
+def test_nebius_destroy_with_the_storage_deletes_the_state_last(
+    nebius_calls: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    keys = nebius_terraform.credentials_path(tmp_path / "terraform")
+    keys.write_text("{}")
+
+    get_provider("nebius").finish_destroy(
+        MADE,
+        delete_compute_project=False,
+        delete_storage_project=True,
+        delete_storage=True,
+        state_dir=tmp_path / "terraform",
+    )
+
+    assert nebius_calls == [
+        ("delete_ephemeral_regions", NEBIUS.name),
+        ("delete_tfstate_iam", NEBIUS.name),
+        ("delete_terraform_state_bucket", NEBIUS.name),
+        ("delete_project_storage_buckets", STORAGE_PROJECT),
+        ("delete_nebius_project", STORAGE_PROJECT),
+    ]
+    assert not keys.exists()
+
+
+def test_nebius_destroy_with_the_storage_again_finds_nothing_left(
+    nebius_calls: list[tuple[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(nebius_provider, "find_tenant_project_id", lambda *_: None)
+    monkeypatch.setattr(nebius_provider, "find_storage_project_id", lambda _spec: None)
+
+    assert not get_provider("nebius").remote_state_available(NEBIUS)
+    get_provider("nebius").finish_destroy(
+        NEBIUS,
+        delete_compute_project=True,
+        delete_storage_project=True,
+        delete_storage=True,
+        state_dir=tmp_path,
+    )
+
+    assert nebius_calls == [("delete_ephemeral_regions", NEBIUS.name)]
+
+
+NEBIUS_STORAGE = nebius_provider.NEBIUS_OBJECT_STORAGE_RESOURCES
+
+
+@pytest.mark.parametrize("delete_storage", [False, True])
+def test_nebius_first_pass_leaves_the_storage_and_the_projects(
+    delete_storage: bool,
+) -> None:
+    kept = get_provider("nebius").destroy_exclusions(
+        DestroyExclusions(NEBIUS, delete_storage=delete_storage)
+    )
+
+    assert set(kept) == {
+        *NEBIUS_STORAGE,
+        "nebius_iam_v2_project.arena",
+        "nebius_iam_v2_project.storage",
+    }
+
+
+@dataclass
+class StorageRunner:
+    """Terraform as the storage pass uses it, over the addresses in state."""
+
+    state: tuple[str, ...] = NEBIUS_STORAGE
+    calls: list[tuple[str, object]] = field(default_factory=list)
+
+    def state_attributes(self, _work_dir: Path) -> dict[str, dict[str, str]]:
+        return {address: {"id": f"id-{address}"} for address in self.state}
+
+    def state_rm(self, _work_dir: Path, address: str) -> None:
+        self.calls.append(("state rm", address))
+
+    def destroy(self, _work_dir: Path, only: tuple[str, ...] = ()) -> None:
+        self.calls.append(("destroy", only))
+
+
+@pytest.fixture
+def deleted_buckets(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The ids of the buckets the Nebius CLI was asked to delete."""
+    deleted: list[str] = []
+    monkeypatch.setattr(
+        nebius_provider,
+        "delete_bucket",
+        lambda bucket_id, name: deleted.append(f"{bucket_id} {name}"),
+    )
+    return deleted
+
+
+def destroy_storage(runner: StorageRunner, delete_storage: bool) -> None:
+    get_provider("nebius").destroy_deferred(
+        DestroyDeferred(
+            NEBIUS, Path("unused"), cast("TerraformRunner", runner), delete_storage
+        )
+    )
+
+
+def test_nebius_storage_pass_deletes_the_bucket_with_its_objects_then_its_iam(
+    deleted_buckets: list[str],
+) -> None:
+    runner = StorageRunner()
+
+    destroy_storage(runner, delete_storage=True)
+
+    bucket = "nebius_storage_v1_bucket.arena_data"
+    assert deleted_buckets == [f"id-{bucket} {NEBIUS.arena.storage.bucket}"]
+    assert runner.calls == [("state rm", bucket), ("destroy", NEBIUS_STORAGE)]
+
+
+def test_nebius_storage_pass_deletes_no_bucket_its_state_does_not_hold(
+    deleted_buckets: list[str],
+) -> None:
+    runner = StorageRunner(state=NEBIUS_STORAGE[1:])
+
+    destroy_storage(runner, delete_storage=True)
+
+    assert deleted_buckets == []
+    assert runner.calls == [("destroy", NEBIUS_STORAGE)]
+
+
+def test_nebius_destroy_keeping_the_storage_leaves_the_bucket_and_its_iam(
+    deleted_buckets: list[str],
+) -> None:
+    runner = StorageRunner()
+
+    destroy_storage(runner, delete_storage=False)
+
+    assert deleted_buckets == []
+    assert runner.calls == []
+
+
+NOT_FOUND = (1, "", "Error: rpc error: code = NotFound desc = bucket not found")
+GET = ["storage", "bucket", "get", "--id", "bucket-data"]
+
+
+def bucket_answer(state: str, name: str = NEBIUS.arena.storage.bucket) -> tuple:
+    payload = {
+        "metadata": {"id": "bucket-data", "name": name},
+        "status": {"state": state},
+    }
+    return (0, json.dumps(payload), "")
+
+
+def fake_nebius_bucket(
+    gets: list[tuple], calls: list[list[str]]
+) -> nebius_terraform.NebiusRun:
+    """A Nebius CLI answering each ``bucket get`` in turn, recording every call."""
+
+    def run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        args = argv[1 : argv.index("--format")]
+        calls.append(args)
+        if args[2] != "get":
+            return subprocess.CompletedProcess(argv, 0, "{}", "")
+        return subprocess.CompletedProcess(argv, *gets.pop(0))
+
+    return run
+
+
+def delete_data_bucket(gets: list[tuple]) -> list[list[str]]:
+    calls: list[list[str]] = []
+    nebius_terraform.delete_bucket(
+        "bucket-data", NEBIUS.arena.storage.bucket, run=fake_nebius_bucket(gets, calls)
+    )
+    return calls
+
+
+@pytest.fixture
+def nebius_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Call the ``nebius`` CLI whether or not one is installed."""
+    monkeypatch.setattr(
+        nebius_terraform, "_nebius_cmd", lambda *args: ["nebius", *args]
+    )
+
+
+@pytest.mark.usefixtures("nebius_cli")
+@pytest.mark.parametrize(
+    ("state", "deletes"),
+    [
+        (
+            "ACTIVE",
+            [
+                ["storage", "bucket", "delete", "--id", "bucket-data", "--ttl", "0s"],
+                ["storage", "bucket", "purge", "--id", "bucket-data"],
+            ],
+        ),
+        (
+            "SCHEDULED_FOR_DELETION",
+            [["storage", "bucket", "purge", "--id", "bucket-data"]],
+        ),
+    ],
+)
+def test_nebius_bucket_is_deleted_now_with_its_objects(
+    state: str, deletes: list[list[str]]
+) -> None:
+    calls = delete_data_bucket([bucket_answer(state), NOT_FOUND])
+
+    assert calls == [GET, *deletes, GET]
+
+
+NOT_SAFE = (
+    1,
+    "",
+    (
+        "Error: rpc error: code = FailedPrecondition desc = Project project-arena has "
+        "VPC pools: pool-1\ncaused by service error:\n"
+        "  Service iam error ProjectDeletionNotSafe"
+    ),
+)
+
+
+def pool(name: str, visibility: str = "PUBLIC") -> dict[str, object]:
+    """A Nebius VPC pool ``pool-1`` as ``vpc pool list`` shows it."""
+    return {
+        "metadata": {"id": "pool-1", "name": name},
+        "spec": {"visibility": visibility},
+    }
+
+
+def delete_project(
+    answer: tuple[int, str, str], pools: list[dict[str, object]]
+) -> str | None:
+    """Delete project-arena with a Nebius CLI that answers the delete with *answer*.
+
+    :param answer: The delete's exit code, stdout and stderr.
+    :param pools: The pools ``vpc pool list`` shows in the project.
+    :return: What :func:`delete_nebius_project` returns.
+    """
+
+    def run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:4] == ["vpc", "pool", "list"]:
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"items": pools}), ""
+            )
+        return subprocess.CompletedProcess(argv, *answer)
+
+    return nebius_terraform.delete_nebius_project("project-arena", run=run)
+
+
+@pytest.mark.usefixtures("nebius_cli")
+def test_a_nebius_project_kept_by_its_default_public_pool_is_named() -> None:
+    kept = delete_project(NOT_SAFE, [pool("default-public-pool-g9fja4lv")])
+
+    assert kept == (
+        "Nebius project project-arena, kept by its default public IP pool "
+        "default-public-pool-g9fja4lv (pool-1)"
+    )
+
+
+@pytest.mark.usefixtures("nebius_cli")
+@pytest.mark.parametrize(
+    ("answer", "pools"),
+    [
+        (NOT_SAFE, [pool("my-pool")]),
+        (NOT_SAFE, [pool("default-public-pool-x", visibility="PRIVATE")]),
+        (NOT_SAFE, []),
+        (
+            (1, "", "desc = Project p has VPC pools: pool-1; has networks: n-1"),
+            [pool("default-public-pool-x")],
+        ),
+        ((1, "", "Error: code = PermissionDenied"), [pool("default-public-pool-x")]),
+    ],
+    ids=["own-pool", "private", "no-pool", "other-blocker", "other-error"],
+)
+def test_a_nebius_project_delete_fails_for_anything_else(
+    answer: tuple[int, str, str], pools: list[dict[str, object]]
+) -> None:
+    with pytest.raises(click.ClickException, match="project delete"):
+        delete_project(answer, pools)
+
+
+@pytest.mark.usefixtures("nebius_cli")
+def test_nebius_bucket_already_gone_is_left_alone() -> None:
+    assert delete_data_bucket([NOT_FOUND]) == [GET]
+
+
+@pytest.mark.usefixtures("nebius_cli")
+@pytest.mark.parametrize(
+    ("gets", "error"),
+    [
+        ([(1, "", "Error: profile 'default' not found")], "profile 'default'"),
+        ([bucket_answer("ACTIVE"), bucket_answer("ACTIVE")], "still exists"),
+        ([bucket_answer("ACTIVE", name="someone-elses")], "not 'acme-gpu"),
+    ],
+    ids=["other-error", "still-there", "other-name"],
+)
+def test_nebius_bucket_delete_fails_unless_nebius_says_it_is_gone(
+    gets: list[tuple], error: str
+) -> None:
+    with pytest.raises(click.ClickException, match=error):
+        delete_data_bucket(gets)
+
+
+def test_the_byoc_pass_leaves_the_roles_its_data_sources_feed(tmp_path: Path) -> None:
+    state = (
+        "data.aws_caller_identity.current[0]",
+        "data.aws_iam_policy_document.provisioner[0]",
+        "aws_eks_cluster.arena",
+        "aws_iam_role.provisioner[0]",
+        "aws_iam_role_policy.provisioner[0]",
+    )
+    calls: list[list[str]] = []
+
+    def terraform(argv: list[str], **_: object) -> subprocess.CompletedProcess:
+        calls.append(argv[1:])
+        return subprocess.CompletedProcess(argv, 0, stdout="\n".join(state), stderr="")
+
+    TerraformRunner(run=terraform).destroy(
+        tmp_path, exclude=aws_provider.caller_iam_resources(delete_storage=False)
+    )
+
+    assert calls[-1] == [
+        "destroy",
+        "-input=false",
+        "-auto-approve",
+        "-target=aws_eks_cluster.arena",
+    ]
+
+
+@pytest.mark.parametrize("delete_storage", [False, True])
+def test_aws_destroy_deletes_the_state_iam_and_bucket_only_with_the_storage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, delete_storage: bool
+) -> None:
+    deleted: list[str] = []
+    monkeypatch.setattr(
+        aws_provider, "delete_tfstate_user", lambda _spec: deleted.append("user")
+    )
+    monkeypatch.setattr(
+        aws_provider,
+        "delete_terraform_state_bucket",
+        lambda _spec: deleted.append("bucket"),
+    )
+
+    get_provider("aws").finish_destroy(
+        AWS,
+        delete_compute_project=False,
+        delete_storage_project=False,
+        delete_storage=delete_storage,
+        state_dir=tmp_path,
+    )
+
+    assert deleted == (["user", "bucket"] if delete_storage else [])
+
+
+@pytest.mark.parametrize("delete_storage", [False, True])
+def test_gcp_destroy_deletes_the_state_bucket_only_with_the_storage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, delete_storage: bool
+) -> None:
+    deleted: list[str] = []
+    monkeypatch.setattr(
+        gcp_provider,
+        "delete_terraform_state_bucket",
+        lambda spec: deleted.append(spec.terraform_state.bucket),
+    )
+
+    get_provider("gcp").finish_destroy(
+        ClusterSpec.from_dict(GCP_SPEC),
+        delete_compute_project=False,
+        delete_storage_project=False,
+        delete_storage=delete_storage,
+        state_dir=tmp_path,
+    )
+
+    assert bool(deleted) is delete_storage
+
+
+@dataclass
+class BootstrapRunner:
+    """Terraform as far as the Nebius project bootstrap uses it."""
+
+    present: tuple[str, ...] = ()
+    extra_env: dict[str, str] = field(default_factory=dict)
+    steps: list[object] = field(default_factory=list)
+
+    def initialize(self, _work_dir: Path, _spec: ClusterSpec) -> None:
+        self.steps.append("initialize")
+
+    def initialize_without_backend(self, _work_dir: Path) -> None:
+        self.steps.append("local state")
+
+    def state_list(self, _work_dir: Path) -> tuple[str, ...]:
+        return self.present
+
+    def apply_targets(self, _work_dir: Path, targets: tuple[str, ...]) -> None:
+        self.steps.append(("apply", targets))
+
+    def terraform_output(self, _work_dir: Path, name: str) -> str:
+        return {"project_id": "project-arena", "storage_project_id": STORAGE_PROJECT}[
+            name
+        ]
+
+
+@pytest.fixture
+def nebius_state(monkeypatch: pytest.MonkeyPatch) -> dict[str, str | None]:
+    """A tenant where the storage project and its state bucket may exist."""
+    tenant: dict[str, str | None] = {"storage_project": STORAGE_PROJECT}
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+
+    def found(spec: ClusterSpec) -> str | None:
+        tenant["looked_up"] = spec.nebius_cloud().storage_project_id
+        return tenant["storage_project"]
+
+    def bucket_exists(spec: ClusterSpec) -> bool:
+        return spec.nebius_cloud().storage_project_id == STORAGE_PROJECT
+
+    def fetch(spec: ClusterSpec) -> nebius_terraform.TerraformStateCredentials:
+        tenant["fetched_from"] = spec.nebius_cloud().storage_project_id
+        return KEYS
+
+    monkeypatch.setattr(nebius_provider, "find_storage_project_id", found)
+    monkeypatch.setattr(nebius_provider, "terraform_state_bucket_exists", bucket_exists)
+
+    def quotas(spec: ClusterSpec) -> None:
+        tenant["quotas_checked"] = spec.name
+
+    monkeypatch.setattr(nebius_provider, "fetch_terraform_state_credentials", fetch)
+    monkeypatch.setattr(nebius_provider, "require_region_quotas", quotas)
+    return tenant
+
+
+def test_an_empty_folder_opens_the_state_an_earlier_run_made(
+    nebius_state: dict[str, str | None], tmp_path: Path
+) -> None:
+    runner = BootstrapRunner(
+        present=(
+            "nebius_iam_v2_project.arena[0]",
+            "nebius_iam_v2_project.storage[0]",
+        )
+    )
+    state_dir = tmp_path / "terraform"
+
+    spec, opened_remote = nebius_provider._bootstrap_nebius_projects(
+        NEBIUS,
+        cast("TerraformRunner", runner),
+        tmp_path,
+        state_dir,
+        create_state_bucket=False,
+        prompt=None,
+    )
+
+    assert opened_remote
+    assert runner.steps == ["initialize"], "no projects are made again"
+    assert nebius_state["fetched_from"] == STORAGE_PROJECT
+    assert runner.extra_env == KEYS.environ()
+    assert nebius_terraform.read_terraform_state_credentials(state_dir) == KEYS
+    assert spec.nebius_cloud().storage_project_id == STORAGE_PROJECT
+
+
+def test_a_first_create_makes_the_projects_in_local_state(
+    nebius_state: dict[str, str | None], tmp_path: Path
+) -> None:
+    nebius_state["storage_project"] = None
+    runner = BootstrapRunner()
+
+    _spec, opened_remote = nebius_provider._bootstrap_nebius_projects(
+        NEBIUS,
+        cast("TerraformRunner", runner),
+        tmp_path,
+        tmp_path / "terraform",
+        create_state_bucket=True,
+        prompt=None,
+    )
+
+    assert not opened_remote
+    assert runner.steps == [
+        "local state",
+        (
+            "apply",
+            ("nebius_iam_v2_project.arena", "nebius_iam_v2_project.storage"),
+        ),
+    ]
+    assert "fetched_from" not in nebius_state
+    assert nebius_state["quotas_checked"] == NEBIUS.name
+
+
+def test_a_short_quota_stops_create_before_the_projects(
+    nebius_state: dict[str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    nebius_state["storage_project"] = None
+    runner = BootstrapRunner()
+
+    def short(_spec: ClusterSpec) -> None:
+        msg = "mk8s.cluster.count in eu-west1: needs 1"
+        raise click.ClickException(msg)
+
+    monkeypatch.setattr(nebius_provider, "require_region_quotas", short)
+
+    with pytest.raises(click.ClickException, match=r"mk8s\.cluster\.count"):
+        nebius_provider._bootstrap_nebius_projects(
+            NEBIUS,
+            cast("TerraformRunner", runner),
+            tmp_path,
+            tmp_path / "terraform",
+            create_state_bucket=True,
+            prompt=None,
+        )
+
+    assert runner.steps == []
+
+
+def test_a_resumed_create_does_not_check_quotas_again(
+    nebius_state: dict[str, str | None], tmp_path: Path
+) -> None:
+    runner = BootstrapRunner(
+        present=(
+            "nebius_iam_v2_project.arena[0]",
+            "nebius_iam_v2_project.storage[0]",
+        )
+    )
+
+    nebius_provider._bootstrap_nebius_projects(
+        NEBIUS,
+        cast("TerraformRunner", runner),
+        tmp_path,
+        tmp_path / "terraform",
+        create_state_bucket=True,
+        prompt=None,
+    )
+
+    assert "quotas_checked" not in nebius_state
+
+
+def test_destroy_never_makes_the_projects_it_cannot_find(
+    nebius_state: dict[str, str | None], tmp_path: Path
+) -> None:
+    nebius_state["storage_project"] = None
+    runner = BootstrapRunner()
+
+    with pytest.raises(click.ClickException, match="never created, or is already"):
+        nebius_provider._bootstrap_nebius_projects(
+            NEBIUS,
+            cast("TerraformRunner", runner),
+            tmp_path,
+            tmp_path / "terraform",
+            create_state_bucket=False,
+            prompt=None,
+        )
+
+    assert runner.steps == []
+
+
+def test_the_storage_project_is_found_by_its_name_in_the_tenant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[tuple[str, str]] = []
+
+    def find(
+        _service: list[str], name: str, parent_id: str, run: object
+    ) -> dict[str, object]:
+        asked.append((name, parent_id))
+        return {"metadata": {"id": STORAGE_PROJECT}}
+
+    monkeypatch.setattr(nebius_terraform, "_find_named_resource", find)
+
+    assert nebius_terraform.find_storage_project_id(NEBIUS) == STORAGE_PROJECT
+    assert asked == [(f"{NEBIUS.name}-storage", "tenant-e00abc")]
+
+
+def cli_answering(returncode: int, stderr: str = "") -> Callable[..., object]:
+    """A cloud CLI that answers every call with *returncode* and *stderr*."""
+
+    def run(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, returncode, "", stderr)
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stderr", "exists"),
+    [
+        (0, "", True),
+        (1, "error: bucket not found", False),
+    ],
+)
+@pytest.mark.usefixtures("nebius_cli")
+def test_each_cloud_says_whether_the_data_bucket_still_exists(
+    monkeypatch: pytest.MonkeyPatch, returncode: int, stderr: str, exists: bool
+) -> None:
+    monkeypatch.setattr(aws_terraform, "resolve_aws_executable", lambda: "aws")
+    monkeypatch.setattr(gcp_gcloud, "gcloud_executable", lambda: "gcloud")
+    run = cli_answering(returncode, stderr)
+    nebius = replace(
+        NEBIUS, nebius=replace(NEBIUS.nebius_cloud(), storage_project_id="project-e00s")
+    )
+
+    assert (
+        aws_terraform.bucket_exists(AWS, AWS.arena.storage.bucket, "data", run)
+        is exists
+    )
+    assert gcp_gcloud.data_bucket_exists(GCP, run) is exists
+    assert (
+        nebius_terraform.bucket_exists(nebius, nebius.arena.storage.bucket, "data", run)
+        is exists
+    )
+
+
+def test_a_cloud_that_cannot_say_whether_the_data_bucket_exists_stops_the_destroy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(aws_terraform, "resolve_aws_executable", lambda: "aws")
+    run = cli_answering(255, "An error occurred (403) Forbidden")
+
+    with pytest.raises(click.ClickException, match="Could not look up data bucket"):
+        aws_terraform.bucket_exists(AWS, AWS.arena.storage.bucket, "data", run)
+
+
+def test_a_nebius_data_bucket_is_gone_with_its_storage_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(nebius_provider, "find_storage_project_id", lambda _spec: None)
+
+    assert not get_provider("nebius").data_bucket_exists(NEBIUS)
+
+
+AWS_WITH_ACCOUNT = ClusterSpec.from_dict(
+    {**AWS_SPEC, "aws": {**AWS_SPEC["aws"], "account_id": ACCOUNT}}
+)
+
+
+class RecordingAws:
+    """The AWS CLI for a new account: no provisioner user yet, and only AWS's default GPU quotas."""
+
+    def __init__(self, arn: str = f"arn:aws:iam::{ACCOUNT}:user/admin") -> None:
+        self.arn = arn
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str], **_: object) -> subprocess.CompletedProcess:
+        args = argv[1:]
+        self.calls.append(args)
+        options = dict(zip(args[2::2], args[3::2], strict=False))
+        user = options.get("--user-name")
+        replies = {
+            ("sts", "get-caller-identity"): {
+                "Account": ACCOUNT,
+                "Arn": self.arn,
+            },
+            ("iam", "create-user"): {"User": {"Arn": PROVISIONER_ARN}},
+            ("iam", "list-access-keys"): {
+                "AccessKeyMetadata": []
+                if user == "byoc-provisioner"
+                else [{"AccessKeyId": "AKIA1"}]
+            },
+            ("iam", "create-access-key"): {
+                "AccessKey": {"AccessKeyId": "AKIA2", "SecretAccessKey": "secret"}
+            },
+            ("service-quotas", "list-service-quotas"): {"Quotas": []},
+            ("service-quotas", "get-aws-default-service-quota"): {
+                "Quota": {"Value": 0.0}
+            },
+        }
+        command = tuple(args[:2])
+        if command == ("iam", "get-user") and user == "byoc-provisioner":
+            return subprocess.CompletedProcess(argv, 254, "", "NoSuchEntity")
+        if command == ("configure", "get"):
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps(replies.get(command, {})), ""
+        )
+
+
+def resource_of(args: list[str]) -> str:
+    """The resource a recorded call acts on, when it names an IAM user."""
+    options = dict(zip(args[2::2], args[3::2], strict=False))
+    if args[0] == "iam" and "--user-name" in options:
+        return f"arn:aws:iam::{ACCOUNT}:user/{options['--user-name']}"
+    return "*"
+
+
+def test_eks_apply_checks_the_callers_role_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(aws_access, "resolve_aws_executable", lambda: "aws")
+
+    def run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        command = argv[1:3]
+        if command == ["sts", "get-caller-identity"]:
+            arn = f"arn:aws:sts::{ACCOUNT}:assumed-role/scoped/session"
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"Arn": arn}), "")
+        assert command == ["iam", "get-role"]
+        return subprocess.CompletedProcess(argv, 254, "", "AccessDenied")
+
+    with pytest.raises(click.ClickException, match="Allow iam:GetRole"):
+        aws_provider.AwsProvider().install_cni(
+            InstallCni(AWS_WITH_ACCOUNT, tmp_path, TerraformRunner(run=run))
+        )
+
+
+def test_the_install_policy_covers_bootstrap_quota_and_state_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(aws_terraform, "resolve_aws_executable", lambda: "aws")
+    monkeypatch.setenv("AWS_PROFILE", "admin")
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    aws = RecordingAws()
+
+    # Quota lookup and explicit bootstrap
+    require_caller_account(ACCOUNT, run=aws)
+    regions_with_gpu_quota(["eu-west-2"], run=aws)
+    bootstrap_provisioner(ACCOUNT, "eu-west-2", run=aws)
+    # Cluster-specific cleanup
+    terraform_state_bucket_exists(AWS_WITH_ACCOUNT, run=aws)
+    bucket_exists(
+        AWS_WITH_ACCOUNT, AWS_WITH_ACCOUNT.arena.storage.bucket, "data", run=aws
+    )
+    delete_access_keys(f"{AWS_WITH_ACCOUNT.name}-storage", run=aws)
+    delete_tfstate_user(AWS_WITH_ACCOUNT, run=aws)
+    delete_terraform_state_bucket(AWS_WITH_ACCOUNT, run=aws)
+
+    denied = [
+        f"aws {' '.join(args[:2])} on {resource_of(args)} needs {action}"
+        for args in aws.calls
+        for action in iam_actions(args[0], args[1])
+        if not allows(caller_policy(), action, resource_of(args))
+    ]
+    assert ("service-quotas", "get-aws-default-service-quota") in {
+        (args[0], args[1]) for args in aws.calls
+    }
+    assert not denied, "\n".join(denied)
+
+
+@pytest.mark.parametrize("has_account", [True, False])
+def test_cluster_lifecycle_uses_the_selected_account_without_shared_bootstrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_account: bool
+) -> None:
+    log = tmp_path / "aws-calls"
+    executable = tmp_path / "aws"
+    executable.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"with open({str(log)!r}, 'a') as stream:\n"
+        "    print(json.dumps(sys.argv[1:]), file=stream)\n"
+        "if sys.argv[1:3] == ['sts', 'get-caller-identity']:\n"
+        f"    print(json.dumps({{'Account': {ACCOUNT!r}, 'Arn': 'arn:aws:iam::{ACCOUNT}:role/cluster'}}))\n"
+        "elif sys.argv[1:3] == ['s3api', 'head-bucket']:\n"
+        "    print('404 Not Found', file=sys.stderr)\n"
+        "    sys.exit(254)\n"
+        "else:\n"
+        "    sys.exit(255)\n"
+    )
+    executable.chmod(0o700)
+    monkeypatch.setattr(aws_provider, "resolve_aws_executable", lambda: str(executable))
+    monkeypatch.setattr(
+        aws_terraform, "resolve_aws_executable", lambda: str(executable)
+    )
+    monkeypatch.setenv("AWS_PROFILE", "scoped-cluster")
+    for name in (
+        "AWS_DEFAULT_PROFILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    spec = AWS_WITH_ACCOUNT if has_account else ClusterSpec.from_dict(AWS_SPEC)
+
+    class Runner:
+        def prepare(self, spec, module_name, state_dir):
+            assert spec.aws_cloud().account_id == ACCOUNT
+            assert module_name == "aws"
+            return state_dir
+
+    provider = aws_provider.AwsProvider()
+    prepared, _ = provider.prepare(spec, Runner(), tmp_path, require_state_bucket=False)
+    assert prepared.aws_cloud().account_id == ACCOUNT
+    assert provider.open_state(spec, Runner(), tmp_path) is None
+    assert provider.remote_state_available(spec) is False
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [call[:2] for call in calls] == [
+        ["sts", "get-caller-identity"],
+        ["sts", "get-caller-identity"],
+        ["s3api", "head-bucket"],
+        ["sts", "get-caller-identity"],
+        ["s3api", "head-bucket"],
+    ]
+    assert all(
+        call[-2:] == ["--expected-bucket-owner", ACCOUNT]
+        for call in calls
+        if call[0] == "s3api"
+    )
+
+
+def test_explicit_bootstrap_declines_the_wrong_account(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(aws_terraform, "resolve_aws_executable", lambda: "aws")
+    for name in (
+        "AWS_DEFAULT_PROFILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    aws = RecordingAws()
+    with pytest.raises(click.ClickException, match="your AWS login is in account"):
+        bootstrap_provisioner("123456789013", "eu-west-2", run=aws)
+    assert [call[:2] for call in aws.calls] == [["sts", "get-caller-identity"]]
+
+
+@pytest.mark.parametrize(
+    ("arn", "error"),
+    [
+        (PROVISIONER_ARN, "cannot finish deleting cluster IAM roles"),
+        ("", "did not return an IAM user or role ARN"),
+    ],
+)
+def test_aws_teardown_refuses_unsuitable_identity_before_state_lookup(
+    monkeypatch: pytest.MonkeyPatch, arn: str, error: str
+) -> None:
+    monkeypatch.setattr(aws_terraform, "resolve_aws_executable", lambda: "aws")
+    for name in (
+        "AWS_DEFAULT_PROFILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    aws = RecordingAws(arn)
+    monkeypatch.setattr(
+        aws_provider,
+        "require_caller_account",
+        lambda account, cluster_teardown: require_caller_account(
+            account, run=aws, cluster_teardown=cluster_teardown
+        ),
+    )
+    with pytest.raises(click.ClickException, match=error):
+        aws_provider.AwsProvider().remote_state_available(AWS_WITH_ACCOUNT)
+    assert [call[:2] for call in aws.calls] == [["sts", "get-caller-identity"]]
+
+
+def test_profile_with_static_aws_credentials_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_PROFILE", "scoped-cluster")
+    monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "static-access-key")
+    aws = RecordingAws()
+    with pytest.raises(
+        click.ClickException, match="Choose an AWS profile or environment"
+    ):
+        require_caller_account(ACCOUNT, run=aws)
+    assert not aws.calls
+
+
+@pytest.mark.parametrize(
+    ("status", "can_delete", "delete_gateway"),
+    [
+        ("MISSING", False, True),
+        ("FAILED", False, True),
+        ("ACTIVE", False, False),
+        ("ACTIVE", True, False),
+        ("UPDATING", True, True),
+    ],
+)
+def test_cleanup_preflight_requires_existing_eks_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    can_delete: bool,
+    delete_gateway: bool,
+) -> None:
+    aws = tmp_path / "aws"
+    aws.write_text(
+        "#!/bin/sh\n"
+        'test "$1 $2" = "eks describe-cluster" || exit 2\n'
+        + (
+            f"echo {status}\n"
+            if status != "MISSING"
+            else "echo ResourceNotFoundException >&2\nexit 254\n"
+        )
+    )
+    aws.chmod(0o700)
+    monkeypatch.setattr(aws_access, "resolve_aws_executable", lambda: str(aws))
+    calls = tmp_path / "kubectl-calls"
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text(
+        "#!/bin/sh\n"
+        'test -f "$KUBECONFIG" || exit 2\n'
+        f'echo "$*" >> "{calls}"\n'
+        + ("echo yes\n" if can_delete else "echo no\nexit 1\n")
+    )
+    kubectl.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    writes = []
+
+    def write_kubeconfig(_name: str, _region: str, path: Path) -> None:
+        path.touch()
+        writes.append(path)
+
+    monkeypatch.setattr(aws_access, "write_eks_kubeconfig", write_kubeconfig)
+    active = status in ("ACTIVE", "UPDATING")
+    if active and not can_delete:
+        with pytest.raises(click.ClickException, match="cannot delete services"):
+            aws_access.require_cluster_cleanup_access(
+                "fixture-eks", "us-east-2", delete_gateway=delete_gateway
+            )
+    else:
+        aws_access.require_cluster_cleanup_access(
+            "fixture-eks", "us-east-2", delete_gateway=delete_gateway
+        )
+
+    if active:
+        resources = ["services"]
+        if delete_gateway:
+            resources.append("gateways.gateway.networking.k8s.io")
+        assert calls.read_text().splitlines() == [
+            f"auth can-i delete {resource} --namespace arena --request-timeout=15s"
+            for resource in resources
+        ]
+    assert bool(writes) is active
+    assert all(not path.exists() for path in writes)
+
+
+def test_eks_access_uses_the_iam_role_and_preserves_its_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    role = f"arn:aws:iam::{ACCOUNT}:role/sandbox/path/scoped-cluster"
+    session = f"arn:aws:sts::{ACCOUNT}:assumed-role/scoped-cluster/session"
+    principals = []
+    monkeypatch.setattr(aws_access, "resolve_aws_executable", lambda: "aws")
+    monkeypatch.setattr(aws_access.time, "sleep", lambda _seconds: None)
+
+    def run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "kubectl":
+            return subprocess.CompletedProcess(argv, 0, "yes", "")
+        if argv[1:3] == ["sts", "get-caller-identity"]:
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"Arn": session}), ""
+            )
+        if argv[1:3] == ["iam", "get-role"]:
+            return subprocess.CompletedProcess(argv, 0, role, "")
+        principals.append(argv[argv.index("--principal-arn") + 1])
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    aws_access.ensure_caller_cluster_admin(
+        "fixture-eks", "us-east-2", tmp_path / "kubeconfig", run
+    )
+    assert principals == [role, role]

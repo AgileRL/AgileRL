@@ -7,18 +7,23 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import click
 
+from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
 from agilerl.byoc.provisioning.inference import (
     DEFAULT_INFERENCE_TLS_SECRET_NAME,
     normalize_inference_domain,
     resolve_inference_hostname_template,
 )
+from agilerl.byoc.provisioning.kubectl import AGENT_RELEASE
 from agilerl.byoc.provisioning.providers.aws.access import (
+    caller_eks_principal,
+    eks_cluster_is_active,
     ensure_caller_cluster_admin,
 )
 from agilerl.byoc.provisioning.providers.aws.autoscaler import (
@@ -26,56 +31,72 @@ from agilerl.byoc.provisioning.providers.aws.autoscaler import (
 )
 from agilerl.byoc.provisioning.providers.aws.cilium import (
     api_server_host,
+    cilium_behind,
     ensure_cilium,
-    ensure_coredns_addon,
+    native_routing_cidr,
+    upgrade_cilium,
+)
+from agilerl.byoc.provisioning.providers.aws.cilium_agents import (
+    replace_outdated_agents,
 )
 from agilerl.byoc.provisioning.providers.aws.filesystem import (
+    ensure_default_storage_class,
     ensure_efs_storage_class,
+    release_volumes,
 )
 from agilerl.byoc.provisioning.providers.aws.gateway import (
     WEBHOOK_CERT_DIRECTORY,
     configure_eks_gateway,
     delete_eks_gateway,
+    delete_load_balancer_service,
 )
 from agilerl.byoc.provisioning.providers.aws.gpu import (
     ensure_gpu_startup_taint,
     ensure_nvidia_device_plugin,
 )
+from agilerl.byoc.provisioning.providers.aws.jobs import (
+    delete_job_leftovers,
+    job_machines,
+    legacy_name_prefix,
+    prepare_job_vms,
+    regions_with_gpu_quota,
+)
 from agilerl.byoc.provisioning.providers.aws.kubeconfig import (
-    build_eks_kubeconfig_argv,
+    kubeconfig_server,
     resolve_aws_executable,
+    write_eks_kubeconfig,
 )
-from agilerl.byoc.provisioning.providers.aws.provisioner import (
-    use_provisioner_profile,
-)
+from agilerl.byoc.provisioning.providers.aws.provisioner import require_caller_account
 from agilerl.byoc.provisioning.providers.aws.spec import (
     AwsSpec,
-    registration_payload,
-    resource_classes,
-    spec_from_stored_row,
 )
 from agilerl.byoc.provisioning.providers.aws.terraform import (
     TFSTATE_BACKEND_CREDENTIALS_FILE,
     TFSTATE_BACKEND_PROFILE,
+    bucket_exists,
+    coredns_import_ids,
     credentials_path,
     delete_access_keys,
-    delete_cluster_terraform_state,
     delete_terraform_state_bucket,
     delete_tfstate_user,
     ensure_terraform_state_bucket,
     ensure_terraform_state_credentials,
     iam_user_exists,
     read_terraform_state_credentials,
+    route_import_ids,
     terraform_state_bucket_exists,
     write_terraform_state_profile,
 )
 from agilerl.byoc.provisioning.providers.base import (
+    AdoptResources,
+    BeforeDestroy,
     CreatedProjectsQuery,
-    DeleteGateway,
     DestroyDeferred,
     DestroyExclusions,
     EnsureGateway,
     InstallCni,
+    query_concurrently,
+    refuse_destroy_while_job_vms,
 )
 from agilerl.byoc.provisioning.runtime_class import ensure_gpu_runtime_class
 from agilerl.byoc.provisioning.spec import ClusterSpec
@@ -84,6 +105,7 @@ from agilerl.byoc.provisioning.terraform import (
     ClusterOutputs,
     TerraformRunner,
     absolute_path,
+    worker_node_group_ids,
 )
 
 AWS_EKS_CLUSTER_RESOURCE = "aws_eks_cluster.arena"
@@ -96,6 +118,7 @@ AWS_STORAGE_IAM_RESOURCES = (
 AWS_OBJECT_STORAGE_RESOURCES = (
     "aws_s3_bucket.arena_data",
     "aws_s3_bucket_public_access_block.arena_data",
+    "aws_s3_bucket_lifecycle_configuration.arena_data",
     *AWS_STORAGE_IAM_RESOURCES,
 )
 # byoc-provisioner cannot list instance profiles or IAM user groups.
@@ -107,23 +130,25 @@ AWS_ROLE_IAM_RESOURCES = (
     "aws_iam_role_policy.cilium_eni",
     "aws_iam_role.efs_csi",
     "aws_iam_role_policy_attachment.efs_csi",
+    "aws_iam_role.ebs_csi",
+    "aws_iam_role_policy_attachment.ebs_csi",
     "aws_iam_role.load_balancer_controller",
     "aws_iam_policy.load_balancer_controller",
     "aws_iam_role_policy_attachment.load_balancer_controller",
     "aws_iam_role.cluster_autoscaler",
     "aws_iam_role_policy.cluster_autoscaler",
+    "aws_iam_role.provisioner",
+    "aws_iam_role_policy.provisioner",
+    "aws_iam_instance_profile.job_vm",
+    "aws_iam_role.job_vm",
 )
 
 
 def caller_iam_resources(delete_storage: bool) -> tuple[str, ...]:
-    """Return IAM addresses destroyed after the byoc profile is dropped."""
+    """Return IAM addresses destroyed after the infrastructure."""
     if delete_storage:
         return (*AWS_ROLE_IAM_RESOURCES, *AWS_STORAGE_IAM_RESOURCES)
     return AWS_ROLE_IAM_RESOURCES
-
-
-def _keep_aws_profile() -> None:
-    """Leave the process AWS identity unchanged."""
 
 
 def _aws_values(spec: ClusterSpec) -> AwsSpec:
@@ -134,23 +159,17 @@ def _aws_values(spec: ClusterSpec) -> AwsSpec:
     raise click.ClickException(msg)
 
 
-def _worker_node_group_ids(value: object) -> dict[str, str]:
-    """Return worker node group ids, or an empty map when there are none."""
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        msg = "Terraform output worker_node_group_ids must be a string map."
-        raise click.ClickException(msg)
-    ids: dict[str, str] = {}
-    for name, group_id in value.items():
-        if not isinstance(name, str) or not name.strip():
-            msg = "Terraform output worker_node_group_ids must be a string map."
-            raise click.ClickException(msg)
-        if not isinstance(group_id, str) or not group_id.strip():
-            msg = "Terraform output worker_node_group_ids must be a string map."
-            raise click.ClickException(msg)
-        ids[name] = group_id
-    return ids
+def _for_caller_account(
+    spec: ClusterSpec, cluster_teardown: bool = False
+) -> ClusterSpec:
+    """Use the recorded account, or bind a legacy spec to this AWS identity."""
+    values = _aws_values(spec)
+    account = require_caller_account(
+        values.account_id, cluster_teardown=cluster_teardown
+    )
+    if values.account_id is None:
+        return replace(spec, aws=replace(values, account_id=account))
+    return spec
 
 
 def _optional_string(value: object) -> str | None:
@@ -164,6 +183,7 @@ class AwsProvider:
     name = "aws"
     display_name = "AWS"
     terraform_module = "aws"
+    edge_module_version = "2.6.0"
     cluster_address = AWS_EKS_CLUSTER_RESOURCE
     # The CNI install applies only the cluster. This node group marks a finished apply.
     provisioned_addresses = (
@@ -171,44 +191,12 @@ class AwsProvider:
         AWS_EKS_SYSTEM_NODE_GROUP_RESOURCE,
     )
 
-    def __init__(self) -> None:
-        self.restore_caller_profile: Callable[[], None] = _keep_aws_profile
-
     def validate(self, spec: ClusterSpec) -> None:
         """Reject a spec this provider cannot apply."""
         _aws_values(spec)
         if resolve_aws_executable() is None:
             msg = "AWS CLI not found. Install it and add aws to PATH."
             raise click.ClickException(msg)
-
-    def needs_stored_config(self, spec: ClusterSpec) -> bool:
-        """Return whether Arena may still hold ids the spec omitted."""
-        _aws_values(spec)
-        return False
-
-    def recover(self, spec: ClusterSpec, stored: dict[str, object]) -> ClusterSpec:
-        """Fill omitted ids from the config Arena stored for this cluster."""
-        _aws_values(spec)
-        return spec
-
-    def registration_payload(
-        self,
-        spec: ClusterSpec,
-        project_id: str | None = None,
-        storage_project_id: str | None = None,
-    ) -> dict[str, object]:
-        """Return the ``byocProvider`` body sent when registering the cluster."""
-        return registration_payload(spec)
-
-    def resource_classes(
-        self, spec: ClusterSpec, worker_node_group_ids: dict[str, str]
-    ) -> list:
-        """Build GPU resource classes for provisioned EKS worker groups."""
-        return resource_classes(spec, worker_node_group_ids=worker_node_group_ids)
-
-    def spec_from_stored_row(self, row: dict[str, object]) -> ClusterSpec:
-        """Rebuild an AWS cluster spec from an Arena byoc cluster record."""
-        return spec_from_stored_row(row)
 
     def prepare(
         self,
@@ -224,7 +212,7 @@ class AwsProvider:
         :param require_state_bucket: When false, a missing state bucket is left alone.
         """
         self.validate(spec)
-        self.restore_caller_profile = use_provisioner_profile(_aws_values(spec).region)
+        spec = _for_caller_account(spec)
         work_dir = runner.prepare(
             spec, module_name=self.terraform_module, state_dir=state_dir
         )
@@ -246,7 +234,7 @@ class AwsProvider:
         state_dir: Path,
     ) -> Path | None:
         """Initialize remote Terraform state, or ``None`` when nothing was provisioned."""
-        use_provisioner_profile(_aws_values(spec).region)
+        spec = _for_caller_account(spec)
         if not terraform_state_bucket_exists(spec):
             return None
         ensure_terraform_state_credentials(spec, state_dir=state_dir)
@@ -318,7 +306,7 @@ class AwsProvider:
             listed = missing or ["worker_node_group_ids"]
             msg = f"Terraform outputs missing required values: {', '.join(listed)}."
             raise click.ClickException(msg)
-        worker_ids = _worker_node_group_ids(values.get("worker_node_group_ids"))
+        worker_ids = worker_node_group_ids(values.get("worker_node_group_ids"))
         kubeconfig_path = absolute_path(output_dir) / "kubeconfig"
         kubeconfig_path.parent.mkdir(parents=True, exist_ok=True)
         cluster_name = values["cluster_name"]
@@ -329,25 +317,7 @@ class AwsProvider:
         if resolve_aws_executable() is None:
             msg = "AWS CLI not found. Install it and add aws to PATH."
             raise click.ClickException(msg)
-        argv = build_eks_kubeconfig_argv(
-            cluster_name=cluster_name,
-            region=region,
-            kubeconfig_path=kubeconfig_path,
-        )
-        try:
-            result = run(argv, check=False, text=True)
-        except FileNotFoundError as exc:
-            msg = "AWS CLI not found. Install it and add aws to PATH."
-            raise click.ClickException(msg) from exc
-        if result.returncode != 0:
-            msg = (
-                "Could not retrieve kubeconfig from EKS "
-                f"({argv[0]} exited {result.returncode})."
-            )
-            raise click.ClickException(msg)
-        if not kubeconfig_path.is_file():
-            msg = "AWS CLI did not write a kubeconfig file."
-            raise click.ClickException(msg)
+        write_eks_kubeconfig(cluster_name, region, kubeconfig_path, run)
         return ClusterOutputs(
             cluster_name=cluster_name,
             context=str(values["context"]),
@@ -361,6 +331,7 @@ class AwsProvider:
             efs_file_system_id=_optional_string(values.get("efs_file_system_id")),
             vpc_id=_optional_string(values.get("vpc_id")),
             cluster_endpoint=str(values["cluster_endpoint"]),
+            job_network=values.get("job_network"),
         )
 
     def install_cni(self, query: InstallCni) -> None:
@@ -368,6 +339,7 @@ class AwsProvider:
         spec = query.spec
         work_dir = query.work_dir
         runner = query.runner
+        principal = caller_eks_principal(run=runner.run)
         runner.apply_targets(work_dir, (AWS_EKS_CLUSTER_RESOURCE,))
         endpoint = runner.terraform_output(work_dir, "cluster_endpoint")
         if not isinstance(endpoint, str) or not endpoint:
@@ -375,24 +347,50 @@ class AwsProvider:
             raise click.ClickException(msg)
         values = _aws_values(spec)
         kubeconfig_path = work_dir / "kubeconfig"
-        argv = build_eks_kubeconfig_argv(
+        write_eks_kubeconfig(spec.name, values.region, kubeconfig_path, runner.run)
+        ensure_caller_cluster_admin(
+            cluster_name=spec.name,
+            region=values.region,
+            kubeconfig_path=kubeconfig_path,
+            principal_arn=principal,
+        )
+        ensure_cilium(
+            kubeconfig_path=kubeconfig_path,
+            api_server_host=api_server_host(endpoint),
+            routed_cidr=native_routing_cidr(values),
+            wait=False,
+        )
+
+    def cni_behind(self, cilium: Mapping[str, Any] | None) -> bool:
+        """Cilium agents older than the pinned release, or a restart run that stopped part way."""
+        return cilium_behind(cilium)
+
+    def upgrade_cni(
+        self, spec: ClusterSpec, work_dir: Path, confirm: Callable[[str], None]
+    ) -> None:
+        """Upgrade Cilium to the pinned release, restarting agents one node at a time.
+
+        It uses the caller's AWS identity and gives it cluster admin, as
+        ``install_cni`` does.
+        """
+        self.validate(spec)
+        values = _aws_values(_for_caller_account(spec))
+        kubeconfig_path = work_dir / "kubeconfig"
+        write_eks_kubeconfig(spec.name, values.region, kubeconfig_path)
+        ensure_caller_cluster_admin(
             cluster_name=spec.name,
             region=values.region,
             kubeconfig_path=kubeconfig_path,
         )
-        result = runner.run(argv, check=False, text=True)
-        if result.returncode != 0:
-            msg = "Could not retrieve kubeconfig from EKS."
-            raise click.ClickException(msg)
-        ensure_caller_cluster_admin(cluster_name=spec.name, region=values.region)
-        ensure_cilium(
+        upgrade_cilium(
             kubeconfig_path=kubeconfig_path,
-            api_server_host=api_server_host(endpoint),
-            wait=False,
+            api_server_host=api_server_host(kubeconfig_server(kubeconfig_path)),
+            routed_cidr=native_routing_cidr(values),
+            confirm=confirm,
         )
 
     def post_apply(self, spec: ClusterSpec, outputs: ClusterOutputs) -> ClusterOutputs:
-        """Install Cilium, CoreDNS, storage, the device plugin, and Gateway API."""
+        """Install Cilium, the default StorageClass, storage, the device plugin, and Gateway API."""
         values = _aws_values(spec)
         endpoint = outputs.cluster_endpoint
         if not endpoint:
@@ -401,8 +399,9 @@ class AwsProvider:
         ensure_cilium(
             kubeconfig_path=outputs.kubeconfig_path,
             api_server_host=api_server_host(endpoint),
+            routed_cidr=native_routing_cidr(values),
         )
-        ensure_coredns_addon(cluster_name=outputs.cluster_name, region=values.region)
+        ensure_default_storage_class(outputs.kubeconfig_path)
         arena = spec.arena
         inference = arena.inference
         inference_domain = normalize_inference_domain(inference.domain)
@@ -444,6 +443,8 @@ class AwsProvider:
                 kubeconfig_path=outputs.kubeconfig_path,
                 file_system_id=file_system_id,
             )
+        if spec.values.customer_job_vms:
+            prepare_job_vms(outputs, values.region)
         parent_refs = self.ensure_gateway(
             EnsureGateway(
                 spec,
@@ -451,6 +452,8 @@ class AwsProvider:
                 {"vpc_id": outputs.vpc_id},
             )
         )
+        # Helm and the Gateway API config only mark agents out of date.
+        replace_outdated_agents(outputs.kubeconfig_path)
         if parent_refs is None:
             return outputs
         return replace(outputs, gateway_api_parent_refs=parent_refs)
@@ -482,59 +485,69 @@ class AwsProvider:
             webhook_cert_dir=cert_root.parent / WEBHOOK_CERT_DIRECTORY,
         )
 
-    def import_ids(self, spec: ClusterSpec) -> dict[str, str]:
-        """Return existing resources Terraform should adopt."""
-        _aws_values(spec)
-        return {}
+    def import_ids(self, query: AdoptResources) -> dict[str, str]:
+        """Return existing resources Terraform should adopt.
 
-    def assert_can_delete_storage_project(
-        self,
-        spec: ClusterSpec,
-        delete_storage_project: bool,
-        created_storage_project: bool = False,
-    ) -> None:
-        """Reject deletion of a storage project AWS does not have."""
-        _aws_values(spec)
-        if delete_storage_project:
-            msg = (
-                "--delete-storage-project deletes a Nebius storage project. "
-                "AWS clusters have no storage project. Pass --delete-storage to "
-                "delete the experiment bucket."
-            )
-            raise click.ClickException(msg)
+        They are a CoreDNS add-on made outside it, and routes a module before
+        2.2.1 declared inside its route tables.
+        """
+        spec = query.spec
+        return {
+            **coredns_import_ids(
+                cluster_name=spec.name, region=_aws_values(spec).region
+            ),
+            **route_import_ids(query.runner.state_attributes(query.work_dir)),
+        }
 
     def created_projects(self, query: CreatedProjectsQuery) -> tuple[bool, bool]:
         """Return whether compute and storage projects were omitted from the spec."""
         _aws_values(query.spec)
         return (False, False)
 
-    def delete_gateway(self, query: DeleteGateway) -> None:
-        """Delete the Cilium Gateway so its NLB is released before Terraform destroy."""
+    def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
+        """Refuse while the provisioner's job VMs or reservations remain in a job region."""
+        if not spec.values.customer_job_vms:
+            return
+        prefixes = (spec.name_prefix(), legacy_name_prefix(spec.name))
+        for region in _aws_values(spec).regions:
+            refuse_destroy_while_job_vms(job_machines(prefixes, region), region)
+
+    def before_destroy(self, query: BeforeDestroy) -> None:
+        """Refuse while job VMs remain, then delete what would block or outlive destroy.
+
+        That is the provisioner's NAT gateways, addresses and job groups in
+        each job region, then the Gateway, the jobs NLB and the volumes.
+        """
         spec = query.spec
         work_dir = query.work_dir
         runner = query.runner
-        if not spec.arena.gateway.enable:
-            return
-        if AWS_EKS_CLUSTER_RESOURCE not in runner.state_list(work_dir):
+        job_vms = spec.values.customer_job_vms
+        if not spec.arena.gateway.enable and not job_vms:
             return
         values = _aws_values(spec)
+        if job_vms:
+            self.refuse_while_job_vms(spec)
+            prefixes = (spec.name_prefix(), legacy_name_prefix(spec.name))
+            query_concurrently(
+                lambda region: delete_job_leftovers(prefixes, region), values.regions
+            )
+        if AWS_EKS_CLUSTER_RESOURCE not in runner.state_list(work_dir):
+            return
+        if not eks_cluster_is_active(spec.name, values.region, run=runner.run):
+            return
         kubeconfig_path = work_dir / "kubeconfig"
-        argv = build_eks_kubeconfig_argv(
-            cluster_name=spec.name,
-            region=values.region,
-            kubeconfig_path=kubeconfig_path,
-        )
-        result = runner.run(argv, check=False, text=True)
-        if result.returncode != 0:
-            msg = "Could not retrieve kubeconfig from EKS."
-            raise click.ClickException(msg)
-        delete_eks_gateway(
-            kubeconfig_path=kubeconfig_path,
-            gateway_name=spec.arena.gateway.name,
-        )
+        write_eks_kubeconfig(spec.name, values.region, kubeconfig_path, runner.run)
+        if spec.arena.gateway.enable:
+            delete_eks_gateway(
+                kubeconfig_path=kubeconfig_path,
+                gateway_name=spec.arena.gateway.name,
+            )
+        if job_vms:
+            delete_load_balancer_service(kubeconfig_path, AGENT_RELEASE)
+        release_volumes(kubeconfig_path)
 
     def destroy_exclusions(self, query: DestroyExclusions) -> tuple[str, ...]:
-        """Return Terraform addresses the byoc profile must leave in place."""
+        """Return Terraform addresses removed separately from the infrastructure."""
         spec = query.spec
         delete_storage = query.delete_storage
         _aws_values(spec)
@@ -544,13 +557,12 @@ class AwsProvider:
         return (*AWS_OBJECT_STORAGE_RESOURCES, *deferred)
 
     def destroy_deferred(self, query: DestroyDeferred) -> None:
-        """Destroy IAM as the caller. The byoc user cannot delete these roles."""
+        """Destroy cluster IAM after the infrastructure."""
         spec = query.spec
         work_dir = query.work_dir
         runner = query.runner
         delete_storage = query.delete_storage
         _aws_values(spec)
-        self.restore_caller_profile()
         click.echo("Deleting IAM as the calling AWS user.")
         storage_user = f"{spec.name}-storage"
         # IAM refuses to delete a user that still has keys Terraform does not track.
@@ -558,32 +570,41 @@ class AwsProvider:
             delete_access_keys(storage_user, run=subprocess.run)
         runner.destroy(work_dir, only=caller_iam_resources(delete_storage))
 
+    def gpu_quota_regions(self, spec: ClusterSpec) -> list[str]:
+        """Return the regions Arena offers where the account has GPU quota."""
+        _for_caller_account(spec)
+        offered = [region.name for region in CLUSTER_DEFAULTS.providers["aws"].regions]
+        return regions_with_gpu_quota(offered)
+
     def remote_state_available(self, spec: ClusterSpec) -> bool:
-        """Return whether destroy can open this cluster's remote Terraform state."""
-        _aws_values(spec)
-        return True
+        """Return whether this cluster's Terraform state bucket still exists."""
+        return terraform_state_bucket_exists(
+            _for_caller_account(spec, cluster_teardown=True)
+        )
+
+    def data_bucket_exists(self, spec: ClusterSpec) -> bool:
+        """Return whether this cluster's data bucket still exists."""
+        return bucket_exists(
+            _for_caller_account(spec), spec.arena.storage.bucket, "data"
+        )
 
     def finish_destroy(
         self,
         spec: ClusterSpec,
         delete_compute_project: bool,
         delete_storage_project: bool,
-        delete_all: bool,
+        delete_storage: bool,
         state_dir: Path,
     ) -> None:
-        """Delete this cluster's state IAM, then its state bucket."""
+        """With the storage, delete this cluster's state IAM, then its state bucket."""
         _aws_values(spec)
-        if not delete_all:
+        if not delete_storage:
             return
         delete_tfstate_user(spec)
         delete_terraform_state_bucket(spec)
         path = credentials_path(state_dir)
         if path.is_file():
             path.unlink()
-
-    def delete_terraform_state(self, spec: ClusterSpec, state_dir: Path) -> None:
-        """Delete this cluster's Terraform state object. The state bucket is kept."""
-        delete_cluster_terraform_state(spec, state_dir=state_dir)
 
 
 AWS = AwsProvider()

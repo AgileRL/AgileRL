@@ -12,10 +12,10 @@ from typing import Any
 
 import click
 
-from agilerl.byoc.cluster_helm import helm_available
 from agilerl.byoc.provisioning.kubectl import (
     KubectlRun,
     apply_manifests,
+    helm_available,
     kubeconfig_env,
     require_kubectl,
 )

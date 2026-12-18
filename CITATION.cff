@@ -13,7 +13,7 @@ authors:
     affiliation: AgileRL
 repository-code: 'https://github.com/AgileRL/AgileRL'
 url: 'https://agilerl.com'
-repository: 'https://docs.arena.agilerl.com'
+repository: 'https://docs.agilerl.com'
 abstract: >-
   agilerl is the command-line interface and Python SDK for
   AgileRL Arena, a platform for post-training LLMs with

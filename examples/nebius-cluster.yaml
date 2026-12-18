@@ -43,7 +43,7 @@ nebius:
     system:
         min_node_count: 2
         max_node_count: 10
-        platform: cpu-e2
+        platform: cpu-d3
         preset: 2vcpu-8gb
     workers:
         - name: workers
@@ -54,7 +54,7 @@ nebius:
           gpu_drivers_preset: cuda13.0
     object_storage:
         # Maximum bucket capacity in GiB.
-        size_gib: 1024
+        size_gib: 1000
     shared_filesystem:
         # Set false to create no shared filesystem or node mounts.
         provision: true

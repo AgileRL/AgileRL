@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "arena-cluster-gcp",
+  "provider": "gcp",
+  "version": "2.5.0",
+  "orchestration": "gcp.v2",
+  "terraform_version": ">= 1.10.0",
+  "archive": "module.tar.gz",
+  "digest": "sha256:2cb52a047b3d83ba5254d0d1954e4a3fdb4baa66d7078849fb53bff65ee9b9fd",
+  "files": [
+    "main.tf",
+    "outputs.tf",
+    "variables.tf"
+  ]
+}

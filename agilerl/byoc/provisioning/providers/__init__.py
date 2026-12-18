@@ -7,13 +7,6 @@ from __future__ import annotations
 
 from agilerl.byoc.provisioning.providers.base import CloudProvider
 
-PROVIDER_NAMES = ("nebius", "aws")
-
-
-def provider_names() -> tuple[str, ...]:
-    """Return the cloud providers the CLI can provision."""
-    return PROVIDER_NAMES
-
 
 def get_provider(name: str) -> CloudProvider:
     """Return the cloud provider named *name*.
@@ -31,5 +24,10 @@ def get_provider(name: str) -> CloudProvider:
         from agilerl.byoc.provisioning.providers.aws.provider import AWS
 
         return AWS
+    if name == "gcp":
+        # Cycle: gcp.provider imports terraform, which imports get_provider.
+        from agilerl.byoc.provisioning.providers.gcp.provider import GCP
+
+        return GCP
     msg = f"Unsupported cluster provider {name!r}."
     raise ValueError(msg)

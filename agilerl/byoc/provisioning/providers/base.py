@@ -5,19 +5,77 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+
+import click
 
 if TYPE_CHECKING:
     # Imported only for annotations. Loading these from the spec module would
     # cycle through this package.
-    from agilerl.byoc.cluster_register import ClusterResourceClass
     from agilerl.byoc.provisioning.spec import ClusterSpec
     from agilerl.byoc.provisioning.terraform import (
         ClusterOutputs,
         TerraformRunner,
     )
+
+Item = TypeVar("Item")
+Answer = TypeVar("Answer")
+# The most cloud CLI processes a quota precheck runs at once.
+QUOTA_QUERY_WORKERS = 12
+
+
+def owns_job_machine(
+    name: str, owner: str | None, name_prefixes: tuple[str, ...]
+) -> bool:
+    """Return whether this cluster's provisioner made a job VM or reservation.
+
+    Every cloud's rule: the provisioner's owner label or tag decides, so a
+    resource another cluster made under a name that happens to start like
+    ours is left out. One with no owner label counts when its name starts
+    with one of the cluster's prefixes and a hyphen, so the destroy never
+    runs under a VM of the cluster's that lost its label.
+
+    :param name: The resource's name, or ``""`` when it has none.
+    :param owner: Its owner label or tag value, or ``None`` when it has none.
+    :param name_prefixes: The cluster's provisioner name prefixes.
+    """
+    if owner is not None:
+        return owner in name_prefixes
+    return any(name.startswith(f"{prefix}-") for prefix in name_prefixes)
+
+
+def refuse_destroy_while_job_vms(left: list[str], where: str) -> None:
+    """Refuse to destroy while the provisioner's VMs or reservations remain.
+
+    :param left: The VMs and reservations still there.
+    :param where: Where they are, for the message.
+    :raises click.ClickException: When ``left`` is not empty.
+    """
+    # Destroy deletes their network and identity, and nothing would clean them up.
+    if left:
+        msg = (
+            f"Job VMs or reservations are still in {where}: {', '.join(left)}. "
+            "Wait for the cluster's jobs to finish, or cancel them in Arena, "
+            "then destroy again."
+        )
+        raise click.ClickException(msg)
+
+
+def query_concurrently(
+    query: Callable[[Item], Answer], items: list[Item]
+) -> list[Answer]:
+    """Return ``query(item)`` for each of *items*, in order, a few at a time.
+
+    Each query is one or more cloud CLI calls, so they run on threads, at most
+    :data:`QUOTA_QUERY_WORKERS` at once. The first failure, in *items* order,
+    is raised.
+    """
+    with ThreadPoolExecutor(max_workers=QUOTA_QUERY_WORKERS) as pool:
+        return list(pool.map(query, items))
 
 
 @dataclass(frozen=True)
@@ -41,6 +99,15 @@ class InstallCni:
 
 
 @dataclass(frozen=True)
+class AdoptResources:
+    """Terraform work dir, with state open, for finding resources to adopt."""
+
+    spec: ClusterSpec
+    work_dir: Path
+    runner: TerraformRunner
+
+
+@dataclass(frozen=True)
 class EnsureGateway:
     """Gateway settings, the kubeconfig kubectl uses, and the durable kubeconfig."""
 
@@ -52,8 +119,8 @@ class EnsureGateway:
 
 
 @dataclass(frozen=True)
-class DeleteGateway:
-    """Terraform work dir for deleting the gateway before destroy."""
+class BeforeDestroy:
+    """Terraform work dir for the step before destroy."""
 
     spec: ClusterSpec
     work_dir: Path
@@ -84,33 +151,13 @@ class CloudProvider(Protocol):
     name: str
     display_name: str
     terraform_module: str
+    # The first module release that makes the cluster's edge node.
+    edge_module_version: str
     cluster_address: str
     provisioned_addresses: tuple[str, ...]
 
     def validate(self, spec: ClusterSpec) -> None:
         """Reject a spec this provider cannot apply."""
-
-    def needs_stored_config(self, spec: ClusterSpec) -> bool:
-        """Return whether Arena may still hold ids the spec omitted."""
-
-    def recover(self, spec: ClusterSpec, stored: dict[str, object]) -> ClusterSpec:
-        """Fill omitted ids from the config Arena stored for this cluster."""
-
-    def registration_payload(
-        self,
-        spec: ClusterSpec,
-        project_id: str | None = None,
-        storage_project_id: str | None = None,
-    ) -> dict[str, object]:
-        """Return the ``byocProvider`` body sent when registering the cluster."""
-
-    def resource_classes(
-        self, spec: ClusterSpec, worker_node_group_ids: dict[str, str]
-    ) -> list[ClusterResourceClass]:
-        """Build GPU resource classes for provisioned worker groups."""
-
-    def spec_from_stored_row(self, row: dict[str, object]) -> ClusterSpec:
-        """Rebuild a cluster spec from an Arena byoc cluster record."""
 
     def prepare(
         self,
@@ -140,6 +187,29 @@ class CloudProvider(Protocol):
     def install_cni(self, query: InstallCni) -> None:
         """Install the CNI before Terraform creates nodes."""
 
+    def cni_behind(self, cilium: Mapping[str, Any] | None) -> bool:
+        """Whether ``upgrade_cni`` has work to do, from what the operator reports.
+
+        ``arena clusters upgrade`` asks before it needs the caller's cloud
+        sign-in, so a cluster whose CNI is current upgrades its operator only.
+
+        :param cilium: The cluster health view's ``cilium``: the agents' image
+            tags and whether their pods run mixed DaemonSet revisions. ``None``
+            until the operator reports it.
+        """
+
+    def upgrade_cni(
+        self, spec: ClusterSpec, work_dir: Path, confirm: Callable[[str], None]
+    ) -> None:
+        """Bring the CNI ``install_cni`` installed up to the release this CLI pins.
+
+        ``arena clusters upgrade`` runs it, signed in to the cluster's cloud
+        account, when ``cni_behind`` says so.
+
+        :param work_dir: An empty directory for the kubeconfig.
+        :param confirm: Asks a question and stops the command on no.
+        """
+
     def ensure_gateway(self, query: EnsureGateway) -> list[dict[str, str]] | None:
         """Create the cluster Gateway when the spec enables it."""
 
@@ -154,22 +224,24 @@ class CloudProvider(Protocol):
     def post_apply(self, spec: ClusterSpec, outputs: ClusterOutputs) -> ClusterOutputs:
         """Configure the cluster after Terraform apply."""
 
-    def import_ids(self, spec: ClusterSpec) -> dict[str, str]:
+    def import_ids(self, query: AdoptResources) -> dict[str, str]:
         """Return existing resources Terraform should adopt."""
 
-    def assert_can_delete_storage_project(
-        self,
-        spec: ClusterSpec,
-        delete_storage_project: bool,
-        created_storage_project: bool = False,
-    ) -> None:
-        """Reject deletion of a storage project the spec did not create."""
+    def gpu_quota_regions(self, spec: ClusterSpec) -> list[str]:
+        """Return the regions Arena offers where the account has GPU quota.
+
+        ``arena clusters create`` adds them to the cluster's job regions, so
+        Terraform makes a job network in each.
+        """
 
     def created_projects(self, query: CreatedProjectsQuery) -> tuple[bool, bool]:
         """Return whether compute and storage projects were created by this cluster."""
 
-    def delete_gateway(self, query: DeleteGateway) -> None:
-        """Delete the cluster Gateway before Terraform destroy."""
+    def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
+        """Refuse to destroy while the cluster's provisioner still has job VMs or reservations."""
+
+    def before_destroy(self, query: BeforeDestroy) -> None:
+        """Delete what Terraform can't, such as the Gateway, or refuse to destroy."""
 
     def destroy_exclusions(self, query: DestroyExclusions) -> tuple[str, ...]:
         """Return Terraform addresses ``destroy`` must leave in place."""
@@ -180,15 +252,18 @@ class CloudProvider(Protocol):
     def remote_state_available(self, spec: ClusterSpec) -> bool:
         """Return whether destroy can open this cluster's remote Terraform state."""
 
+    def data_bucket_exists(self, spec: ClusterSpec) -> bool:
+        """Return whether the cluster's data bucket still exists in the cloud."""
+
     def finish_destroy(
         self,
         spec: ClusterSpec,
         delete_compute_project: bool,
         delete_storage_project: bool,
-        delete_all: bool,
+        delete_storage: bool,
         state_dir: Path,
     ) -> None:
-        """Delete projects, cluster IAM, and the state bucket after Terraform destroy."""
+        """Delete projects and job resources after Terraform destroy.
 
-    def delete_terraform_state(self, spec: ClusterSpec, state_dir: Path) -> None:
-        """Delete this cluster's Terraform state object."""
+        With ``delete_storage``, also the state IAM and, last, the state bucket.
+        """

@@ -17,12 +17,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from agilerl.byoc.cluster_helm import AGENT_NAMESPACE, helm_available
 from agilerl.byoc.provisioning.gateway_api import (
     configure_gateway_api,
 )
 from agilerl.byoc.provisioning.kubectl import (
+    AGENT_NAMESPACE,
     KubectlRun,
+    helm_available,
     kubeconfig_env,
     require_kubectl,
 )
@@ -108,13 +109,23 @@ def delete_eks_gateway(
         env=env,
         run=run,
     )
+    delete_load_balancer_service(
+        kubeconfig_path, f"cilium-gateway-{gateway_name}", run=run
+    )
+
+
+def delete_load_balancer_service(
+    kubeconfig_path: Path, name: str, run: KubectlRun = subprocess.run
+) -> None:
+    """Delete LoadBalancer Service *name* in the agent namespace and wait for its NLB."""
+    require_kubectl()
     # The Service finalizer blocks until the NLB and its ENIs are gone.
     _run(
         [
             "kubectl",
             "delete",
             "service",
-            f"cilium-gateway-{gateway_name}",
+            name,
             "--namespace",
             AGENT_NAMESPACE,
             "--ignore-not-found=true",
@@ -122,7 +133,7 @@ def delete_eks_gateway(
             "--timeout",
             GATEWAY_DELETE_TIMEOUT,
         ],
-        env=env,
+        env=kubeconfig_env(kubeconfig_path),
         run=run,
     )
 

@@ -23,6 +23,8 @@ from agilerl.byoc.provisioning.kubectl import (
 AWS_S3_ENDPOINT_HOST = re.compile(
     r"^(?:.+\.)?s3(?:\.dualstack)?\.(?P<region>[a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$"
 )
+# Host of Cloud Storage's S3-compatible XML API.
+GCS_S3_HOST = "storage.googleapis.com"
 
 
 def aws_region_from_s3_endpoint(endpoint: str) -> str | None:
@@ -46,6 +48,10 @@ def storage_secret_endpoint_data(endpoint: str) -> dict[str, str]:
         # SigV4 uses AWS_REGION; unset, the SDK signs as us-east-1.
         data["AWS_REGION"] = region
         data["AWS_DEFAULT_REGION"] = region
+    if urlparse(endpoint).hostname == GCS_S3_HOST:
+        # GCS rejects the request checksums boto3 sends by default.
+        data["AWS_REQUEST_CHECKSUM_CALCULATION"] = "when_required"
+        data["AWS_RESPONSE_CHECKSUM_VALIDATION"] = "when_required"
     return data
 
 
@@ -95,4 +101,5 @@ def ensure_storage_secret(
         ],
         env=env,
         run=run,
+        server_side=True,
     )

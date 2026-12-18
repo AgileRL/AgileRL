@@ -1,127 +1,47 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
+"""Errors the Arena client raises, one class per thing a caller can do about it."""
+
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, ClassVar
 
-_INTERNAL_URL_RE = re.compile(
-    r"https?://[a-zA-Z0-9_-]+(?::\d+)?/api/v\d+/\S*", re.ASCII
-)
+# Keys an Arena error body may carry its message under, most specific first.
+MESSAGE_KEYS = ("description", "message", "detail", "error")
 
 
-def _sanitize_detail(message: str) -> str:
-    """Replace messages that containing internal service URLs with a user-friendly fallback."""
-    if _INTERNAL_URL_RE.search(message):
-        return "Something went wrong. Please try again later."
-    return message
+def field_error_line(error: dict[str, str]) -> str:
+    """One of Arena's field errors as ``path: message``, or the message when it names no field.
+
+    :param error: A ``{"path", "message"}`` item of Arena's ``errors``.
+    :return: Its line.
+    """
+    return f"{error['path']}: {error['message']}" if error["path"] else error["message"]
 
 
 class ArenaError(Exception):
-    """Base exception for all Arena client errors."""
+    """Base class for every Arena client error."""
 
     _cli_mode: ClassVar[bool] = False
 
     @classmethod
     def enable_cli_mode(cls) -> None:
-        """Switch all Arena exceptions to CLI-friendly messages."""
+        """Word hints for the command line rather than for Python callers."""
         cls._cli_mode = True
 
-    @staticmethod
-    def _generate_hints(
-        body: dict[str, Any],
-        extras: dict[str, Any],
-    ) -> tuple[str, str]:
-        """Return ``(sdk_hint, cli_hint)`` for known error patterns."""
-        error_code = body.get("error_code", "")
 
-        if error_code == "AMBIGUOUS_ENTRYPOINT":
-            entrypoints = extras.get("available_entrypoints", [])
-            example = entrypoints[0] if entrypoints else "<entrypoint>"
-            return (
-                f"Pass entrypoint='{example}' to specify which one.",
-                f"Retry with --entrypoint {example}",
-            )
+class HintedError(ArenaError):
+    """An error with a message and a hint, worded for Python or for the CLI."""
 
-        primary = ""
-        for key in ("error", "message", "detail", "description"):
-            value = body.get(key)
-            if value and isinstance(value, str):
-                primary = value
-                break
+    def __init__(self, message: str, *, sdk_hint: str = "", cli_hint: str = "") -> None:
+        """Build the error.
 
-        if _environment_not_found_in_message(primary):
-            return (
-                "Check available environments with client.list_environments(include_arena=True).",
-                "Run 'arena env list --include-arena' to see available environments.",
-            )
-
-        return ("", "")
-
-    @staticmethod
-    def _parse_body(raw: str) -> dict[str, Any] | None:
-        """Best-effort parse of an API error body into a dict.
-
-        Handles:
-        * Valid JSON
-        * JSON with embedded newlines in string values (invalid but common)
-        * NDJSON bodies (picks the line containing ``"error"``)
-        * Nested JSON-in-string envelopes (one level)
+        :param message: What went wrong.
+        :param sdk_hint: What a Python caller should do.
+        :param cli_hint: What a CLI user should do.
         """
-        body: dict[str, Any] | None = None
-
-        for attempt in (raw, raw.replace("\n", " ")):
-            try:
-                parsed = json.loads(attempt)
-                if isinstance(parsed, dict):
-                    body = parsed
-                    break
-            except (json.JSONDecodeError, ValueError):
-                continue
-
-        if body is None:
-            for line in raw.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                if isinstance(parsed, dict) and "error" in parsed:
-                    body = parsed
-                    break
-
-        if body is None:
-            return None
-
-        # Unpack one level of nested JSON-in-string envelopes.
-        for key in _MESSAGE_KEYS:
-            value = body.get(key)
-            if not value or not isinstance(value, str):
-                continue
-            try:
-                inner = json.loads(value)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if isinstance(inner, dict) and any(k in inner for k in _MESSAGE_KEYS):
-                return inner
-
-        return body
-
-
-class ArenaConfigError(ArenaError):
-    """Raised when required configuration (e.g. default project) is missing."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        sdk_hint: str = "",
-        cli_hint: str = "",
-    ) -> None:
         self.message = message
         self.sdk_hint = sdk_hint
         self.cli_hint = cli_hint
@@ -129,186 +49,149 @@ class ArenaConfigError(ArenaError):
 
     def __str__(self) -> str:
         hint = self.cli_hint if self._cli_mode and self.cli_hint else self.sdk_hint
-        if hint:
-            return f"{self.message} {hint}"
-        return self.message
+        return f"{self.message} {hint}" if hint else self.message
 
 
-class ArenaFileNotFoundError(ArenaError, FileNotFoundError):
-    """Raised when a path required for Arena upload or env prep is missing."""
+class ArenaConfigError(HintedError):
+    """Required local configuration, such as the current agent, is missing."""
 
 
-class ArenaImportError(ArenaError, ImportError):
-    """Raised when optional Arena dependencies are not installed."""
-
-
-class ArenaAuthError(ArenaError):
-    """Raised when authentication fails or credentials are missing/expired."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        sdk_hint: str = "",
-        cli_hint: str = "",
-    ) -> None:
-        self.message = message
-        self.sdk_hint = sdk_hint
-        self.cli_hint = cli_hint
-        super().__init__(str(self))
-
-    def __str__(self) -> str:
-        hint = self.cli_hint if self._cli_mode and self.cli_hint else self.sdk_hint
-        if hint:
-            return f"{self.message} {hint}"
-        return self.message
+class ArenaAuthError(HintedError):
+    """Signing in failed, or there are no credentials."""
 
 
 class ArenaTimeoutError(ArenaAuthError):
-    """Raised when the device-flow login times out waiting for user authorization."""
-
-
-_MESSAGE_KEYS = ("description", "message", "detail", "error")
-_SKIP_KEYS = frozenset((*_MESSAGE_KEYS, "error_code", "status", "status_code"))
+    """The browser sign-in was not approved in time."""
 
 
 class ArenaAPIError(ArenaError):
-    """Raised when the Arena API returns a non-2xx response.
+    """Arena returned an error, or could not be reached (status 0)."""
 
-    :param detail: Human-readable error description.
-    :param status_code: HTTP status code from the API response.
-    :param extras: Supplementary context from the error body.
-    :param sdk_hint: Guidance shown when running from the Python SDK.
-    :param cli_hint: Guidance shown when running from the CLI.
-    """
-
-    _label = "API error"
+    # Shown before Arena's message; ``None`` shows the message alone.
+    _label: ClassVar[str | None] = "API error"
 
     def __init__(
         self,
         detail: str,
-        *,
         status_code: int = 0,
-        extras: dict[str, Any] | None = None,
-        sdk_hint: str = "",
-        cli_hint: str = "",
+        body: dict[str, Any] | None = None,
     ) -> None:
+        """Build the error.
+
+        :param detail: Arena's message.
+        :param status_code: HTTP status, 0 when Arena could not be reached.
+        :param body: Arena's JSON error body, when it sent one.
+        """
         self.detail = detail
         self.status_code = status_code
-        self.extras = extras or {}
-        self.sdk_hint = sdk_hint
-        self.cli_hint = cli_hint
-        super().__init__(self._format())
-
-    def _format(self) -> str:
-        parts = [self.detail]
-        for key, value in self.extras.items():
-            label = key.replace("_", " ").capitalize()
-            if isinstance(value, list):
-                parts.append(f"{label}: {', '.join(str(v) for v in value)}")
-            else:
-                parts.append(f"{label}: {value}")
-
-        hint = self.cli_hint if self._cli_mode and self.cli_hint else self.sdk_hint
-        if hint:
-            parts.append(hint)
-
-        msg = "\n".join(parts)
-        if self.status_code:
-            return f"{self._label} ({self.status_code}): {msg}"
-        return f"{self._label}: {msg}"
-
-    @classmethod
-    def from_response_body(
-        cls,
-        raw: str,
-        *,
-        status_code: int = 0,
-    ) -> ArenaAPIError:
-        """Build an instance from a raw HTTP response body string.
-
-        Handles plain text, JSON, broken JSON (embedded newlines), nested
-        JSON-in-string envelopes, and NDJSON error lines.
-        """
-        if not raw:
-            return cls("No error details", status_code=status_code)
-
-        body = ArenaError._parse_body(raw)
-        if body is None:
-            return cls(raw[:500], status_code=status_code)
-
-        primary = ""
-        for key in _MESSAGE_KEYS:
-            value = body.get(key)
-            if value and isinstance(value, str):
-                primary = value
-                break
-
-        primary = _sanitize_detail(primary) if primary else ""
-        extras = {k: v for k, v in body.items() if k not in _SKIP_KEYS and v}
-        sdk_hint, cli_hint = ArenaError._generate_hints(body, extras)
-        return cls(
-            detail=primary or raw[:500],
-            status_code=status_code,
-            extras=extras,
-            sdk_hint=sdk_hint,
-            cli_hint=cli_hint,
-        )
-
-
-class ArenaClientUpgradeRequiredError(ArenaAPIError):
-    """Raised when Arena refuses this agilerl release as below its minimum (HTTP 426)."""
+        self.body = body
+        self.errors: list[dict[str, str]] = body.get("errors", []) if body else []
+        if self._label is None:
+            message = detail
+        else:
+            prefix = f"{self._label} ({status_code})" if status_code else self._label
+            message = f"{prefix}: {detail}"
+        lines = [message, *(f"  {field_error_line(error)}" for error in self.errors)]
+        super().__init__("\n".join(lines))
 
 
 class ArenaValidationError(ArenaAPIError):
-    """Raised when environment validation fails or client arguments are invalid."""
+    """Arena refused the request's content (400, 409 or 422)."""
 
-    _label = "ValidationError"
-
-
-class ArenaEnvironmentNotFoundError(ArenaAPIError):
-    """Raised when a referenced environment does not exist in Arena."""
-
-    _label = "EnvironmentNotFoundError"
+    _label = "Invalid request"
 
 
-class ArenaInferenceError(ArenaAPIError):
-    """Raised when an Arena inference deployment request fails or inputs are invalid."""
+class ArenaConflictError(ArenaValidationError):
+    """The request clashes with what Arena holds now (409), such as a busy allocation.
 
-    _label = "InferenceError"
+    Arena's message says what clashes, so it is shown alone.
+    """
 
-
-class ArenaTrainingError(ArenaAPIError):
-    """Raised when a training job submission or execution fails."""
-
-    _label = "TrainingError"
-
-    @classmethod
-    def from_response_body(cls, raw: str, *, status_code: int = 0) -> ArenaAPIError:
-        """Promote to :class:`ArenaEnvironmentNotFoundError` when applicable."""
-        err = super().from_response_body(raw, status_code=status_code)
-        error_cls = resolve_api_error_class(cls, err.detail)
-        if error_cls is cls:
-            return err
-        return error_cls(
-            detail=err.detail,
-            status_code=err.status_code,
-            extras=err.extras,
-            sdk_hint=err.sdk_hint,
-            cli_hint=err.cli_hint,
-        )
+    _label = None
 
 
-def _environment_not_found_in_message(message: str) -> bool:
-    lower = message.lower()
-    return "not found" in lower and "environment" in lower
+class ArenaResumeNotConfirmedError(ArenaConflictError):
+    """Resuming deletes later checkpoints, and the request didn't confirm them."""
+
+    def __init__(self, detail: str, status_code: int, body: dict[str, Any]) -> None:
+        """Build the error from Arena's ``resume_not_confirmed`` body.
+
+        :param detail: Arena's message.
+        :param status_code: HTTP status.
+        :param body: Arena's JSON error body.
+        """
+        super().__init__(detail, status_code=status_code, body=body)
+        self.from_checkpoint = body.get("fromCheckpoint")
+        self.deleted_checkpoints = body.get("deletedCheckpoints", [])
+        self.deleted_steps = body.get("deletedSteps", [])
+        self.estimate_usd = body.get("estimateUsd")
 
 
-def resolve_api_error_class(
-    base_cls: type[ArenaAPIError],
-    message: str,
-) -> type[ArenaAPIError]:
-    """Return a more specific API error class when *message* matches a known pattern."""
-    if base_cls is ArenaTrainingError and _environment_not_found_in_message(message):
-        return ArenaEnvironmentNotFoundError
-    return base_cls
+class ArenaCheckpointsInUseError(ArenaConflictError):
+    """A later checkpoint is a model version, deployed, an eval candidate or exported."""
+
+    def __init__(self, detail: str, status_code: int, body: dict[str, Any]) -> None:
+        """Build the error from Arena's ``checkpoints_in_use`` body.
+
+        :param detail: Arena's message.
+        :param status_code: HTTP status.
+        :param body: Arena's JSON error body.
+        """
+        super().__init__(detail, status_code=status_code, body=body)
+        self.in_use = body.get("inUse", [])
+
+
+class ArenaNotFoundError(ArenaAPIError):
+    """Arena has no such resource, or the caller can't see it."""
+
+    _label = "Not found"
+
+
+class ArenaPermissionError(ArenaAPIError):
+    """The caller's role doesn't allow this."""
+
+    _label = "Not allowed"
+
+
+class ArenaClientUpgradeRequiredError(ArenaAPIError):
+    """Arena refuses this agilerl release as below its minimum (426)."""
+
+    _label = "Upgrade required"
+
+
+class ArenaRouteMissingError(ArenaAPIError):
+    """The Arena server has no route for this request yet."""
+
+    _label = "Not available"
+
+
+def error_body(raw: str) -> dict[str, Any] | None:
+    """Arena's JSON error body, or ``None`` when the body is not one.
+
+    :param raw: Response body.
+    :return: The parsed body when it is a JSON object naming a message.
+    """
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return None
+    # The managed /v1 routes answer as OpenAI does: {"error": {"message", "type"}}.
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = {
+            "description": body["error"].get("message"),
+            "error": body["error"].get("type"),
+        }
+    if isinstance(body, dict) and any(
+        isinstance(body.get(k), str) for k in MESSAGE_KEYS
+    ):
+        return body
+    return None
+
+
+def error_message(body: dict[str, Any]) -> str:
+    """The most specific message in an Arena error body.
+
+    :param body: A body :func:`error_body` accepted.
+    :return: Its message.
+    """
+    return next(body[k] for k in MESSAGE_KEYS if isinstance(body.get(k), str))

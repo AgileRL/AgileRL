@@ -10,24 +10,35 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import time
 from pathlib import Path
 from typing import Any
 
 import click
 import yaml
 
-from agilerl.byoc.cluster_helm import AGENT_NAMESPACE
 from agilerl.byoc.provisioning.inference import (
     DEFAULT_INFERENCE_TLS_SECRET_NAME,
     build_inference_wildcard_hostname,
     normalize_inference_domain,
 )
 from agilerl.byoc.provisioning.kubectl import (
+    AGENT_NAMESPACE,
     KubectlRun,
     apply_manifests,
     ensure_namespace,
     kubeconfig_env,
     require_kubectl,
+)
+from agilerl.byoc.provisioning.providers.aws.cilium_agents import (
+    AGENT_DAEMONSET,
+    AGENT_SELECTOR,
+    ENVOY_DAEMONSET,
+    ENVOY_SELECTOR,
+    Pod,
+    Sleep,
+    daemon_pods,
+    restart_nodes,
 )
 
 GATEWAY_API_VERSION = "v1.6.0"
@@ -166,6 +177,8 @@ HTTP_LISTENER_NAME = "http"
 HTTPS_LISTENER_NAME = "https"
 HTTPS_REDIRECT_ROUTE_NAME = "arena-https-redirect"
 ROLLOUT_TIMEOUT = "10m"
+# Marks the managed Cilium pods that started before the Gateway API config.
+RESTART_LABEL = "arena.agilerl.dev/cilium-restart"
 
 
 def build_gateway_api_parent_refs(
@@ -251,8 +264,14 @@ def apply_gateway_api_crds(env: dict[str, str], run: KubectlRun) -> None:
         _restart_cilium_operator(env=env, run=run)
 
 
-def enable_cilium_gateway_api(env: dict[str, str], run: KubectlRun) -> None:
-    """Turn on Cilium Gateway API and Envoy config translation."""
+def enable_cilium_gateway_api(
+    env: dict[str, str], run: KubectlRun, sleep: Sleep = time.sleep
+) -> None:
+    """Turn on Cilium Gateway API and Envoy config translation.
+
+    Agents restart one node at a time with each node checked, also when an
+    earlier run stopped on a node that was not clean.
+    """
     current = {
         name: _cilium_config_flag(name, env=env, run=run)
         for name in CILIUM_GATEWAY_CONFIG
@@ -274,9 +293,9 @@ def enable_cilium_gateway_api(env: dict[str, str], run: KubectlRun) -> None:
             run=run,
         )
         _restart_cilium(env=env, run=run)
-        return
-    if not _gateway_crds_installed(env=env, run=run):
+    elif not _gateway_crds_installed(env=env, run=run):
         _restart_cilium(env=env, run=run)
+    _restart_marked_cilium(env=env, run=run, sleep=sleep)
 
 
 def build_cilium_gateway_api_rbac_manifests(
@@ -636,31 +655,78 @@ def _restart_cilium_operator(env: dict[str, str], run: KubectlRun) -> None:
 
 
 def _restart_cilium(env: dict[str, str], run: KubectlRun) -> None:
-    for resource in (
-        "deployment/cilium-operator",
-        "daemonset/cilium",
-        "daemonset/cilium-envoy",
+    # The DaemonSets come first, so a run interrupted after the config patch
+    # has already marked the agents that started before it.
+    for daemonset, selector in (
+        (AGENT_DAEMONSET, AGENT_SELECTOR),
+        (ENVOY_DAEMONSET, ENVOY_SELECTOR),
     ):
-        _kubectl(
-            ["rollout", "restart", resource, "-n", "kube-system"], env=env, run=run
-        )
-    for resource in (
-        "deployment/cilium-operator",
-        "daemonset/cilium",
-        "daemonset/cilium-envoy",
-    ):
-        _kubectl(
-            [
-                "rollout",
-                "status",
-                resource,
-                "-n",
-                "kube-system",
-                f"--timeout={ROLLOUT_TIMEOUT}",
-            ],
-            env=env,
-            run=run,
-        )
+        resource = f"daemonset/{daemonset}"
+        if _daemonset_strategy(resource, env=env, run=run) == "OnDelete":
+            # Arena's own Cilium on AWS: this marks the pods out of date and
+            # the provider replaces them node by node.
+            _kubectl(
+                ["rollout", "restart", resource, "-n", "kube-system"],
+                env=env,
+                run=run,
+            )
+        else:
+            # Managed Cilium (Nebius) would roll a restarted DaemonSet on its
+            # own, with no per-node check, and Nebius may roll back changes to
+            # its DaemonSets. The labelled pods are replaced node by node.
+            _kubectl(
+                [
+                    "label",
+                    "pods",
+                    "-l",
+                    selector,
+                    f"{RESTART_LABEL}=pending",
+                    "--overwrite",
+                    "-n",
+                    "kube-system",
+                ],
+                env=env,
+                run=run,
+            )
+    _restart_cilium_operator(env=env, run=run)
+
+
+def _restart_marked_cilium(env: dict[str, str], run: KubectlRun, sleep: Sleep) -> None:
+    """Replace the pods ``_restart_cilium`` labelled, one node at a time.
+
+    Their replacements carry no label, so a run that stopped on a node picks
+    up where it left off.
+    """
+    agents = _marked_pods(AGENT_SELECTOR, env=env, run=run)
+    envoys = _marked_pods(ENVOY_SELECTOR, env=env, run=run)
+    restart_nodes(agents, envoys, env, run, sleep)
+
+
+def _marked_pods(selector: str, env: dict[str, str], run: KubectlRun) -> dict[str, Pod]:
+    pods = daemon_pods(f"{selector},{RESTART_LABEL}", None, env, run)
+    return {pod.node: pod for pod in pods}
+
+
+def _daemonset_strategy(resource: str, env: dict[str, str], run: KubectlRun) -> str:
+    result = run(
+        [
+            "kubectl",
+            "get",
+            resource,
+            "-n",
+            "kube-system",
+            "-o",
+            "jsonpath={.spec.updateStrategy.type}",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        msg = f"Could not read {resource}: {result.stderr.strip()}"
+        raise click.ClickException(msg)
+    return result.stdout.strip()
 
 
 def _cilium_config_flag(name: str, env: dict[str, str], run: KubectlRun) -> str:

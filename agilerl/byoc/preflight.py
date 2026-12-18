@@ -19,7 +19,10 @@ from typing import Any
 
 import click
 
-from agilerl.byoc.cluster_helm import AGENT_RELEASE, normalize_agent_release
+from agilerl.byoc.provisioning.defaults import (
+    CLUSTER_DEFAULTS,
+    MIN_KUBERNETES_VERSION,
+)
 from agilerl.byoc.provisioning.kubectl import kubeconfig_env
 from agilerl.output import emit_result
 
@@ -91,7 +94,12 @@ def _can_i(env: dict[str, str], verb: str, resource: str, namespace: str | None)
 
 
 def kubernetes_version_check(env: dict[str, str]) -> PreflightCheck:
-    """Fail below Kubernetes 1.30, the first release with ValidatingAdmissionPolicy v1."""
+    """Fail below the oldest Kubernetes release Arena runs on.
+
+    That is the cluster defaults' ``min_kubernetes_version``, which Arena checks
+    again when the operator connects. The agent chart's ValidatingAdmissionPolicy
+    v1 needs 1.30.
+    """
     name = "kubernetes_version"
     try:
         server = _read_json(env, ["version"])["serverVersion"]
@@ -102,13 +110,14 @@ def kubernetes_version_check(env: dict[str, str]) -> PreflightCheck:
     # Managed clusters report minors such as "30+".
     version = (int(server["major"]), int(server["minor"].rstrip("+")))
     detail = f"Kubernetes {version[0]}.{version[1]}"
-    if version < (1, 30):
+    if version < MIN_KUBERNETES_VERSION:
+        minimum = CLUSTER_DEFAULTS.min_kubernetes_version
         return PreflightCheck(
             name,
             CheckStatus.FAIL,
             detail,
-            "Upgrade the cluster to Kubernetes 1.30 or later. The agent chart needs "
-            "ValidatingAdmissionPolicy v1.",
+            f"Upgrade the cluster to Kubernetes {minimum} or later. Arena refuses an "
+            "older cluster.",
         )
     return PreflightCheck(name, CheckStatus.PASS, detail)
 
@@ -360,42 +369,6 @@ def _deployment_release(metadata: dict[str, Any]) -> str:
     return metadata.get("labels", {}).get(
         "app.kubernetes.io/instance", metadata["name"]
     )
-
-
-def own_agent_release(kubeconfig: Path, agent_namespace: str, cluster_name: str) -> str:
-    """Return the agent release a reinstall keeps for *cluster_name*.
-
-    ``arena-byoc-agent`` already in *agent_namespace* is that release.
-    Otherwise it is the cluster name. Read from the agent's Deployments.
-
-    :param kubeconfig: Kubeconfig whose current context is the cluster.
-    :param agent_namespace: Namespace the agent chart installs into.
-    :param cluster_name: Registered cluster name.
-    :return: Release ``one_agent`` should treat as this cluster's own.
-    """
-    fallback = normalize_agent_release(cluster_name)
-    try:
-        deployments = _read_json(
-            kubeconfig_env(kubeconfig),
-            [
-                "get",
-                "deployments",
-                "--namespace",
-                agent_namespace,
-                "--selector",
-                "app.kubernetes.io/name=arena-byoc-agent",
-            ],
-        )["items"]
-    except KubectlError:
-        return fallback
-    releases = {
-        _deployment_release(deployment["metadata"])
-        for deployment in deployments
-        if deployment["metadata"].get("namespace", agent_namespace) == agent_namespace
-    }
-    if AGENT_RELEASE in releases:
-        return AGENT_RELEASE
-    return fallback
 
 
 def one_agent_check(

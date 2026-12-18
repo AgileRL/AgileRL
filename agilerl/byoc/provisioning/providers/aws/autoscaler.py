@@ -10,8 +10,7 @@ from pathlib import Path
 
 import click
 
-from agilerl.byoc.cluster_helm import helm_available
-from agilerl.byoc.provisioning.kubectl import KubectlRun, kubeconfig_env
+from agilerl.byoc.provisioning.kubectl import KubectlRun, helm_available, kubeconfig_env
 
 CLUSTER_AUTOSCALER_CHART_VERSION = "9.59.0"
 CLUSTER_AUTOSCALER_RELEASE = "cluster-autoscaler"

@@ -1,0 +1,758 @@
+# Copyright 2026 AgileRL
+# SPDX-License-Identifier: Apache-2.0
+
+"""``arena agent eval`` starts a suite run and ``agent eval-runs`` reads and stops them.
+
+Promises: docs/design/af7-8-eval-suites.md L4, and docs/design/cli-command-cleanup.md 43 to 45
+(AF14.304: ``eval-suite-runs`` became ``eval`` and ``eval-runs``).
+
+Arena is a loopback HTTP server that answers the suite-run routes and records each call.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs
+
+import click.testing
+import pytest
+from click.testing import CliRunner
+
+from agilerl.cli import main
+
+AGENT = "01JF8Z5R2M3N4P5Q6R7S8T9V0W"
+MODEL = "01JF8Z5R2M3N4P5Q6R7S8T9V0M"
+RUN = "01JF8Z5R2M3N4P5Q6R7S8T9V1A"
+SUITE_RUNS = f"/api/agents/{AGENT}/eval-suite-runs"
+
+# One new eval at $4.65, one skipped.
+QUOTE = {
+    "compute": "hosted",
+    "gpus": [
+        {
+            "modelVersionId": MODEL,
+            "baseModel": "Qwen/Qwen3-8B",
+            "shape": "l4x1",
+            "hourlyUsd": 1.0,
+            "reason": None,
+        }
+    ],
+    "judge": {
+        "model": "openai/gpt-4.1",
+        "inputUsdPerMtok": 2.0,
+        "outputUsdPerMtok": 8.0,
+    },
+    "evals": [
+        {
+            "name": "refunds",
+            "modelVersionId": MODEL,
+            "forComparison": False,
+            "reusedEvalRunId": None,
+            "skipped": None,
+            "heldOutRows": 10,
+            "heldOutRowsEstimated": True,
+            "gpuHours": 1.0,
+            "gpuUsd": 1.0,
+            "judgeUsd": 3.65,
+            "estimateUsd": 4.65,
+        },
+        {
+            "name": "faq",
+            "modelVersionId": MODEL,
+            "forComparison": False,
+            "reusedEvalRunId": None,
+            "skipped": {"reason": "DatasetMissing", "message": "No dataset nowhere."},
+            "heldOutRows": None,
+            "gpuHours": 0.0,
+            "gpuUsd": 0.0,
+            "judgeUsd": 0.0,
+            "estimateUsd": 0.0,
+        },
+    ],
+    "totalUsd": 4.65,
+    "complete": True,
+}
+# An EvalSuiteRunView of suite release v1: refunds pending, faq skipped.
+SUITE_RUN = {
+    "id": RUN,
+    "model": {"id": MODEL, "label": None, "baseModel": "Qwen/Qwen3-8B"},
+    "suite": {
+        "name": "release",
+        "versionId": "01JF8Z5R2M3N4P5Q6R7S8T9V0S",
+        "version": 1,
+        "reference": "release:v1",
+    },
+    "compareWith": None,
+    "forComparisonOf": None,
+    "trigger": "user",
+    "trainingRunId": None,
+    "state": "running",
+    "createdAt": "2026-12-12T10:00:00Z",
+    "evals": [
+        {
+            "name": "refunds",
+            "evalVersionId": "01JF8Z5R2M3N4P5Q6R7S8T9V0E",
+            "evalRunId": "01JF8Z5R2M3N4P5Q6R7S8T9V2B",
+            "reused": False,
+            "passIf": None,
+            "phase": "Pending",
+            "skipped": None,
+            "result": None,
+        },
+        {
+            "name": "faq",
+            "evalVersionId": None,
+            "evalRunId": None,
+            "reused": False,
+            "passIf": None,
+            "phase": None,
+            "skipped": {"reason": "DatasetMissing", "message": "No dataset nowhere."},
+            "result": None,
+        },
+    ],
+}
+
+
+def answer(
+    method: str, path: str, query: dict[str, list[str]], quote: dict[str, Any]
+) -> tuple[int, Any]:
+    """The suite-run routes' answer to ``method path``, quoting ``quote``; any other path is 404.
+
+    Like Arena, the list is a page only when ``pageSize`` or ``cursor`` is sent,
+    else a bare array.
+    """
+    if method == "POST" and path == f"{SUITE_RUNS}/quote":
+        return 200, quote
+    if method == "POST" and path.rstrip("/") == SUITE_RUNS:
+        return 201, SUITE_RUN
+    if method == "POST" and path == f"{SUITE_RUNS}/{RUN}/stop":
+        return 200, {**SUITE_RUN, "state": "stopped"}
+    if method == "GET" and path.rstrip("/") == SUITE_RUNS:
+        if "pageSize" in query or "cursor" in query:
+            return 200, {"items": [SUITE_RUN], "nextCursor": None}
+        return 200, [SUITE_RUN]
+    if method == "GET" and path in (f"{SUITE_RUNS}/latest", f"{SUITE_RUNS}/{RUN}"):
+        return 200, SUITE_RUN
+    return 404, {"error": "NotFound", "description": f"No route {method} {path}."}
+
+
+class FakeArena(ThreadingHTTPServer):
+    """Arena on loopback: answers each suite-run request and records it."""
+
+    def __init__(self, quote: dict[str, Any] = QUOTE) -> None:
+        self.requests: list[tuple[str, str, Any]] = []
+        self.quote = quote
+        arena = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle_any(self) -> None:
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else None
+                path, _, query = self.path.partition("?")
+                arena.requests.append((self.command, path, body))
+                status, data = answer(self.command, path, parse_qs(query), arena.quote)
+                payload = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = handle_any
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+
+def serve(quote: dict[str, Any]) -> Iterator[FakeArena]:
+    server = FakeArena(quote)
+    # A short poll, so shutdown returns at once.
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def fake_arena() -> Iterator[FakeArena]:
+    yield from serve(QUOTE)
+
+
+@pytest.fixture
+def unpriced_arena() -> Iterator[FakeArena]:
+    """Arena whose quote is incomplete, so it can't be priced."""
+    yield from serve({**QUOTE, "complete": False})
+
+
+def run(arena: FakeArena, *args: str) -> click.testing.Result:
+    """Run ``arena agent ARGS --agent AGENT`` against ``arena``, with no terminal."""
+    return CliRunner().invoke(
+        main,
+        ["agent", *args, "--agent", AGENT],
+        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": arena.url},
+    )
+
+
+def warm_cli() -> None:
+    """Run one command: the first in a process loads the CLI's commands and its HTTP client.
+
+    Called at import, so collection pays for it and no test's timing does.
+    """
+    for server in serve(QUOTE):
+        run(server, "eval-runs", "show", RUN)
+
+
+warm_cli()
+
+
+def posts(arena: FakeArena) -> list[tuple[str, Any]]:
+    """Each POST's path, without a trailing slash, and its body."""
+    return [
+        (path.rstrip("/"), body)
+        for method, path, body in arena.requests
+        if method == "POST"
+    ]
+
+
+def test_run_quotes_then_creates_with_the_same_body(fake_arena: FakeArena) -> None:
+    """L4."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release:v1",
+        "--version",
+        MODEL,
+        "--compute",
+        "lab",
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    body = {"model": MODEL, "suite": "release:v1", "compute": "lab"}
+    assert posts(fake_arena) == [(f"{SUITE_RUNS}/quote", body), (SUITE_RUNS, body)]
+
+
+def test_run_prints_the_quotes_total_and_the_new_suite_runs_id(
+    fake_arena: FakeArena,
+) -> None:
+    """L4."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "4.65" in result.output
+    assert RUN in result.output
+
+
+def test_run_with_rerun_creates_with_rerun(fake_arena: FakeArena) -> None:
+    """L4."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--rerun",
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    created = [body for path, body in posts(fake_arena) if path == SUITE_RUNS]
+    assert created == [{"model": MODEL, "suite": "release", "rerun": True}]
+
+
+def test_run_with_rerun_prices_the_rerun(fake_arena: FakeArena) -> None:
+    """L4: the quote gets ``rerun`` too, so the price shown is what create charges."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--rerun",
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    quoted = [body for path, body in posts(fake_arena) if path == f"{SUITE_RUNS}/quote"]
+    assert quoted == [{"model": MODEL, "suite": "release", "rerun": True}]
+
+
+def test_quote_with_rerun_prices_the_rerun(fake_arena: FakeArena) -> None:
+    """Promise 44: the quote takes ``--rerun`` as the API's quote takes ``rerun``."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--rerun",
+        "--quote",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert posts(fake_arena) == [
+        (f"{SUITE_RUNS}/quote", {"model": MODEL, "suite": "release", "rerun": True})
+    ]
+
+
+def test_run_from_and_to_quote_and_create_on_the_same_window(
+    fake_arena: FakeArena,
+) -> None:
+    """AF14.358: the window goes in the quote and the create alike."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--from",
+        "2026-12-07T15:00",
+        "--to",
+        "2026-12-14T16:00",
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    window = {"from": "2026-12-07T15:00:00Z", "to": "2026-12-14T16:00:00Z"}
+    body = {"model": MODEL, "suite": "release", "window": window}
+    assert posts(fake_arena) == [(f"{SUITE_RUNS}/quote", body), (SUITE_RUNS, body)]
+
+
+def test_run_refuses_a_quote_it_cannot_price_before_asking(
+    unpriced_arena: FakeArena,
+) -> None:
+    """L4: an incomplete quote starts nothing."""
+    result = run(
+        unpriced_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--yes",
+    )
+
+    assert result.exit_code != 0
+    assert [path for path, _ in posts(unpriced_arena)] == [f"{SUITE_RUNS}/quote"]
+    assert "price" in result.output
+
+
+def _assert_refused(fake_arena: FakeArena) -> None:
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--yes",
+    )
+
+    assert result.exit_code != 0
+    assert [path for path, _ in posts(fake_arena)] == [f"{SUITE_RUNS}/quote"]
+
+
+def test_run_refuses_an_unpriced_gpu_line_even_when_it_has_a_reason(
+    fake_arena: FakeArena,
+) -> None:
+    """A reason explains an offline cluster only on a priced line."""
+    unpriced = {**QUOTE["gpus"][0], "hourlyUsd": None, "reason": "No class fits."}
+    fake_arena.quote = {**QUOTE, "complete": False, "gpus": [unpriced]}
+
+    _assert_refused(fake_arena)
+
+
+def test_run_refuses_an_unpriced_eval_even_when_a_line_has_a_reason(
+    fake_arena: FakeArena,
+) -> None:
+    """An eval with no estimate is not priced, whatever the GPU line says."""
+    unpriced = {**QUOTE["evals"][0], "estimateUsd": None}
+    fake_arena.quote = {
+        **QUOTE,
+        "complete": False,
+        "gpus": [{**QUOTE["gpus"][0], "reason": "The cluster is offline."}],
+        "evals": [unpriced, QUOTE["evals"][1]],
+    }
+
+    _assert_refused(fake_arena)
+
+
+def test_run_on_an_offline_cluster_warns_with_its_reason_and_starts(
+    fake_arena: FakeArena,
+) -> None:
+    """A priced quote that is incomplete only because its cluster is offline still starts: the run waits."""
+    reason = 'The cluster "lab" has not been in touch for over three minutes.'
+    fake_arena.quote = {
+        **QUOTE,
+        "complete": False,
+        "gpus": [{**QUOTE["gpus"][0], "reason": reason}],
+    }
+
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert reason in result.output
+    assert [path for path, _ in posts(fake_arena)] == [
+        f"{SUITE_RUNS}/quote",
+        SUITE_RUNS,
+    ]
+
+
+def test_run_on_an_offline_cluster_with_json_keeps_the_reason_out_of_its_json(
+    fake_arena: FakeArena, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under ``--json`` the offline-cluster note goes to stderr, so stdout stays valid JSON."""
+    reason = 'The cluster "lab" has not been in touch for over three minutes.'
+    monkeypatch.setitem(QUOTE, "complete", False)
+    monkeypatch.setitem(QUOTE, "gpus", [{**QUOTE["gpus"][0], "reason": reason}])
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "--json",
+            "agent",
+            "eval",
+            "--suite",
+            "release",
+            "--version",
+            MODEL,
+            "--yes",
+            "--agent",
+            AGENT,
+        ],
+        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": fake_arena.url},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["id"] == RUN
+    assert reason in result.stderr
+    assert reason not in result.stdout
+
+
+def test_run_without_yes_or_a_terminal_quotes_but_creates_nothing_and_names_yes(
+    fake_arena: FakeArena,
+) -> None:
+    """L4."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+    )
+
+    assert result.exit_code != 0
+    assert [path for path, _body in posts(fake_arena)] == [f"{SUITE_RUNS}/quote"]
+    assert "--yes" in result.output
+
+
+def test_run_says_each_skipped_eval_and_why_before_asking(
+    fake_arena: FakeArena,
+) -> None:
+    """Each eval the run skips is named, with why, before the question, as in the web app."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+    )
+
+    assert result.exit_code != 0
+    assert "faq is skipped: No dataset nowhere." in result.output
+    assert result.output.index("faq is skipped") < result.output.index("--yes")
+
+
+@pytest.mark.parametrize("message", ["not served", "not served."])
+def test_run_ends_a_skip_message_with_one_full_stop(
+    fake_arena: FakeArena, monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    """A skip message ends with one full stop, added when it has none, as in the web app."""
+    skipped = {
+        **QUOTE["evals"][1],
+        "skipped": {"reason": "NotServed", "message": message},
+    }
+    monkeypatch.setitem(QUOTE, "evals", [QUOTE["evals"][0], skipped])
+
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "faq is skipped: not served.\n" in result.output
+
+
+def test_run_with_json_keeps_the_skip_lines_out_of_its_json(
+    fake_arena: FakeArena,
+) -> None:
+    """Under ``--json`` the skip lines go to stderr, so stdout is the created run alone."""
+    result = CliRunner().invoke(
+        main,
+        [
+            "--json",
+            "agent",
+            "eval",
+            "--suite",
+            "release",
+            "--version",
+            MODEL,
+            "--yes",
+            "--agent",
+            AGENT,
+        ],
+        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": fake_arena.url},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["id"] == RUN
+    assert "faq is skipped: No dataset nowhere." in result.stderr
+
+
+def test_eval_without_a_suite_quotes_and_creates_with_no_suite(
+    fake_arena: FakeArena,
+) -> None:
+    """Promise 43: Arena runs the agent's default suite."""
+    result = run(fake_arena, "eval", "--version", MODEL, "--yes")
+
+    assert result.exit_code == 0, result.output
+    body = {"model": MODEL}
+    assert posts(fake_arena) == [(f"{SUITE_RUNS}/quote", body), (SUITE_RUNS, body)]
+
+
+def test_eval_without_a_suite_or_yes_creates_nothing_and_names_yes(
+    fake_arena: FakeArena,
+) -> None:
+    """Promise 43: it asks before the create."""
+    result = run(fake_arena, "eval", "--version", MODEL)
+
+    assert result.exit_code != 0
+    assert [path for path, _body in posts(fake_arena)] == [f"{SUITE_RUNS}/quote"]
+    assert "--yes" in result.output
+
+
+def test_quote_sends_the_quote_only_and_prints_it(fake_arena: FakeArena) -> None:
+    """Promise 44."""
+    result = run(
+        fake_arena, "eval", "--suite", "release", "--version", MODEL, "--quote"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert posts(fake_arena) == [
+        (f"{SUITE_RUNS}/quote", {"model": MODEL, "suite": "release"})
+    ]
+    assert "4.65" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "request_"),
+    [
+        (("eval-runs", "list"), ("GET", SUITE_RUNS)),
+        (("eval-runs", "show", RUN), ("GET", f"{SUITE_RUNS}/{RUN}")),
+        (("eval-runs", "latest"), ("GET", f"{SUITE_RUNS}/latest")),
+    ],
+    ids=["list", "show", "latest"],
+)
+def test_eval_runs_sends_the_suite_run_routes(
+    fake_arena: FakeArena, args: tuple[str, ...], request_: tuple[str, str]
+) -> None:
+    """Promise 45."""
+    result = run(fake_arena, *args)
+
+    assert result.exit_code == 0, result.output
+    assert [(m, p.rstrip("/")) for m, p, _ in fake_arena.requests] == [request_]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("eval-suite-runs", "list"),
+        ("eval-suite-runs", "show", RUN),
+        ("eval-suite-runs", "latest"),
+        ("eval-suite-runs", "stop", RUN),
+        ("eval-suite-runs", "quote", "--version", MODEL),
+        ("eval-suite-runs", "run", "--version", MODEL, "--yes"),
+    ],
+    ids=lambda v: " ".join(v[:2]),
+)
+def test_eval_suite_runs_is_no_such_command(
+    fake_arena: FakeArena, args: tuple[str, ...]
+) -> None:
+    """Promise 45."""
+    result = run(fake_arena, *args)
+
+    assert result.exit_code == 2, result.output
+    assert "No such command" in result.output
+    assert fake_arena.requests == []
+
+
+def test_stop_posts_the_stop_route(fake_arena: FakeArena) -> None:
+    """L4."""
+    result = run(fake_arena, "eval-runs", "stop", RUN)
+
+    assert result.exit_code == 0, result.output
+    assert fake_arena.requests == [("POST", f"{SUITE_RUNS}/{RUN}/stop", None)]
+
+
+def test_eval_quotes_and_creates_with_the_harness_and_its_config(
+    fake_arena: FakeArena,
+) -> None:
+    """AF13.4q D11: the suite run's body names ``harness`` and ``harnessConfig``."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--harness",
+        "codex@0.177.4",
+        "--harness-config",
+        "codex:v2",
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    body = {
+        "model": MODEL,
+        "suite": "release",
+        "harness": "codex@0.177.4",
+        "harnessConfig": "codex:v2",
+    }
+    assert posts(fake_arena) == [(f"{SUITE_RUNS}/quote", body), (SUITE_RUNS, body)]
+
+
+def test_eval_quote_prices_the_run_with_the_harness_and_its_config(
+    fake_arena: FakeArena,
+) -> None:
+    """AF13.4q D11."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--harness",
+        "codex",
+        "--harness-config",
+        "codex:v0",
+        "--quote",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert posts(fake_arena) == [
+        (
+            f"{SUITE_RUNS}/quote",
+            {
+                "model": MODEL,
+                "suite": "release",
+                "harness": "codex",
+                "harnessConfig": "codex:v0",
+            },
+        )
+    ]
+
+
+def test_quote_shows_an_estimated_held_out_count_as_about_that_many(
+    fake_arena: FakeArena,
+) -> None:
+    """AF14.410: a held-out count Arena estimated reads "about N", and JSON keeps the flag."""
+    args = ("eval", "--suite", "release", "--version", MODEL, "--quote")
+
+    table = run(fake_arena, *args)
+    raw = CliRunner().invoke(
+        main,
+        ["--json", "agent", *args, "--agent", AGENT],
+        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": fake_arena.url},
+    )
+
+    assert table.exit_code == 0, table.output
+    assert '"heldOutRows": "about 10"' in table.output
+    assert "heldOutRowsEstimated" not in table.output
+    assert json.loads(raw.output)["evals"][0]["heldOutRowsEstimated"] is True
+
+
+def test_eval_runs_list_with_no_flags_prints_the_runs(fake_arena: FakeArena) -> None:
+    """L2: with no --page-size or --cursor the list still asks for a page, not Arena's bare array."""
+    result = run(fake_arena, "eval-runs", "list")
+
+    assert result.exit_code == 0, result.output
+    assert RUN in result.output
+
+
+# docs/design/cli-terminology.md §2 and §3: --compute and --quote.
+
+
+def test_quote_with_yes_creates_no_suite_run(fake_arena: FakeArena) -> None:
+    """cli-terminology §3 and Errors: ``--quote`` never creates a suite run, also with ``--yes``."""
+    result = run(
+        fake_arena,
+        "eval",
+        "--suite",
+        "release",
+        "--version",
+        MODEL,
+        "--quote",
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [path for path, _body in posts(fake_arena)] == [f"{SUITE_RUNS}/quote"]
+
+
+@pytest.mark.parametrize(
+    "flags", [("--target", "lab"), ("--dry-run",)], ids=["target", "dry-run"]
+)
+def test_eval_old_flags_are_no_such_option(
+    fake_arena: FakeArena, flags: tuple[str, ...]
+) -> None:
+    """cli-terminology Errors: an old CLI name fails as click's unknown option, exit 2."""
+    result = run(
+        fake_arena, "eval", "--suite", "release", "--version", MODEL, *flags, "--yes"
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "No such option" in result.output
+    assert posts(fake_arena) == []

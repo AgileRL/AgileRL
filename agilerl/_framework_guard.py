@@ -26,6 +26,7 @@ FRAMEWORK_PACKAGES = frozenset(
         "logger",
         "lora",
         "metrics",
+        "models",
         "modules",
         "net_configs",
         "networks",
@@ -35,6 +36,8 @@ FRAMEWORK_PACKAGES = frozenset(
         "strategies",
         "train",
         "training",
+        "typing",
+        "utils",
         "vector",
         "wrappers",
     }
@@ -91,12 +94,10 @@ def is_framework_module(fullname: str) -> bool:
     """Whether ``fullname`` is an agilerl 2.x framework module path absent from agilerl 3.
 
     :param fullname: Dotted module name.
-    :return: True for ``agilerl.<framework package>[.*]`` and ``agilerl.utils.*``.
+    :return: True for ``agilerl.<framework package>[.*]``.
     """
     parts = fullname.split(".")
-    if parts[0] != "agilerl" or len(parts) < 2:
-        return False
-    return parts[1] in FRAMEWORK_PACKAGES or (parts[1] == "utils" and len(parts) > 2)
+    return parts[0] == "agilerl" and len(parts) > 1 and parts[1] in FRAMEWORK_PACKAGES
 
 
 def is_renamed_module(fullname: str) -> bool:

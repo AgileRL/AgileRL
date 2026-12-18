@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
-from collections.abc import Callable
 
 import click
 
+from agilerl.byoc.provisioning.providers.aws.spec import AWS_ACCOUNT_ID_PATTERN
 from agilerl.byoc.provisioning.providers.aws.terraform import (
     AwsRun,
     run_aws,
@@ -23,14 +24,11 @@ from agilerl.byoc.provisioning.providers.aws.terraform import (
 PROVISIONER_USER = "byoc-provisioner"
 PROVISIONER_POLICY = "byoc-provision"
 PROVISIONER_PROFILE = "byoc"
-STATIC_CREDENTIAL_VARIABLES = (
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-)
 PROVISIONER_IAM_ACTIONS = (
+    "iam:AddRoleToInstanceProfile",
     "iam:AttachRolePolicy",
     "iam:CreateAccessKey",
+    "iam:CreateInstanceProfile",
     "iam:CreatePolicy",
     "iam:CreatePolicyVersion",
     "iam:CreateRole",
@@ -44,6 +42,7 @@ PROVISIONER_IAM_ACTIONS = (
     "iam:DeleteUser",
     "iam:DeleteUserPolicy",
     "iam:DetachRolePolicy",
+    "iam:GetInstanceProfile",
     "iam:GetPolicy",
     "iam:GetPolicyVersion",
     "iam:GetRole",
@@ -63,6 +62,7 @@ PROVISIONER_IAM_ACTIONS = (
     "iam:PassRole",
     "iam:PutRolePolicy",
     "iam:PutUserPolicy",
+    "iam:TagInstanceProfile",
     "iam:TagPolicy",
     "iam:TagRole",
     "iam:TagUser",
@@ -70,6 +70,56 @@ PROVISIONER_IAM_ACTIONS = (
     "iam:UntagUser",
     "iam:UpdateAssumeRolePolicy",
     "iam:UpdateRole",
+)
+# The GPU quota reads that pick a cluster's job regions. Service Quotas has no
+# resource-level permissions for them. Older CLIs read each quota with
+# GetServiceQuota, so they keep working under a policy this CLI writes.
+GPU_QUOTA_ACTIONS = (
+    "servicequotas:GetAWSDefaultServiceQuota",
+    "servicequotas:GetServiceQuota",
+    "servicequotas:ListServiceQuotas",
+)
+# What the calling identity does to the provisioner user before switching to it.
+CALLER_SETUP_ACTIONS = (
+    "iam:CreateAccessKey",
+    "iam:CreateUser",
+    "iam:PutUserPolicy",
+    "iam:TagUser",
+)
+# The calling identity looks up the provisioner user and its keys, and destroy
+# deletes, as that identity, the cluster's roles, policies and instance profile
+# and the storage and state-bucket users.
+CALLER_IAM_ACTIONS = (
+    "iam:DeleteAccessKey",
+    "iam:DeleteInstanceProfile",
+    "iam:DeletePolicy",
+    "iam:DeletePolicyVersion",
+    "iam:DeleteRole",
+    "iam:DeleteRolePolicy",
+    "iam:DeleteUser",
+    "iam:DeleteUserPolicy",
+    "iam:DetachRolePolicy",
+    "iam:GetInstanceProfile",
+    "iam:GetPolicy",
+    "iam:GetPolicyVersion",
+    "iam:GetRole",
+    "iam:GetRolePolicy",
+    "iam:GetUser",
+    "iam:GetUserPolicy",
+    "iam:ListAccessKeys",
+    "iam:ListAttachedRolePolicies",
+    "iam:ListGroupsForUser",
+    "iam:ListInstanceProfilesForRole",
+    "iam:ListPolicyVersions",
+    "iam:ListRolePolicies",
+    "iam:RemoveRoleFromInstanceProfile",
+)
+# Destroy looks up the state bucket as the calling identity, and with the
+# storage deletes it last.
+CALLER_STATE_BUCKET_ACTIONS = (
+    "s3:DeleteBucket",
+    "s3:DeleteObject",
+    "s3:ListBucket",
 )
 
 
@@ -111,6 +161,12 @@ def provisioner_policy(user_arn: str) -> dict[str, object]:
                 "Resource": "*",
             },
             {
+                "Sid": "GpuQuota",
+                "Effect": "Allow",
+                "Action": list(GPU_QUOTA_ACTIONS),
+                "Resource": "*",
+            },
+            {
                 "Sid": "DenyChangingThisUser",
                 "Effect": "Deny",
                 "Action": [
@@ -128,39 +184,107 @@ def provisioner_policy(user_arn: str) -> dict[str, object]:
     }
 
 
-def use_provisioner_profile(
-    region: str, run: AwsRun = subprocess.run
-) -> Callable[[], None]:
-    """Run the rest of this process as the provisioner user.
+def caller_policy() -> dict[str, object]:
+    """Return permissions for AWS bootstrap, quota lookup and deferred cleanup.
 
-    The current AWS identity creates or adopts the user, its policy, and an
-    access key in the ``byoc`` profile. Every later AWS CLI and Terraform call
-    in this process then uses that profile. The returned function restores the
-    identity from before this switch. The byoc user cannot delete IAM roles.
-
-    :param region: Region written to the profile when a new key is created.
-    :param run: Subprocess runner.
-    :return: Restores the calling AWS profile and static keys.
+    :return: IAM policy document.
     """
-    profile = os.environ.get("AWS_PROFILE")
-    static = {name: os.environ.get(name) for name in STATIC_CREDENTIAL_VARIABLES}
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "CallerIdentity",
+                "Effect": "Allow",
+                "Action": "sts:GetCallerIdentity",
+                "Resource": "*",
+            },
+            {
+                "Sid": "GpuQuota",
+                "Effect": "Allow",
+                "Action": list(GPU_QUOTA_ACTIONS),
+                "Resource": "*",
+            },
+            {
+                "Sid": "SetUpProvisioner",
+                "Effect": "Allow",
+                "Action": list(CALLER_SETUP_ACTIONS),
+                "Resource": f"arn:aws:iam::*:user/{PROVISIONER_USER}",
+            },
+            {
+                "Sid": "ClusterIam",
+                "Effect": "Allow",
+                "Action": list(CALLER_IAM_ACTIONS),
+                "Resource": "*",
+            },
+            {
+                "Sid": "StateBucket",
+                "Effect": "Allow",
+                "Action": list(CALLER_STATE_BUCKET_ACTIONS),
+                "Resource": "*",
+            },
+        ],
+    }
 
-    def restore_caller_profile() -> None:
-        if profile in (None, PROVISIONER_PROFILE):
-            os.environ.pop("AWS_PROFILE", None)
-        else:
-            os.environ["AWS_PROFILE"] = profile
-        for name, value in static.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
 
-    if os.environ.get("AWS_PROFILE") == PROVISIONER_PROFILE:
-        return restore_caller_profile
+def require_caller_account(
+    account_id: str | None,
+    run: AwsRun = subprocess.run,
+    cluster_teardown: bool = False,
+) -> str:
+    """Verify the selected AWS identity, using its account for legacy specs."""
+    profile = os.getenv("AWS_PROFILE")
+    default_profile = os.getenv("AWS_DEFAULT_PROFILE")
+    if profile and default_profile and profile != default_profile:
+        msg = "Set only one AWS profile or use the same value for both AWS profile variables."
+        raise click.ClickException(msg)
+    if (profile or default_profile) and any(
+        os.getenv(name)
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+    ):
+        msg = "Choose an AWS profile or environment credentials before running this command."
+        raise click.ClickException(msg)
     identity = run_aws_json(["sts", "get-caller-identity", "--output", "json"], run)
-    if str(identity.get("Arn", "")).endswith(f":user/{PROVISIONER_USER}"):
-        return restore_caller_profile
+    caller = str(identity.get("Account", ""))
+    if not re.fullmatch(AWS_ACCOUNT_ID_PATTERN, caller):
+        msg = "AWS STS did not return a valid caller account."
+        raise click.ClickException(msg)
+    arn = identity.get("Arn")
+    if isinstance(arn, str) and arn.endswith(":root"):
+        msg = "Use an AWS IAM role or user. EKS cannot authenticate the root user."
+        raise click.ClickException(msg)
+    if isinstance(arn, str) and f":sts::{caller}:federated-user/" in arn:
+        msg = (
+            "Use an AWS IAM user or an assumed IAM role. EKS cannot give an access "
+            "entry to an STS GetFederationToken session."
+        )
+        raise click.ClickException(msg)
+    if not isinstance(arn, str) or not re.fullmatch(
+        rf"arn:[^:]+:(?:iam::{caller}:(?:role|user)|sts::{caller}:assumed-role)/[^:]+",
+        arn,
+    ):
+        msg = "AWS STS did not return an IAM user or role ARN for the caller account."
+        raise click.ClickException(msg)
+    if cluster_teardown and arn.endswith(f":user/{PROVISIONER_USER}"):
+        msg = (
+            "The shared byoc-provisioner user cannot finish deleting cluster IAM roles. "
+            "Select a same-account cleanup identity with EKS access and IAM cleanup rights."
+        )
+        raise click.ClickException(msg)
+    if account_id is not None and caller != account_id:
+        msg = (
+            f"This cluster is for AWS account {account_id}, but your AWS login "
+            f"is in account {caller}. Sign in to account {account_id} and run "
+            "the command again."
+        )
+        raise click.ClickException(msg)
+    return caller
+
+
+def bootstrap_provisioner(
+    account_id: str, region: str, run: AwsRun = subprocess.run
+) -> None:
+    """Set up the shared AWS provisioner and its local profile for this account."""
+    require_caller_account(account_id, run)
     user_arn = _ensure_user(run)
     run_aws_ok(
         [
@@ -176,16 +300,6 @@ def use_provisioner_profile(
         run=run,
     )
     _ensure_profile_key(region, run)
-    # Static keys in the environment take precedence over AWS_PROFILE.
-    for name in STATIC_CREDENTIAL_VARIABLES:
-        os.environ.pop(name, None)
-    # Subprocesses and generated EKS kubeconfigs read the profile from here.
-    os.environ["AWS_PROFILE"] = PROVISIONER_PROFILE
-    click.echo(
-        f"Provisioning as IAM user {PROVISIONER_USER!r} "
-        f"(AWS profile {PROVISIONER_PROFILE!r})."
-    )
-    return restore_caller_profile
 
 
 def _ensure_user(run: AwsRun) -> str:

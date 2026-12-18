@@ -1,0 +1,2361 @@
+# Copyright 2026 AgileRL
+# SPDX-License-Identifier: Apache-2.0
+
+"""``arena clusters`` against a fake Arena: each command calls its V2 route.
+
+Arena is an ``httpx.MockTransport``; Kubernetes is a fixed target, and the
+operator install is recorded instead of run.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import tarfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import click
+import httpx
+import pytest
+import yaml
+from click.testing import CliRunner, Result
+
+from agilerl import cli_cluster
+from agilerl.byoc import cloud
+from agilerl.byoc.kube_target import KubeTarget
+from agilerl.byoc.operator import REGISTRY_LOGIN_TIMEOUT_SECONDS
+from agilerl.byoc.preflight import CheckStatus, PreflightCheck
+from agilerl.byoc.provisioning import provisioner
+from agilerl.byoc.provisioning.kubectl import apply_manifests
+from agilerl.byoc.provisioning.module_catalog import ModulePin, write_module_pin
+from agilerl.byoc.provisioning.providers.aws import provider as aws_provider
+from agilerl.byoc.provisioning.providers.aws.cilium import (
+    CILIUM_CHART_VERSION,
+    upgrade_cilium,
+)
+from agilerl.byoc.provisioning.providers.base import refuse_destroy_while_job_vms
+from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
+from agilerl.byoc.provisioning.spec import ClusterSpec
+from agilerl.byoc.provisioning.terraform import ClusterOutputs, TerraformRunner
+from agilerl.cli import main
+from agilerl.exceptions import ArenaConflictError
+
+from .test_aws_cilium_agents import NEW, OLD
+from .test_aws_cilium_upgrade import FakeHelmCluster
+from .test_provisioned_cluster_spec import AWS_SPEC, NEBIUS_SPEC
+
+CLUSTER = "01JF8Z5R2M3N4P5Q6R7S8T9V0W"
+UID = "6f1c2d3e-0000-4000-8000-000000000001"
+VALUES = "cluster:\n  controlPlane: v2\nclusterTokenSecret:\n  name: cluster-token\n  key: cluster-token\n"
+INSTALL = {
+    "chartVersion": "1.2.3",
+    "agentHelmValuesYaml": VALUES,
+    "installSecrets": {},
+    "agentHelmInstallCommand": "not run by the CLI",
+}
+CLUSTER_VIEW = {
+    "id": CLUSTER,
+    "name": "acme-gpu",
+    "status": "Connected",
+    "role": "both",
+    "operator": {"offline": False},
+    "tokens": [{"id": "tok-1"}, {"id": "tok-2"}],
+}
+
+
+def registered(provider: str | None = None) -> dict[str, Any]:
+    """Arena's ``RegisteredClusterView``: ``provision`` only for a cluster Arena creates."""
+    provision = (
+        {"provider": provider, "command": f"arena clusters create {CLUSTER}"}
+        if provider
+        else None
+    )
+    return {
+        "cluster": CLUSTER_VIEW,
+        "enrollmentToken": {
+            "id": "tok-1",
+            "kind": "enrollment",
+            "token": "tok-1.secret",
+            "expiresAt": "2026-12-16T10:00:00Z",
+        },
+        "install": INSTALL,
+        "provision": provision,
+    }
+
+
+def package(secrets: dict[str, str]) -> bytes:
+    """An install package as Arena packs it."""
+    buffer = io.BytesIO()
+    files = {"agent-helm-values.yaml": VALUES, **secrets}
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(f"arena-byoc-install/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+@dataclass
+class FakeArena:
+    """Answers each ``(method, path)`` with a canned body, and records the calls."""
+
+    routes: dict[tuple[str, str], Any] = field(default_factory=dict)
+    calls: list[tuple[str, str, dict[str, str], Any]] = field(default_factory=list)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        # The path as sent, so an encoded "/" stays encoded.
+        path = request.url.raw_path.decode().split("?")[0].removeprefix("/api/")
+        body = json.loads(request.content) if request.content else None
+        self.calls.append((request.method, path, dict(request.url.params), body))
+        answer = self.routes.get((request.method, path))
+        if answer is None:
+            return httpx.Response(404, json={"error": "not_found", "description": path})
+        if callable(answer):
+            return answer(body)
+        if isinstance(answer, bytes):
+            return httpx.Response(
+                200, content=answer, headers={"content-type": "application/gzip"}
+            )
+        if isinstance(answer, str):
+            return httpx.Response(
+                200, text=answer, headers={"content-type": "application/yaml"}
+            )
+        if answer == 204:
+            return httpx.Response(204)
+        return httpx.Response(200, json=answer)
+
+    def paths(self) -> list[tuple[str, str]]:
+        return [(method, path) for method, path, _, _ in self.calls]
+
+
+NO_ITEMS = {"count": 0, "live": 0, "items": []}
+
+
+def spec_view(
+    stored: dict[str, Any] = NO_ITEMS, storage_in_use: str | None = None
+) -> dict[str, Any]:
+    """Arena's provision spec view of the Nebius cluster."""
+    return {
+        "provider": "nebius",
+        "spec": NEBIUS_SPEC,
+        "storageInUse": storage_in_use,
+        "storedItems": stored,
+    }
+
+
+def serve_spec(arena: FakeArena) -> None:
+    """Arena answers the cluster's provision spec with the Nebius one."""
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view()
+
+
+@pytest.fixture
+def arena(monkeypatch: pytest.MonkeyPatch) -> FakeArena:
+    fake = FakeArena()
+    real = httpx.Client
+
+    def client(**kwargs: Any) -> httpx.Client:
+        return real(transport=httpx.MockTransport(fake.handle), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client)
+    monkeypatch.setenv("ARENA_API_KEY", "cli-key")
+    monkeypatch.setenv("ARENA_BASE_URL", "http://arena.test")
+    return fake
+
+
+@dataclass
+class Kubernetes:
+    """What the commands asked of Kubernetes."""
+
+    installed: list[dict[str, Any]] = field(default_factory=list)
+
+
+@pytest.fixture
+def kubernetes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Kubernetes:
+    seen = Kubernetes()
+    target = KubeTarget(
+        kubeconfig=tmp_path / "kubeconfig",
+        context="ctx",
+        server="https://k8s",
+        cluster_uid=UID,
+    )
+
+    @contextmanager
+    def fixed_target(
+        _kubeconfig: Path | None, _context: str | None
+    ) -> Iterator[KubeTarget]:
+        yield target
+
+    def record_install(root: Path, kubeconfig: Path) -> None:
+        secrets = {
+            str(path.relative_to(root)): path.read_text()
+            for path in (root / "secrets").glob("*")
+        }
+        seen.installed.append({"kubeconfig": kubeconfig, "secrets": secrets})
+
+    monkeypatch.setattr(cli_cluster, "kube_target", fixed_target)
+    monkeypatch.setattr("agilerl.byoc.operator.install_operator", record_install)
+    monkeypatch.setattr(cli_cluster, "require_install_tools", lambda: None)
+    monkeypatch.setattr("agilerl.byoc.operator.POLL_SECONDS", 0)
+    return seen
+
+
+def run(*args: str, stdin: str | None = None) -> Result:
+    return CliRunner().invoke(main, ["clusters", *args], input=stdin)
+
+
+def write(tmp_path: Path, body: dict[str, Any]) -> str:
+    path = tmp_path / "body.yaml"
+    path.write_text(json.dumps(body))
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("args", "method", "path"),
+    [
+        (["list"], "GET", "clusters"),
+        (["show", CLUSTER], "GET", f"clusters/{CLUSTER}"),
+        (["providers"], "GET", "clusters/providers"),
+        (["disable", CLUSTER, "--yes"], "POST", f"clusters/{CLUSTER}/disable"),
+        (["enable", CLUSTER], "POST", f"clusters/{CLUSTER}/enable"),
+        (
+            ["credential", "renew", CLUSTER, "--yes"],
+            "POST",
+            f"clusters/{CLUSTER}/credential/renewal",
+        ),
+        (
+            ["classes", "list", CLUSTER],
+            "GET",
+            f"clusters/{CLUSTER}/resource-classes",
+        ),
+        (
+            ["classes", "suggested", CLUSTER],
+            "GET",
+            f"clusters/{CLUSTER}/resource-classes/suggested",
+        ),
+        (
+            ["classes", "archive", CLUSTER, "cls-1", "--yes"],
+            "DELETE",
+            f"clusters/{CLUSTER}/resource-classes/cls-1",
+        ),
+    ],
+)
+def test_each_command_calls_its_route(
+    arena: FakeArena, args: list[str], method: str, path: str
+) -> None:
+    arena.routes[(method, path)] = CLUSTER_VIEW
+
+    result = run(*args)
+
+    assert result.exit_code == 0, result.output
+    assert arena.paths() == [(method, path)]
+
+
+@pytest.mark.parametrize(
+    ("args", "method", "path"),
+    [
+        (["update", CLUSTER], "PATCH", f"clusters/{CLUSTER}"),
+        (
+            ["classes", "create", CLUSTER],
+            "POST",
+            f"clusters/{CLUSTER}/resource-classes",
+        ),
+        (
+            ["classes", "update", CLUSTER, "cls-1"],
+            "PATCH",
+            f"clusters/{CLUSTER}/resource-classes/cls-1",
+        ),
+    ],
+)
+def test_file_commands_send_the_file_as_the_body(
+    arena: FakeArena, tmp_path: Path, args: list[str], method: str, path: str
+) -> None:
+    body = {"name": "acme-gpu", "role": "training"}
+    arena.routes[(method, path)] = {"ok": True}
+
+    result = run(*args, "-f", write(tmp_path, body))
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls == [(method, path, {}, body)]
+
+
+REGISTRY = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/arena-sandbox-envs"
+
+
+def refuse(message: str) -> Callable[[Any], httpx.Response]:
+    """An Arena route that answers 400 with *message*."""
+    return lambda _body: httpx.Response(
+        400, json={"error": "Bad Request", "description": message}
+    )
+
+
+def test_register_sends_the_sandbox_flags_over_the_files_fields(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    arena.routes[("POST", "clusters")] = registered("nebius")
+    body = {
+        "name": "acme-gpu",
+        "provider": "nebius",
+        "sandboxRegistry": "old.example/repo",
+    }
+
+    result = run(
+        "register",
+        "-f",
+        write(tmp_path, body),
+        "--sandbox-registry",
+        REGISTRY,
+        "--sandbox-push-secret-name",
+        "sandbox-push",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls == [
+        (
+            "POST",
+            "clusters",
+            {},
+            {
+                "name": "acme-gpu",
+                "provider": "nebius",
+                "sandboxRegistry": REGISTRY,
+                "sandboxPushSecretName": "sandbox-push",
+            },
+        )
+    ]
+
+
+def test_register_without_sandbox_flags_keeps_the_files_sandbox_fields(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    arena.routes[("POST", "clusters")] = registered("nebius")
+    body = {
+        "name": "acme-gpu",
+        "provider": "nebius",
+        "sandboxRegistry": REGISTRY,
+        "sandboxPushSecretName": "sandbox-push",
+    }
+
+    result = run("register", "-f", write(tmp_path, body))
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls == [("POST", "clusters", {}, body)]
+
+
+def test_register_names_the_file_when_its_yaml_does_not_parse(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("name: [unclosed\n")
+
+    result = run("register", "-f", str(bad))
+
+    assert result.exit_code == 2
+    assert str(bad) in result.output
+    assert "not valid YAML or JSON at line" in result.output
+    assert not isinstance(result.exception, yaml.YAMLError)
+    assert arena.calls == []
+
+
+def test_update_sets_the_sandbox_registry_without_a_file(arena: FakeArena) -> None:
+    arena.routes[("PATCH", f"clusters/{CLUSTER}")] = CLUSTER_VIEW
+
+    result = run("update", CLUSTER, "--sandbox-registry", REGISTRY)
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls == [
+        ("PATCH", f"clusters/{CLUSTER}", {}, {"sandboxRegistry": REGISTRY})
+    ]
+
+
+def test_update_sandbox_registry_flag_wins_over_the_file(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    arena.routes[("PATCH", f"clusters/{CLUSTER}")] = CLUSTER_VIEW
+    body = {"name": "acme-gpu", "sandboxRegistry": "old.example/repo"}
+
+    result = run(
+        "update", CLUSTER, "-f", write(tmp_path, body), "--sandbox-registry", REGISTRY
+    )
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls[0][3] == {"name": "acme-gpu", "sandboxRegistry": REGISTRY}
+
+
+def test_update_with_an_empty_sandbox_registry_clears_it(arena: FakeArena) -> None:
+    arena.routes[("PATCH", f"clusters/{CLUSTER}")] = CLUSTER_VIEW
+
+    result = run("update", CLUSTER, "--sandbox-registry", "")
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls[0][3] == {"sandboxRegistry": ""}
+
+
+def test_update_with_nothing_to_change_is_a_usage_error(arena: FakeArena) -> None:
+    result = run("update", CLUSTER)
+
+    assert result.exit_code == 2
+    assert "--sandbox-registry" in result.output
+    assert arena.calls == []
+
+
+def test_update_has_no_push_secret_flag(arena: FakeArena) -> None:
+    result = run("update", CLUSTER, "--sandbox-push-secret-name", "sandbox-push")
+
+    assert result.exit_code == 2
+    assert "No such option" in result.output
+    assert arena.calls == []
+
+
+@pytest.mark.parametrize(
+    ("args", "method", "path", "message"),
+    [
+        (
+            ["register", "--sandbox-registry", REGISTRY],
+            "POST",
+            "clusters",
+            "sandboxRegistry needs sandboxPushSecretName, the Secret that logs in to it.",
+        ),
+        (
+            [
+                "register",
+                "--sandbox-registry",
+                "https://Bad/",
+                "--sandbox-push-secret-name",
+                "s",
+            ],
+            "POST",
+            "clusters",
+            (
+                'sandboxRegistry "https://Bad/" must be a repository like '
+                "123456789012.dkr.ecr.eu-west-1.amazonaws.com/arena-sandbox-envs"
+            ),
+        ),
+        (
+            ["update", CLUSTER, "--sandbox-registry", REGISTRY],
+            "PATCH",
+            f"clusters/{CLUSTER}",
+            (
+                "sandboxRegistry needs the push Secret named at register "
+                "(sandboxPushSecretName); register the cluster again with one."
+            ),
+        ),
+    ],
+)
+def test_a_refused_sandbox_registry_prints_arenas_message(
+    arena: FakeArena,
+    tmp_path: Path,
+    args: list[str],
+    method: str,
+    path: str,
+    message: str,
+) -> None:
+    arena.routes[(method, path)] = refuse(message)
+    file_args = (
+        ["-f", write(tmp_path, {"name": "acme-gpu", "provider": "nebius"})]
+        if method == "POST"
+        else []
+    )
+
+    result = run(*args, *file_args)
+
+    assert result.exit_code != 0
+    assert message in " ".join(result.output.split())
+
+
+def test_connect_sends_the_sandbox_flags_with_the_kubernetes_identity(
+    arena: FakeArena,
+    kubernetes: Kubernetes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli_cluster,
+        "run_preflight",
+        lambda *_: [PreflightCheck("version", CheckStatus.PASS, "1.33")],
+    )
+    arena.routes[("POST", "clusters")] = refuse("stop here")
+
+    run(
+        "connect",
+        "-f",
+        write(tmp_path, {"name": "acme-gpu"}),
+        "--sandbox-registry",
+        REGISTRY,
+        "--sandbox-push-secret-name",
+        "sandbox-push",
+        "--yes",
+    )
+
+    assert arena.calls[0][:2] == ("POST", "clusters")
+    assert arena.calls[0][3] == {
+        "name": "acme-gpu",
+        "sandboxRegistry": REGISTRY,
+        "sandboxPushSecretName": "sandbox-push",
+        "kubeSystemUid": UID,
+    }
+
+
+def test_connect_stops_before_installing_when_arena_refuses_the_sandbox_registry(
+    arena: FakeArena,
+    kubernetes: Kubernetes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli_cluster,
+        "run_preflight",
+        lambda *_: [PreflightCheck("version", CheckStatus.PASS, "1.33")],
+    )
+    message = (
+        "sandboxRegistry needs sandboxPushSecretName, the Secret that logs in to it."
+    )
+    arena.routes[("POST", "clusters")] = refuse(message)
+
+    result = run(
+        "connect",
+        "-f",
+        write(tmp_path, {"name": "acme-gpu"}),
+        "--sandbox-registry",
+        REGISTRY,
+        "--yes",
+    )
+
+    assert result.exit_code != 0
+    assert message in " ".join(result.output.split())
+    assert arena.paths() == [("POST", "clusters")]
+    assert kubernetes.installed == []
+
+
+def test_a_cluster_id_cannot_change_the_route(arena: FakeArena) -> None:
+    run("show", "../agents")
+
+    assert arena.paths() == [("GET", "clusters/..%2Fagents")]
+
+
+def test_health_prints_the_checks(arena: FakeArena) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}/health")] = {
+        "reportedAt": "now",
+        "checks": [{"name": "rbac", "status": "green"}],
+        "report": {},
+    }
+
+    result = run("health", CLUSTER)
+
+    assert result.exit_code == 0, result.output
+    assert "rbac" in result.output
+
+
+def test_rbac_prints_the_manifest_as_arena_sends_it(arena: FakeArena) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}/operator-rbac-manifest")] = (
+        "kind: ClusterRole\n"
+    )
+
+    result = run("rbac", CLUSTER)
+
+    assert result.output == "kind: ClusterRole\n"
+
+
+GRANT = {"apiGroup": "apps", "resource": "statefulsets", "verbs": ["get"]}
+
+
+@pytest.mark.parametrize(
+    ("role", "says"),
+    [
+        (
+            {"clusterRole": "upgrader-namespace", "kind": "Role"},
+            "RBAC upgrader-namespace Role: +1 -0 grants",
+        ),
+        # An Arena release from before role kinds names ClusterRoles only.
+        ({"clusterRole": "upgrader"}, "RBAC upgrader ClusterRole: +1 -0 grants"),
+    ],
+)
+def test_upgrade_names_each_role_it_changes_and_waits_for_the_manifest(
+    arena: FakeArena, role: dict[str, str], says: str
+) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}/operator-upgrade")] = {
+        "reported": {"chart_version": "1.0.0"},
+        "target": {"chart_version": "1.1.2"},
+        "upgradeAvailable": True,
+        "needsClusterAdmin": True,
+        "rbacDiff": [{**role, "added": [GRANT], "removed": []}],
+    }
+
+    result = run("upgrade", CLUSTER)
+
+    assert result.exit_code != 0
+    assert says in result.output
+    assert "the upgrader's Role" in result.output
+    assert "If an upgrade fails, apply it again" in " ".join(result.output.split())
+    assert arena.paths() == [("GET", f"clusters/{CLUSTER}/operator-upgrade")]
+
+
+OPERATOR_UPGRADE = {
+    "reported": {"chart_version": "1.0.0"},
+    "target": {"chart_version": "1.1.2"},
+    "upgradeAvailable": True,
+    "needsClusterAdmin": False,
+    "rbacDiff": [],
+    "liveWork": False,
+}
+
+
+@pytest.fixture
+def aws_cluster(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """An AWS cluster Arena created, with no aws, kubectl or helm on PATH.
+
+    :return: The AWS calls made, in order: the account check and the EKS
+        access entry.
+    """
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = {**CLUSTER_VIEW, "provider": "aws"}
+    arena.routes[("GET", f"clusters/{CLUSTER}/operator-upgrade")] = OPERATOR_UPGRADE
+    arena.routes[("POST", f"clusters/{CLUSTER}/operator-upgrade")] = OPERATOR_UPGRADE
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = {
+        **spec_view(),
+        "provider": "aws",
+        "spec": AWS_SPEC,
+    }
+    monkeypatch.setenv("PATH", str(tmp_path / "no-tools"))
+    aws: list[str] = []
+    monkeypatch.setattr(
+        aws_provider,
+        "require_caller_account",
+        lambda account, cluster_teardown=False: aws.append(f"signed in to {account}"),
+    )
+    monkeypatch.setattr(
+        aws_provider,
+        "ensure_caller_cluster_admin",
+        lambda **_: aws.append("access entry"),
+    )
+    return aws
+
+
+def report_cilium(arena: FakeArena, cilium: dict[str, Any] | None) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}/health")] = {
+        "checks": [],
+        "cilium": cilium,
+    }
+
+
+@pytest.mark.parametrize(
+    "cilium",
+    [
+        {"agentVersions": [f"v{CILIUM_CHART_VERSION}"], "mixedRevisions": False},
+        {"agentVersions": ["v1.20.6"], "mixedRevisions": False},
+        # An operator that doesn't report Cilium yet.
+        None,
+    ],
+)
+def test_an_aws_cluster_with_current_cilium_upgrades_its_operator_without_aws(
+    arena: FakeArena, aws_cluster: list[str], cilium: dict[str, Any] | None
+) -> None:
+    report_cilium(arena, cilium)
+
+    result = run("upgrade", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert aws_cluster == [], "no AWS sign-in and no access entry"
+    assert ("GET", f"clusters/{CLUSTER}/provision/spec") not in arena.paths()
+    assert arena.paths()[-1] == ("POST", f"clusters/{CLUSTER}/operator-upgrade")
+
+
+def test_an_aws_cluster_without_a_health_report_upgrades_its_operator_without_aws(
+    arena: FakeArena, aws_cluster: list[str]
+) -> None:
+    result = run("upgrade", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert aws_cluster == []
+    assert arena.paths()[-1] == ("POST", f"clusters/{CLUSTER}/operator-upgrade")
+
+
+@pytest.mark.parametrize(
+    ("cilium", "chart", "pods", "upgraded"),
+    [
+        (
+            {"agentVersions": ["v1.20.2"], "mixedRevisions": False},
+            "1.20.2",
+            (OLD, OLD),
+            [f"helm upgrade {CILIUM_CHART_VERSION}", "operator rolled out"],
+        ),
+        # A restart run that stopped part way: the chart is current.
+        (
+            {"agentVersions": [f"v{CILIUM_CHART_VERSION}"], "mixedRevisions": True},
+            CILIUM_CHART_VERSION,
+            (OLD, OLD),
+            [],
+        ),
+        # An image this can't compare: Helm's release decides.
+        (
+            {"agentVersions": [""], "mixedRevisions": False},
+            "1.20.2",
+            (OLD, OLD),
+            [f"helm upgrade {CILIUM_CHART_VERSION}", "operator rolled out"],
+        ),
+    ],
+)
+def test_an_aws_cluster_behind_on_cilium_signs_in_and_upgrades_it_first(
+    arena: FakeArena,
+    aws_cluster: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cilium: dict[str, Any],
+    chart: str,
+    pods: tuple[str, str],
+    upgraded: list[str],
+) -> None:
+    report_cilium(arena, cilium)
+    cluster = FakeHelmCluster({"node-a": pods}, chart)
+    monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
+    monkeypatch.setattr(aws_provider, "resolve_aws_executable", lambda: "aws")
+
+    def write_kubeconfig(_name: str, _region: str, path: Path) -> None:
+        path.write_text(
+            yaml.safe_dump({"clusters": [{"cluster": {"server": "https://eks.test"}}]})
+        )
+
+    monkeypatch.setattr(aws_provider, "write_eks_kubeconfig", write_kubeconfig)
+
+    def upgrade_on_the_fake(**kwargs: Any) -> None:
+        aws_cluster.append("cilium")
+        upgrade_cilium(**kwargs, run=cluster, sleep=lambda _: None)
+
+    monkeypatch.setattr(aws_provider, "upgrade_cilium", upgrade_on_the_fake)
+
+    result = run("upgrade", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "uses your AWS sign-in, kubectl and Helm" in result.output
+    assert aws_cluster == [
+        "signed in to 123456789012",
+        "access entry",
+        "cilium",
+    ]
+    assert cluster.steps == [
+        *upgraded,
+        "delete cilium-node-a",
+        "delete cilium-envoy-node-a",
+    ]
+    assert cluster.chart == CILIUM_CHART_VERSION
+    assert {revision for _, _, revision in cluster.pods.values()} == {NEW}
+    assert arena.paths()[-1] == ("POST", f"clusters/{CLUSTER}/operator-upgrade")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "says"),
+    [("deregistering", "removing its job namespaces"), ("archived", "helm uninstall")],
+)
+def test_remove_says_what_happens_to_the_operator(
+    arena: FakeArena, outcome: str, says: str
+) -> None:
+    arena.routes[("DELETE", f"clusters/{CLUSTER}")] = {"outcome": outcome}
+
+    result = run("remove", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert says in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("outcome", ["deregistering", "archived"])
+def test_remove_names_the_uninstall_however_the_operator_leaves(
+    arena: FakeArena, outcome: str
+) -> None:
+    arena.routes[("DELETE", f"clusters/{CLUSTER}")] = {"outcome": outcome}
+
+    result = run("remove", CLUSTER, "--yes")
+
+    output = " ".join(result.output.split())
+    assert "helm uninstall arena-byoc-agent --namespace arena" in output
+    assert f"arena clusters destroy {CLUSTER}" in output
+
+
+def removals(arena: FakeArena) -> list[dict[str, str]]:
+    """The query of each remove call Arena got."""
+    return [
+        params
+        for method, path, params, _ in arena.calls
+        if (method, path) == ("DELETE", f"clusters/{CLUSTER}")
+    ]
+
+
+def test_remove_abandon_storage_sends_the_confirm_name_given_as_a_flag(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("DELETE", f"clusters/{CLUSTER}")] = {"outcome": "archived"}
+
+    result = run(
+        "remove", CLUSTER, "--abandon-storage", "--confirm-name", "acme-gpu", "--yes"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert removals(arena) == [{"abandonStorage": "true", "confirmName": "acme-gpu"}]
+
+
+def test_remove_abandon_storage_prompts_for_the_name_even_with_yes(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("DELETE", f"clusters/{CLUSTER}")] = {"outcome": "archived"}
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = CLUSTER_VIEW
+
+    result = run("remove", CLUSTER, "--abandon-storage", "--yes", stdin="acme-gpu\n")
+
+    assert result.exit_code == 0, result.output
+    assert removals(arena) == [{"abandonStorage": "true", "confirmName": "acme-gpu"}]
+
+
+def test_remove_abandon_storage_with_yes_alone_does_not_remove(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("DELETE", f"clusters/{CLUSTER}")] = {"outcome": "archived"}
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = CLUSTER_VIEW
+
+    result = run("remove", CLUSTER, "--abandon-storage", "--yes", stdin="")
+
+    assert result.exit_code != 0
+    assert "No such option" not in result.output
+    assert removals(arena) == []
+
+
+REGIONS = {
+    "regions": [
+        {
+            "region": "eu-north1",
+            "enabled": True,
+            "noQuota": False,
+            "detectedAt": "2026-12-09T10:00:00Z",
+        },
+        {
+            "region": "eu-west1",
+            "enabled": False,
+            "noQuota": True,
+            "detectedAt": "2026-12-09T10:00:00Z",
+        },
+    ]
+}
+
+
+def test_regions_list_lists_each_region_and_whether_it_is_on(arena: FakeArena) -> None:
+    """Promise 26: ``regions list ID`` reads."""
+    arena.routes[("GET", f"clusters/{CLUSTER}/regions")] = REGIONS
+
+    result = run("regions", "list", CLUSTER)
+
+    assert result.exit_code == 0, result.output
+    assert arena.paths() == [("GET", f"clusters/{CLUSTER}/regions")]
+    rows = [line for line in result.output.splitlines() if "-" in line]
+    assert any("eu-north1" in row and "True" in row for row in rows), result.output
+    assert any("eu-west1" in row and "False" in row for row in rows), result.output
+    assert "noQuota" in result.output
+
+
+@pytest.mark.parametrize(("verb", "enabled"), [("enable", True), ("disable", False)])
+def test_regions_enable_and_disable_each_send_one_patch(
+    arena: FakeArena, verb: str, enabled: bool
+) -> None:
+    """Promise 26."""
+    path = f"clusters/{CLUSTER}/regions/eu-west1"
+    arena.routes[("PATCH", path)] = REGIONS
+
+    result = run("regions", verb, CLUSTER, "eu-west1")
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls == [("PATCH", path, {}, {"enabled": enabled})]
+
+
+def test_regions_warns_when_a_region_without_quota_is_switched_on(
+    arena: FakeArena,
+) -> None:
+    for region in ("eu-west1", "eu-north1"):
+        arena.routes[("PATCH", f"clusters/{CLUSTER}/regions/{region}")] = REGIONS
+
+    result = run("regions", "enable", CLUSTER, "eu-west1")
+
+    assert result.exit_code == 0, result.output
+    assert "eu-west1 is on, but the cloud account has no quota" in result.output
+    quiet = run("regions", "enable", CLUSTER, "eu-north1")
+    assert quiet.exit_code == 0, quiet.output
+    assert "no quota" not in quiet.output
+
+
+def test_regions_says_why_arena_keeps_the_last_region_on(arena: FakeArena) -> None:
+    arena.routes[("PATCH", f"clusters/{CLUSTER}/regions/eu-north1")] = lambda _body: (
+        httpx.Response(
+            409,
+            json={
+                "error": "conflict",
+                "description": "at least one region must stay on.",
+            },
+        )
+    )
+
+    result = run("regions", "disable", CLUSTER, "eu-north1")
+
+    assert result.exit_code != 0
+    assert "at least one region must stay on" in result.output
+
+
+def test_destructive_commands_need_yes_without_a_terminal(arena: FakeArena) -> None:
+    for args in (
+        ["remove", CLUSTER],
+        ["disable", CLUSTER],
+        ["reconnect", CLUSTER],
+        ["classes", "archive", CLUSTER, "cls-1"],
+    ):
+        result = run(*args)
+        assert result.exit_code == 1, (args, result.output)
+        assert "--yes" in result.output
+    assert arena.calls == []
+
+
+def org(*args: str) -> Result:
+    return CliRunner().invoke(main, ["org", *args])
+
+
+STORAGE = "organizations/current/storage"
+
+
+@pytest.mark.parametrize(
+    ("args", "cluster_id"), [(["--cluster", CLUSTER], CLUSTER), (["--arena"], None)]
+)
+def test_org_storage_names_a_cluster_or_arena(
+    arena: FakeArena, args: list[str], cluster_id: str | None
+) -> None:
+    """Promise 12: ``--cluster``/``--arena`` writes (moved from ``clusters storage``)."""
+    cluster = {"id": cluster_id, "name": "lab"} if cluster_id else None
+    arena.routes[("PUT", STORAGE)] = {"cluster": cluster}
+
+    result = org("storage", *args)
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "cluster lab's bucket" if cluster_id else "Arena's storage"
+    ) in result.output
+    assert arena.calls == [("PUT", STORAGE, {}, {"clusterId": cluster_id})]
+
+
+@pytest.mark.parametrize(
+    ("cluster", "says"),
+    [({"id": CLUSTER, "name": "lab"}, "lab"), (None, "Arena's storage")],
+)
+def test_org_storage_with_no_flags_reads_and_prints_where_new_data_goes(
+    arena: FakeArena, cluster: dict[str, str] | None, says: str
+) -> None:
+    """Promise 12."""
+    arena.routes[("GET", STORAGE)] = {"cluster": cluster}
+
+    result = org("storage")
+
+    assert result.exit_code == 0, result.output
+    assert arena.paths() == [("GET", STORAGE)]
+    assert says in result.output
+
+
+def test_org_storage_takes_one_place(arena: FakeArena) -> None:
+    result = org("storage", "--cluster", CLUSTER, "--arena")
+
+    assert result.exit_code == 2
+    assert arena.calls == []
+
+
+def test_register_without_a_provider_registers_and_names_reconnect(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    """Promise 11: a cluster you run yourself is registered, then installed by reconnect."""
+    body = {"name": "acme-gpu"}
+    arena.routes[("POST", "clusters")] = registered()
+
+    result = run("register", "-f", write(tmp_path, body))
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls == [("POST", "clusters", {}, body)]
+    assert f"arena clusters reconnect {CLUSTER}" in " ".join(result.output.split())
+
+
+def test_register_with_a_provider_registers_and_names_create(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    """Promise 11: a body with a provider is a cluster for Arena to create."""
+    body = {"name": "acme-gpu", "role": "training", "provider": "nebius"}
+    arena.routes[("POST", "clusters")] = registered("nebius")
+
+    result = run("register", "-f", write(tmp_path, body))
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls == [("POST", "clusters", {}, body)]
+    assert f"arena clusters create {CLUSTER}" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("mode", ["table", "json", "quiet"])
+def test_register_keeps_credentials_out_of_output(
+    arena: FakeArena, tmp_path: Path, mode: str
+) -> None:
+    response = registered("nebius")
+    response["install"] = {
+        **INSTALL,
+        "installSecrets": {"registry": "registry-credential-fixture"},
+        "agentHelmInstallCommand": "install --token tok-1.secret",
+    }
+    arena.routes[("POST", "clusters")] = response
+    root_flags = ["--json"] if mode == "json" else []
+    register_flags = ["--quiet"] if mode == "quiet" else []
+    manifest = write(tmp_path, {"name": "acme-gpu", "provider": "nebius"})
+    result = CliRunner().invoke(
+        main, [*root_flags, "clusters", "register", "-f", manifest, *register_flags]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "tok-1.secret" not in result.output
+    assert "registry-credential-fixture" not in result.output
+    if mode == "quiet":
+        assert not result.output
+    elif mode == "json":
+        assert json.loads(result.stdout) == {
+            "cluster": response["cluster"],
+            "provision": response["provision"],
+        }
+
+
+def test_failed_kubernetes_credential_apply_omits_manifest_details() -> None:
+    def reject(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        error = f"Error from server (Forbidden): {kwargs['input']}"
+        return subprocess.CompletedProcess(args, 1, "", error)
+
+    manifest = {"kind": "Secret", "data": {"token": "credential-fixture"}}
+    with pytest.raises(click.ClickException) as error:
+        apply_manifests([manifest], env={}, run=reject, server_side=True)
+
+    assert (
+        error.value.message
+        == "Could not apply Kubernetes credential manifests (Forbidden)."
+    )
+
+
+def test_show_prints_each_operator_tokens_id_kind_expiry_and_revoked(
+    arena: FakeArena,
+) -> None:
+    """Promise 28."""
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = {
+        **CLUSTER_VIEW,
+        "tokens": [
+            {
+                "id": "tok-live",
+                "kind": "operator",
+                "expiresAt": "2027-01-01T00:00:00Z",
+                "revokedAt": None,
+            },
+            {
+                "id": "tok-old",
+                "kind": "enrollment",
+                "expiresAt": "2026-11-01T00:00:00Z",
+                "revokedAt": "2026-11-02T00:00:00Z",
+            },
+        ],
+    }
+
+    result = run("show", CLUSTER)
+
+    assert result.exit_code == 0, result.output
+    shown = " ".join(result.output.split())
+    for value in ("tok-live", "operator", "2027-01-01", "tok-old", "enrollment"):
+        assert value in shown, value
+    live = next(line for line in result.output.splitlines() if "tok-live" in line)
+    old = next(line for line in result.output.splitlines() if "tok-old" in line)
+    assert live != old.replace("tok-old", "tok-live")
+
+
+def test_reservations_sends_the_file_as_one_put(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    """Promise 29."""
+    path = f"clusters/{CLUSTER}/provision/reservations"
+    body = {"reservations": [{"region": "eu-north1", "id": "res-1"}]}
+    arena.routes[("PUT", path)] = body
+
+    result = run("reservations", CLUSTER, "-f", write(tmp_path, body), "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls == [("PUT", path, {}, body)]
+
+
+def test_outputs_reads_the_spec_from_arena_then_the_terraform_outputs(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promise 27: the spec comes from Arena, not a local file."""
+    read: list[ClusterSpec] = []
+
+    class Provisioner:
+        def status(
+            self, spec: ClusterSpec, *_args: object, **_kwargs: object
+        ) -> dict[str, object]:
+            read.append(spec)
+            return {"cluster_name": "acme-gpu-0a1b2c3d"}
+
+    monkeypatch.setattr(cloud, "cluster_provisioner", lambda *_: Provisioner())
+    monkeypatch.chdir(tmp_path)
+    serve_spec(arena)
+
+    result = run("outputs", CLUSTER, "--state-dir", str(tmp_path))
+
+    assert result.exit_code == 0, result.output
+    assert arena.paths()[0] == ("GET", f"clusters/{CLUSTER}/provision/spec")
+    assert read == [ClusterSpec.from_dict(NEBIUS_SPEC)]
+    assert "acme-gpu-0a1b2c3d" in result.output
+
+
+def test_outputs_takes_no_spec_file() -> None:
+    """Promise 27."""
+    result = run("outputs", "--help")
+
+    assert result.exit_code == 0, result.output
+    assert "CLUSTER_ID" in result.output
+    assert "--spec" not in result.output
+
+
+def test_connect_registers_the_kubernetes_cluster_installs_and_creates_classes(
+    arena: FakeArena,
+    kubernetes: Kubernetes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli_cluster,
+        "run_preflight",
+        lambda *_: [PreflightCheck("version", CheckStatus.PASS, "1.33")],
+    )
+    install = {**INSTALL, "installSecrets": {"secrets/cluster-token": "tok.secret"}}
+    arena.routes[("POST", "clusters")] = {"cluster": CLUSTER_VIEW, "install": install}
+    arena.routes[("POST", f"clusters/{CLUSTER}/install-package")] = package(
+        install["installSecrets"]
+    )
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = {
+        **CLUSTER_VIEW,
+        "orgStorage": True,
+        "orgStorageState": "ready",
+    }
+    suggestion = {"name": "h100", "description": "8 H100"}
+    arena.routes[("GET", f"clusters/{CLUSTER}/resource-classes/suggested")] = {
+        "suggestions": [{**suggestion, "shape": "h100x8"}]
+    }
+
+    def create_class(body: dict[str, Any]) -> httpx.Response:
+        # The create body is deny_unknown_fields; the suggestion view adds `shape`.
+        if "shape" in body:
+            return httpx.Response(422, json={"error": "unknown field `shape`"})
+        return httpx.Response(200, json={"id": "cls"})
+
+    arena.routes[("POST", f"clusters/{CLUSTER}/resource-classes")] = create_class
+
+    result = run("connect", "-f", write(tmp_path, {"name": "acme-gpu"}), "--yes")
+
+    assert result.exit_code == 0, result.output
+    register = arena.calls[0]
+    assert register[:2] == ("POST", "clusters")
+    assert register[3] == {"name": "acme-gpu", "kubeSystemUid": UID}
+    assert arena.calls[1][3] == {
+        "agentHelmValuesYaml": VALUES,
+        "installSecrets": {"secrets/cluster-token": "tok.secret"},
+    }
+    assert kubernetes.installed[0]["secrets"] == {"secrets/cluster-token": "tok.secret"}
+    assert "holds your organization's storage. New datasets" in result.output
+    assert arena.calls[-1] == (
+        "POST",
+        f"clusters/{CLUSTER}/resource-classes",
+        {},
+        suggestion,
+    )
+
+
+def test_connect_asks_arena_for_a_package_on_the_registry_override(
+    arena: FakeArena,
+    kubernetes: Kubernetes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli_cluster,
+        "run_preflight",
+        lambda *_: [PreflightCheck("version", CheckStatus.PASS, "1.33")],
+    )
+    install = {**INSTALL, "installSecrets": {"secrets/cluster-token": "tok.secret"}}
+    arena.routes[("POST", "clusters")] = {"cluster": CLUSTER_VIEW, "install": install}
+    arena.routes[("POST", f"clusters/{CLUSTER}/install-package")] = package(
+        install["installSecrets"]
+    )
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = CLUSTER_VIEW
+    arena.routes[("GET", f"clusters/{CLUSTER}/resource-classes/suggested")] = {
+        "suggestions": []
+    }
+
+    result = run(
+        "connect",
+        "-f",
+        write(tmp_path, {"name": "acme-gpu"}),
+        "--registry-override",
+        "registry.customer.internal/arena",
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls[1][:2] == ("POST", f"clusters/{CLUSTER}/install-package")
+    assert arena.calls[1][3] == {
+        "agentHelmValuesYaml": VALUES,
+        "installSecrets": {"secrets/cluster-token": "tok.secret"},
+        "registryOverride": "registry.customer.internal/arena",
+    }
+    assert len(kubernetes.installed) == 1
+
+
+def test_connect_stops_before_arena_when_preflight_fails(
+    arena: FakeArena,
+    kubernetes: Kubernetes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli_cluster,
+        "run_preflight",
+        lambda *_: [PreflightCheck("version", CheckStatus.FAIL, "1.20")],
+    )
+
+    result = run("connect", "-f", write(tmp_path, {"name": "acme-gpu"}), "--yes")
+
+    assert result.exit_code == 1
+    assert arena.calls == []
+    assert kubernetes.installed == []
+
+
+def reinstalled(token: str) -> dict[str, Any]:
+    """Arena's reinstall view with *token*."""
+    return {
+        "enrollmentToken": {"id": token.split(".")[0], "token": token},
+        "install": {**INSTALL, "installSecrets": {"secrets/cluster-token": token}},
+    }
+
+
+def test_reconnect_reinstalls_with_one_call_and_waits_for_the_new_operator(
+    arena: FakeArena, kubernetes: Kubernetes
+) -> None:
+    arena.routes[("POST", f"clusters/{CLUSTER}/reinstall")] = reinstalled(
+        "tok-3.secret"
+    )
+    arena.routes[("POST", f"clusters/{CLUSTER}/install-package")] = package(
+        {"secrets/cluster-token": "tok-3.secret"}
+    )
+    # The old operator's last heartbeat still reads Connected until the new
+    # operator trades its token.
+    new = {"id": "tok-3", "kind": "enrollment"}
+    views = iter(
+        [
+            {**CLUSTER_VIEW, "tokens": [new]},
+            {**CLUSTER_VIEW, "tokens": [{**new, "supersededBy": "tok-4"}]},
+        ]
+    )
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = lambda _body: httpx.Response(
+        200, json=next(views)
+    )
+
+    result = run(
+        "reconnect",
+        CLUSTER,
+        "--registry-override",
+        "registry.customer.internal/arena",
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert arena.paths() == [
+        ("POST", f"clusters/{CLUSTER}/reinstall"),
+        ("POST", f"clusters/{CLUSTER}/install-package"),
+        ("GET", f"clusters/{CLUSTER}"),
+        ("GET", f"clusters/{CLUSTER}"),
+    ]
+    assert arena.calls[0][2] == {"kubeSystemUid": UID}
+    assert arena.calls[1][3] == {
+        "agentHelmValuesYaml": VALUES,
+        "installSecrets": {"secrets/cluster-token": "tok-3.secret"},
+        "registryOverride": "registry.customer.internal/arena",
+    }
+    assert kubernetes.installed[0]["secrets"] == {
+        "secrets/cluster-token": "tok-3.secret"
+    }
+
+
+def test_reconnect_stops_with_arenas_reason_when_it_refuses_the_cluster(
+    arena: FakeArena, kubernetes: Kubernetes
+) -> None:
+    arena.routes[("POST", f"clusters/{CLUSTER}/reinstall")] = reinstalled(
+        "tok-3.secret"
+    )
+    arena.routes[("POST", f"clusters/{CLUSTER}/install-package")] = package(
+        {"secrets/cluster-token": "tok-3.secret"}
+    )
+    reason = "Kubernetes v1.28.3 is older than 1.30, the oldest release Arena runs on."
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = {
+        **CLUSTER_VIEW,
+        "status": "Unsupported",
+        "lastError": reason,
+        "tokens": [{"id": "tok-3", "supersededBy": "tok-4"}],
+    }
+
+    result = run("reconnect", CLUSTER, "--yes")
+
+    assert result.exit_code == 1
+    assert reason in result.output
+    assert len(kubernetes.installed) == 1
+
+
+def test_reconnect_to_another_kubernetes_cluster_installs_nothing(
+    arena: FakeArena, kubernetes: Kubernetes
+) -> None:
+    arena.routes[("POST", f"clusters/{CLUSTER}/reinstall")] = lambda _body: (
+        httpx.Response(
+            409,
+            json={
+                "error": "conflict",
+                "description": "Point kubectl at the right cluster.",
+            },
+        )
+    )
+
+    result = run("reconnect", CLUSTER, "--yes")
+
+    assert result.exit_code == 1
+    assert arena.paths() == [("POST", f"clusters/{CLUSTER}/reinstall")]
+    assert kubernetes.installed == []
+
+
+def test_a_failed_install_after_connect_registers_says_how_to_finish(
+    arena: FakeArena,
+    kubernetes: Kubernetes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli_cluster,
+        "run_preflight",
+        lambda *_: [PreflightCheck("version", CheckStatus.PASS, "1.33")],
+    )
+    registered = {**CLUSTER_VIEW, "orgStorage": False, "orgStorageState": "configuring"}
+    arena.routes[("POST", "clusters")] = {"cluster": registered, "install": INSTALL}
+
+    result = run("connect", "-f", write(tmp_path, {"name": "acme-gpu"}), "--yes")
+
+    assert result.exit_code == 1
+    output = " ".join(result.output.split())
+    assert f"arena clusters reconnect {CLUSTER}" in output
+    assert (
+        "Cluster 'acme-gpu' takes your organization's storage once its agent connects. "
+        "Until then new datasets, runs and models go to Arena's storage." in output
+    )
+
+
+def test_create_without_a_terminal_asks_for_yes_before_anything_else(
+    arena: FakeArena,
+) -> None:
+    result = run("create", CLUSTER)
+
+    assert result.exit_code == 1, result.output
+    assert "--yes" in result.output
+    assert arena.calls == []
+
+
+def test_destroy_without_a_terminal_asks_for_yes_before_anything_else(
+    arena: FakeArena,
+) -> None:
+    result = run("destroy", CLUSTER)
+
+    assert result.exit_code == 1, result.output
+    assert "--yes" in result.output
+    assert arena.calls == []
+
+
+def test_destroy_takes_the_cluster_id_and_one_storage_flag() -> None:
+    result = run("destroy", "--help")
+
+    assert result.exit_code == 0, result.output
+    assert "CLUSTER_ID" in result.output
+    assert "--delete-storage" in result.output
+    for gone in ("--spec", "--state-dir", "--all", "--delete-storage-project"):
+        assert gone not in result.output
+
+
+@dataclass
+class Destroys:
+    """What ``destroy`` asked the provisioner to do, and whether it found the state."""
+
+    calls: list[tuple[ClusterSpec, Path, bool]] = field(default_factory=list)
+    found_state: bool = True
+    # What the cloud says of the data bucket after the destroy.
+    bucket_exists: bool = False
+    # The cluster's job VMs still in the cloud.
+    job_vms: list[str] = field(default_factory=list)
+
+
+@pytest.fixture
+def destroys(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Destroys:
+    """A provisioner that records destroys, run from an empty folder."""
+    seen = Destroys()
+
+    class Provisioner:
+        def destroy(
+            self,
+            spec: ClusterSpec,
+            state_dir: Path,
+            delete_storage: bool,
+            before_teardown: Callable[[], None],
+        ) -> bool:
+            if seen.found_state:
+                before_teardown()
+            # Recorded once Terraform would delete, so a refused teardown leaves no call.
+            seen.calls.append((spec, state_dir, delete_storage))
+            return seen.found_state
+
+    monkeypatch.setattr(cloud, "cluster_provisioner", lambda *_: Provisioner())
+    monkeypatch.setattr(cloud, "data_bucket_exists", lambda _spec: seen.bucket_exists)
+    monkeypatch.setattr(
+        cloud,
+        "refuse_while_job_vms",
+        lambda _spec: refuse_destroy_while_job_vms(seen.job_vms, "the project"),
+    )
+    monkeypatch.chdir(tmp_path)
+    serve_spec(arena)
+    return seen
+
+
+def test_destroy_reads_the_spec_from_arena_and_keeps_the_storage(
+    arena: FakeArena, destroys: Destroys, tmp_path: Path
+) -> None:
+    arena.routes[("POST", f"clusters/{CLUSTER}/disable")] = {"status": "Disabled"}
+
+    result = run("destroy", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "cli-key" not in result.output
+    assert arena.paths() == [
+        ("GET", f"clusters/{CLUSTER}/provision/spec"),
+        ("POST", f"clusters/{CLUSTER}/disable"),
+        ("POST", f"clusters/{CLUSTER}/provision/destroyed"),
+    ]
+    assert arena.calls[-1][3] == {"storageDeleted": False}
+    assert "Disabled the cluster in Arena, so it takes no new work." in result.output
+    spec, state_dir, delete_storage = destroys.calls[0]
+    assert spec == ClusterSpec.from_dict(NEBIUS_SPEC)
+    assert state_dir == tmp_path / f"arena-cluster-{spec.name}" / "terraform"
+    assert delete_storage is False
+    assert "Kept data bucket 'acme-gpu-0a1b2c3d-data'" in result.output
+    assert "Terraform state bucket 'acme-gpu-0a1b2c3d-tfstate'" in result.output
+
+
+def test_destroy_uses_the_output_dir_create_was_given(
+    destroys: Destroys, tmp_path: Path
+) -> None:
+    out = tmp_path / "run"
+
+    result = run("destroy", CLUSTER, "--output-dir", str(out), "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert destroys.calls[0][1] == out / "terraform"
+
+
+def test_destroy_with_delete_storage_deletes_the_buckets(
+    destroys: Destroys,
+) -> None:
+    result = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert destroys.calls[0][2] is True
+    assert "Deleted data bucket 'acme-gpu-0a1b2c3d-data'" in result.output
+
+
+@pytest.mark.parametrize("delete_storage", [False, True])
+def test_destroy_again_after_a_finished_destroy_says_it_is_already_destroyed(
+    arena: FakeArena, destroys: Destroys, delete_storage: bool
+) -> None:
+    destroys.found_state = False
+    flags = ("--delete-storage",) if delete_storage else ()
+
+    result = run("destroy", CLUSTER, *flags, "--yes")
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert (
+        "Cluster 'acme-gpu-0a1b2c3d' is already destroyed: its Terraform state "
+        "bucket 'acme-gpu-0a1b2c3d-tfstate' is gone."
+    ) in output
+    leftovers = "Deleted what it could of the storage an earlier destroy left behind."
+    assert (leftovers in output) is delete_storage
+    assert "Deleted data bucket" not in output
+    assert "Kept" not in output
+    assert ("POST", f"clusters/{CLUSTER}/disable") not in arena.paths()
+
+
+def test_delete_storage_without_state_records_the_storage_kept_while_the_bucket_exists(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    destroys.found_state = False
+    destroys.bucket_exists = True
+    arena.routes[("POST", f"clusters/{CLUSTER}/provision/destroyed")] = {}
+
+    result = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls[-1][:2] == ("POST", f"clusters/{CLUSTER}/provision/destroyed")
+    assert arena.calls[-1][3] == {"storageDeleted": False}
+    assert ("DELETE", f"clusters/{CLUSTER}") not in arena.paths()
+    output = " ".join(result.output.split())
+    assert "Data bucket 'acme-gpu-0a1b2c3d-data' still exists" in output
+    assert f"arena clusters destroy {CLUSTER} --delete-storage again" in output
+    assert "Arena shows the cluster as Destroyed (storage kept)." in output
+
+
+def test_delete_storage_without_state_records_destroyed_once_the_cloud_says_the_bucket_is_gone(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    destroys.found_state = False
+    arena.routes[("POST", f"clusters/{CLUSTER}/provision/destroyed")] = {}
+    arena.routes[("DELETE", f"clusters/{CLUSTER}")] = {"outcome": "archived"}
+
+    result = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert arena.paths()[-2:] == [
+        ("POST", f"clusters/{CLUSTER}/provision/destroyed"),
+        ("DELETE", f"clusters/{CLUSTER}"),
+    ]
+    assert arena.calls[-2][3] == {"storageDeleted": True}
+
+
+def test_destroy_without_state_keeping_the_storage_never_says_it_went(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    destroys.found_state = False
+    arena.routes[("POST", f"clusters/{CLUSTER}/provision/destroyed")] = {}
+
+    result = run("destroy", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert arena.calls[-1][3] == {"storageDeleted": False}
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (409, "The cluster is already disabled."),
+        (409, "The cluster is being removed."),
+        (404, "Not found."),
+    ],
+)
+def test_destroy_goes_on_when_the_cluster_is_already_disabled_or_removed_in_arena(
+    arena: FakeArena, destroys: Destroys, status: int, error: str
+) -> None:
+    arena.routes[("POST", f"clusters/{CLUSTER}/disable")] = lambda _body: (
+        httpx.Response(status, json={"error": "refused", "description": error})
+    )
+
+    result = run("destroy", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert destroys.calls
+    assert "Disabled the cluster" not in result.output
+
+
+LIVE_WORK = (
+    "Training runs, evaluations or deployments are still live on this cluster. "
+    "Stop them and wait for their machines to be released, then disable it."
+)
+
+
+def refuse_disable_for_live_work(arena: FakeArena) -> None:
+    arena.routes[("POST", f"clusters/{CLUSTER}/disable")] = lambda _body: (
+        httpx.Response(
+            409, json={"error": "cluster_has_live_work", "description": LIVE_WORK}
+        )
+    )
+
+
+def test_destroy_stops_with_arenas_message_when_work_is_live_and_deletes_nothing(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    refuse_disable_for_live_work(arena)
+
+    result = run("destroy", CLUSTER, "--yes")
+
+    assert result.exit_code == 1
+    assert LIVE_WORK in " ".join(result.output.split())
+    assert destroys.calls == []
+    assert ("POST", f"clusters/{CLUSTER}/provision/destroyed") not in arena.paths()
+
+
+def test_delete_storage_stops_on_live_work_before_deleting_any_item(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view(
+        {"count": 1, "live": 1, "items": [LIVE]}
+    )
+    refuse_disable_for_live_work(arena)
+
+    result = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    assert result.exit_code == 1
+    assert LIVE_WORK in " ".join(result.output.split())
+    assert ("DELETE", f"clusters/{CLUSTER}/stored-items") not in arena.paths()
+    assert destroys.calls == []
+
+
+def test_delete_storage_refuses_while_arena_needs_the_bucket_and_destroy_keeps_it(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    reason = "Cluster acme-gpu's bucket holds your organization's storage."
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view(
+        storage_in_use=reason
+    )
+
+    refused = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    assert refused.exit_code == 1
+    assert reason in " ".join(refused.output.split())
+    assert destroys.calls == []
+
+    kept = run("destroy", CLUSTER, "--yes")
+
+    assert kept.exit_code == 0, kept.output
+    assert destroys.calls[0][2] is False
+
+
+LIVE = "dataset 01JF8Z5R2M3N4P5Q6R7S8T9V0A of agent support"
+DELETED = (
+    "training run 01JF8Z5R2M3N4P5Q6R7S8T9V0B of agent support, deleted, "
+    "waiting for its files to be purged"
+)
+
+
+def test_delete_storage_lists_the_buckets_items_deletes_them_then_the_bucket(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    stored = {"count": 3, "live": 1, "items": [LIVE, DELETED]}
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view(
+        stored, "Cluster acme-gpu's bucket holds 1 of your items."
+    )
+    arena.routes[("DELETE", f"clusters/{CLUSTER}/stored-items")] = {"datasets": 1}
+    arena.routes[("POST", f"clusters/{CLUSTER}/provision/destroyed")] = {}
+    arena.routes[("DELETE", f"clusters/{CLUSTER}")] = {"outcome": "archived"}
+
+    result = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert arena.paths() == [
+        ("GET", f"clusters/{CLUSTER}/provision/spec"),
+        ("POST", f"clusters/{CLUSTER}/disable"),
+        ("DELETE", f"clusters/{CLUSTER}/stored-items"),
+        ("POST", f"clusters/{CLUSTER}/provision/destroyed"),
+        ("DELETE", f"clusters/{CLUSTER}"),
+    ]
+    assert arena.calls[3][3] == {"storageDeleted": True}
+    assert destroys.calls[0][2] is True
+    output = result.output
+    assert "holds 3 of your organization's items. They are deleted with it:" in output
+    assert f"  {LIVE}\n  {DELETED}\n  and 1 more" in output
+    assert "Arena shows the cluster as Destroyed." in output
+    assert "Removed the cluster from Arena." in output
+
+
+def test_delete_storage_refuses_before_deleting_any_item_while_job_vms_remain(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view(
+        {"count": 1, "live": 1, "items": [LIVE]}
+    )
+    destroys.job_vms = ["byoc-job-rwhmh26ytg-head"]
+
+    result = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    assert result.exit_code == 1
+    assert "Job VMs or reservations are still in the project" in result.output
+    assert "byoc-job-rwhmh26ytg-head" in result.output
+    assert arena.paths() == [("GET", f"clusters/{CLUSTER}/provision/spec")]
+    assert destroys.calls == []
+
+
+def test_delete_storage_with_only_deleted_items_deletes_the_bucket_without_asking_arena_to_delete(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view(
+        {"count": 1, "live": 0, "items": [DELETED]}
+    )
+
+    result = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert ("DELETE", f"clusters/{CLUSTER}/stored-items") not in arena.paths()
+    assert destroys.calls[0][2] is True
+    assert DELETED in result.output
+
+
+def test_delete_storage_stops_before_terraform_when_arena_still_needs_the_bucket(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    reason = "Cluster acme-gpu's bucket holds your organization's storage."
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view(
+        {"count": 1, "live": 1, "items": [LIVE]}, reason
+    )
+    arena.routes[("DELETE", f"clusters/{CLUSTER}/stored-items")] = lambda _body: (
+        httpx.Response(409, json={"error": "conflict", "description": reason})
+    )
+
+    result = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    assert result.exit_code == 1
+    assert reason in " ".join(result.output.split())
+    assert destroys.calls == []
+
+
+def test_a_refused_destroy_record_is_printed_after_the_cloud_is_gone(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    arena.routes[("POST", f"clusters/{CLUSTER}/provision/destroyed")] = lambda _b: (
+        httpx.Response(
+            409,
+            json={"error": "conflict", "description": "The cluster is being removed."},
+        )
+    )
+
+    result = run("destroy", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "Arena didn't record the destroy: The cluster is being removed." in (
+        result.output
+    )
+
+
+def test_destroy_prompt_names_what_goes_and_what_is_kept() -> None:
+    spec = ClusterSpec.from_dict(NEBIUS_SPEC)
+
+    kept = cloud.destroy_prompt(spec, delete_storage=False)
+    deleted = cloud.destroy_prompt(spec, delete_storage=True)
+
+    assert "'acme-gpu-0a1b2c3d-data' and" in kept
+    assert "are kept" in kept
+    assert "force-delete" in deleted
+    assert "'acme-gpu-0a1b2c3d-data'" in deleted
+    assert "'acme-gpu-0a1b2c3d-tfstate'" in deleted
+    assert "storage project 'acme-gpu-0a1b2c3d-storage'" in deleted
+    assert "listed above" not in deleted
+    assert "with the 3 items listed above" in cloud.destroy_prompt(
+        spec, delete_storage=True, items=3
+    )
+
+
+def test_destroy_refuses_a_cluster_arena_did_not_create(
+    arena: FakeArena, destroys: Destroys
+) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = lambda _body: (
+        httpx.Response(
+            404,
+            json={
+                "error": "not_found",
+                "description": "Arena doesn't create this cluster in a cloud account.",
+            },
+        )
+    )
+
+    result = run("destroy", CLUSTER, "--yes")
+
+    assert result.exit_code != 0
+    assert "doesn't create this cluster" in result.output
+    assert destroys.calls == []
+
+
+def test_create_refuses_a_removed_cluster_before_terraform(
+    arena: FakeArena, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
+    monkeypatch.setattr(
+        cloud,
+        "provisioner_for",
+        lambda *_: pytest.fail("a removed cluster is not created again"),
+    )
+    serve_spec(arena)
+
+    result = run("create", CLUSTER, "--yes")
+
+    assert result.exit_code != 0
+    assert arena.paths() == [("GET", f"clusters/{CLUSTER}")]
+
+
+@pytest.mark.parametrize(
+    ("checks", "code"),
+    [
+        ([PreflightCheck("version", CheckStatus.PASS, "1.33")], 0),
+        ([PreflightCheck("version", CheckStatus.FAIL, "1.20")], 1),
+    ],
+)
+def test_preflight_exits_non_zero_on_a_failed_check(
+    kubernetes: Kubernetes,
+    monkeypatch: pytest.MonkeyPatch,
+    checks: list[PreflightCheck],
+    code: int,
+) -> None:
+    ran: list[tuple[Any, ...]] = []
+
+    def checks_of(*args: object) -> list[PreflightCheck]:
+        ran.append(args)
+        return checks
+
+    monkeypatch.setattr(cli_cluster, "run_preflight", checks_of)
+
+    result = run("preflight", "--reinstall")
+
+    assert result.exit_code == code, result.output
+    assert ran[0][2] == "arena-byoc-agent"
+
+
+def test_help_lists_the_v2_commands_and_none_of_the_removed_ones() -> None:
+    result = run("--help")
+
+    assert result.exit_code == 0
+    listed = {
+        line.split()[0] for line in result.output.splitlines() if line.startswith("  ")
+    }
+    assert {
+        "connect",
+        "create",
+        "upgrade",
+        "reconnect",
+        "credential",
+        "classes",
+        "outputs",
+        "reservations",
+        "regions",
+        "remove",
+        "destroy",
+    } <= listed
+    removed = {
+        "provision",
+        "generate-spec",
+        "plan",
+        "register-classes",
+        "smoke",
+        "rotate-token",
+        "unregister",
+        "manifest",
+        "token",
+        "revoke-token",
+        "status",
+        "storage",
+    }
+    assert not removed & listed
+
+
+def test_the_singular_cluster_group_is_gone() -> None:
+    result = CliRunner().invoke(main, ["cluster", "--help"])
+
+    assert result.exit_code == 2
+
+
+def cluster_outputs(tmp_path: Path, **extra: Any) -> ClusterOutputs:
+    """What provisioning made, with the kubeconfig under *tmp_path*."""
+    return ClusterOutputs(
+        cluster_name="acme-gpu-0a1b2c3d",
+        context="ctx",
+        kubeconfig_path=tmp_path / "kubeconfig",
+        storage_access_key_id="k",
+        storage_secret_access_key="s",
+        worker_node_group_ids={},
+        **extra,
+    )
+
+
+@pytest.mark.parametrize(
+    ("role", "flags", "edgeless"),
+    [
+        ("both", (), False),
+        ("training", (), False),
+        ("both", ("--module-version", "1.2.1"), True),
+    ],
+    ids=["both", "training", "module-without-edge-node"],
+)
+def test_create_provisions_then_installs_with_a_fresh_token_and_waits(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    flags: tuple[str, ...],
+    edgeless: bool,
+) -> None:
+    outputs = cluster_outputs(
+        tmp_path, gateway_api_parent_refs=[{"name": "arena", "namespace": "arena"}]
+    )
+    provisioned: list[ClusterSpec] = []
+
+    class Provisioner:
+        def provision(self, spec: ClusterSpec, **_: object) -> ClusterOutputs:
+            provisioned.append(spec)
+            return outputs
+
+    installed: list[Path] = []
+    monkeypatch.setattr(cloud, "provisioner_for", lambda *_: Provisioner())
+    monkeypatch.setattr(cloud, "read_cluster_uid", lambda _kubeconfig: UID)
+    monkeypatch.setattr(
+        cloud,
+        "kubernetes_version_check",
+        lambda _env: PreflightCheck("kubernetes_version", CheckStatus.PASS, "1.33"),
+    )
+    monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
+    monkeypatch.setattr(
+        "agilerl.byoc.operator.install_operator",
+        lambda root, _kubeconfig: installed.append(root),
+    )
+    monkeypatch.setattr("agilerl.byoc.operator.POLL_SECONDS", 0)
+    pending = {
+        **CLUSTER_VIEW,
+        "role": role,
+        "status": "Pending",
+        "operator": {"offline": True},
+    }
+    statuses = iter(
+        [
+            pending,
+            pending,
+            pending,
+            {**CLUSTER_VIEW, "orgStorage": True, "orgStorageState": "ready"},
+        ]
+    )
+    serve_spec(arena)
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = lambda _body: httpx.Response(
+        200, json=next(statuses)
+    )
+    arena.routes[("POST", f"clusters/{CLUSTER}/provision/install")] = {
+        "enrollmentToken": {"id": "tok", "token": "tok.secret"},
+        "install": {
+            **INSTALL,
+            "installSecrets": {"secrets/cluster-token": "tok.secret"},
+        },
+    }
+    arena.routes[("POST", f"clusters/{CLUSTER}/install-package")] = package(
+        {"secrets/cluster-token": "tok.secret"}
+    )
+    out = tmp_path / "out"
+
+    result = run("create", CLUSTER, "--yes", *flags, "--output-dir", str(out))
+
+    assert result.exit_code == 0, result.output
+    edge_note = (
+        "Cluster module nebius 1.2.1 makes no edge node (use 1.3.0 or later for the "
+        "edge), so the edge installed with the operator has no node to run on"
+    )
+    assert (edge_note in result.output) is edgeless
+    assert "tok.secret" not in result.output
+    assert provisioned[0].name == NEBIUS_SPEC["name"]
+    assert provisioned[0].role == role
+    saved = ClusterSpec.from_dict(yaml.safe_load((out / "cluster.yaml").read_text()))
+    assert saved.role == role
+    install = next(
+        call for call in arena.calls if call[1].endswith("provision/install")
+    )
+    assert install[3] == {
+        "gatewayApiParentRefs": [{"name": "arena", "namespace": "arena"}],
+        "kubeSystemUid": UID,
+    }
+    assert len(installed) == 1
+    assert not (out / "arena-byoc-install").exists(), "the token stays off disk"
+    assert "is Connected" in result.output
+    assert "holds your organization's storage. New datasets" in result.output
+    assert f"arena clusters destroy {CLUSTER}" in result.output
+
+
+def create_until_install(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    install: Callable[[httpx.Request], httpx.Response],
+) -> Result:
+    """Run create on the Nebius cluster, Terraform done, and *install* answering the install request."""
+    outputs = cluster_outputs(tmp_path)
+
+    class Provisioner:
+        def provision(self, _spec: ClusterSpec, **_: object) -> ClusterOutputs:
+            return outputs
+
+    monkeypatch.setattr(cloud, "provisioner_for", lambda *_: Provisioner())
+    monkeypatch.setattr(cloud, "read_cluster_uid", lambda _kubeconfig: UID)
+    monkeypatch.setattr(
+        cloud,
+        "kubernetes_version_check",
+        lambda _env: PreflightCheck("kubernetes_version", CheckStatus.PASS, "1.33"),
+    )
+    monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
+    serve_spec(arena)
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = {
+        **CLUSTER_VIEW,
+        "status": "Pending",
+        "operator": {"offline": True},
+    }
+    handle = arena.handle
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("provision/install"):
+            return install(request)
+        return handle(request)
+
+    monkeypatch.setattr(arena, "handle", answer)
+    return run("create", CLUSTER, "--yes", "--output-dir", str(tmp_path / "out"))
+
+
+NO_REGISTRY_LOGIN = httpx.Response(
+    502,
+    json={
+        "error": "image_pull_credential_unavailable",
+        "description": "could not get a registry login for the cluster: "
+        "ECR GetAuthorizationToken failed",
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("answer", "resumable"),
+    [
+        (NO_REGISTRY_LOGIN, True),
+        (httpx.Response(403, json={"error": "forbidden", "description": "No."}), False),
+    ],
+    ids=["arena-failed", "refused"],
+)
+def test_create_says_to_run_again_when_arena_fails_to_issue_the_install(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: httpx.Response,
+    resumable: bool,
+) -> None:
+    result = create_until_install(arena, tmp_path, monkeypatch, lambda _request: answer)
+
+    assert result.exit_code == 1
+    hint = f"Run 'arena clusters create {CLUSTER}' again to finish it."
+    assert (hint in " ".join(result.output.split())) is resumable
+
+
+def test_create_waits_out_arenas_registry_login_retries(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timeouts: list[dict[str, float]] = []
+
+    def install(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"])
+        return NO_REGISTRY_LOGIN
+
+    create_until_install(arena, tmp_path, monkeypatch, install)
+
+    assert timeouts[0]["read"] == REGISTRY_LOGIN_TIMEOUT_SECONDS
+
+
+# The Nebius release this CLI bundles, at or past its first release with the
+# edge node (1.3.0).
+NEBIUS_BUNDLED = "1.4.1"
+UPGRADE = f"This upgrades its cluster module from nebius 1.2.0 to {NEBIUS_BUNDLED}."
+
+
+def nebius_pin(state_dir: Path, version: str) -> None:
+    """Pin the Nebius module at *version* beside *state_dir*."""
+    write_module_pin(
+        state_dir,
+        ModulePin("arena-cluster-nebius", version, "sha256:x", "nebius.v1", ()),
+    )
+
+
+def create_connected(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    install_edge: Callable[[Any, str, Path], None],
+    role: str = "both",
+    *flags: str,
+    pinned: str | None = "1.2.0",
+) -> tuple[Result, list[tuple[str | None, bool]]]:
+    """Run create on the connected Nebius cluster, its module pinned to *pinned*.
+
+    Without ``--yes`` in *flags*, a person at a terminal answers yes.
+
+    :return: The result, and each Terraform run's module release and whether
+        it stops on a plan that deletes or replaces a resource.
+    """
+    out = tmp_path / "out"
+    if pinned is not None:
+        nebius_pin(out / "terraform", pinned)
+    outputs = cluster_outputs(tmp_path)
+    runs: list[tuple[str | None, bool]] = []
+
+    @dataclass
+    class Provisioner:
+        version: str | None
+
+        def provision(
+            self, _spec: ClusterSpec, stop_on_delete: bool, **_: object
+        ) -> ClusterOutputs:
+            runs.append((self.version, stop_on_delete))
+            return outputs
+
+    monkeypatch.setattr(
+        cloud, "provisioner_for", lambda version, _modules: Provisioner(version)
+    )
+    monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
+    monkeypatch.setattr(cloud, "install_or_upgrade_edge", install_edge)
+    monkeypatch.setattr("agilerl.cli_common.is_interactive", lambda: True)
+    serve_spec(arena)
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = {**CLUSTER_VIEW, "role": role}
+    result = run("create", CLUSTER, *flags, "--output-dir", str(out), stdin="y\n")
+    return result, runs
+
+
+@pytest.mark.parametrize(
+    ("role", "version", "upgraded"),
+    [
+        ("both", NEBIUS_BUNDLED, True),
+        ("inference", NEBIUS_BUNDLED, True),
+        ("training", "1.2.0", False),
+    ],
+)
+def test_create_on_a_connected_cluster_installs_a_missing_edge_and_no_operator(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    version: str,
+    upgraded: bool,
+) -> None:
+    edges: list[tuple[str, Path]] = []
+
+    result, runs = create_connected(
+        arena,
+        tmp_path,
+        monkeypatch,
+        lambda _client, cluster_id, path: edges.append((cluster_id, path)),
+        role,
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert runs == [(version, upgraded)], "only the implicit upgrade stops on deletes"
+    before_terraform = result.output.split("Creating")[0]
+    assert (UPGRADE in before_terraform) is upgraded, "--yes prints the upgrade first"
+    assert edges == ([(CLUSTER, tmp_path / "kubeconfig")] if upgraded else [])
+    assert ("POST", f"clusters/{CLUSTER}/provision/install") not in arena.paths()
+    assert "already connected" in result.output
+
+
+def test_the_create_question_names_the_module_upgrade(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, runs = create_connected(arena, tmp_path, monkeypatch, lambda *_: None)
+
+    assert result.exit_code == 0, result.output
+    assert runs == [(NEBIUS_BUNDLED, True)]
+    question = (
+        f"{UPGRADE} Create nebius cluster {NEBIUS_SPEC['name']!r} in your cloud "
+        "account? [y/N]: y"
+    )
+    assert question in result.output
+    assert result.output.count(UPGRADE) == 1, "asked, not printed as well"
+
+
+def test_create_without_a_pin_applies_the_bundled_release(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, runs = create_connected(
+        arena, tmp_path, monkeypatch, lambda *_: None, "both", "--yes", pinned=None
+    )
+
+    assert result.exit_code == 0, result.output
+    assert runs == [(NEBIUS_BUNDLED, False)]
+
+
+def test_an_upgrade_named_with_module_version_applies_after_the_question(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, runs = create_connected(
+        arena,
+        tmp_path,
+        monkeypatch,
+        lambda *_: None,
+        "both",
+        "--module-version",
+        NEBIUS_BUNDLED,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert f"{UPGRADE} Create nebius cluster" in result.output
+    assert runs == [(NEBIUS_BUNDLED, False)]
+
+
+def test_a_module_release_without_the_edge_node_skips_the_edge(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edges: list[str] = []
+
+    result, runs = create_connected(
+        arena,
+        tmp_path,
+        monkeypatch,
+        lambda _client, cluster_id, _path: edges.append(cluster_id),
+        "both",
+        "--yes",
+        "--module-version",
+        "1.2.1",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert runs == [("1.2.1", False)]
+    assert edges == []
+    assert "Cluster module nebius 1.2.1 makes no edge node" in result.output
+
+
+@pytest.mark.parametrize(
+    ("pinned", "version", "said"),
+    [
+        ("1.2.0", NEBIUS_BUNDLED, UPGRADE),
+        ("1.4.0", "1.4.0", None),
+        ("1.4.0", None, None),
+        (
+            "1.4.0",
+            "1.3.0",
+            "This downgrades its cluster module from nebius 1.4.0 to 1.3.0.",
+        ),
+        (None, "1.4.0", "This applies cluster module nebius 1.4.0."),
+        (
+            None,
+            None,
+            "This applies the newest nebius cluster module in the module catalog.",
+        ),
+    ],
+)
+def test_the_module_release_is_named(
+    pinned: str | None, version: str | None, said: str | None
+) -> None:
+    assert cloud.module_release_sentence("nebius", pinned, version) == said
+
+
+def test_a_refused_edge_install_says_the_cloud_part_is_done(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(_client: Any, _cluster_id: str, _path: Path) -> None:
+        refused = "Cluster acme-gpu has no provisioner name prefix."
+        raise ArenaConflictError(refused, 409)
+
+    result, _ = create_connected(arena, tmp_path, monkeypatch, refuse)
+
+    assert result.exit_code == 1
+    output = " ".join(result.output.split())
+    assert (
+        f"Terraform brought cluster {NEBIUS_SPEC['name']!r} up to date, but its "
+        "edge wasn't installed. Fix the error, then run this command again."
+    ) in output
+    assert "has no provisioner name prefix." in output
+
+
+def test_create_stops_before_installing_on_a_kubernetes_arena_would_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused = PreflightCheck(
+        "kubernetes_version",
+        CheckStatus.FAIL,
+        "Kubernetes 1.29",
+        "Upgrade the cluster to Kubernetes 1.30 or later. Arena refuses an older cluster.",
+    )
+    monkeypatch.setattr(cloud, "kubernetes_version_check", lambda _env: refused)
+
+    with pytest.raises(click.ClickException) as raised:
+        cloud.require_supported_kubernetes(tmp_path / "kubeconfig")
+
+    assert raised.value.message == (
+        "Kubernetes 1.29. Upgrade the cluster to Kubernetes 1.30 or later. Arena "
+        "refuses an older cluster."
+    )
+
+
+def create_with_terraform_failing_at(
+    failing: str,
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Result, list[str]]:
+    """Run create on the Nebius cluster, its real provisioner and Terraform runner.
+
+    Only the cloud is faked: the provider, state setup and the ``terraform``
+    process. The process exits 1 on the subcommand *failing*.
+
+    :return: The result, and every Terraform subcommand that ran.
+    """
+    ran: list[str] = []
+
+    def terraform(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        ran.append(argv[1])
+        return subprocess.CompletedProcess(
+            argv, 1 if argv[1] == failing else 0, stdout="", stderr=""
+        )
+
+    class Runner(TerraformRunner):
+        def initialize(self, *_: object) -> None:
+            ran.append("init")
+
+        def adopt_resources(self, *_: object) -> None:
+            ran.append("adopt")
+
+    class Provider:
+        def prepare(self, spec: ClusterSpec, **_: object) -> tuple[ClusterSpec, Path]:
+            return spec, tmp_path
+
+        def import_ids(self, _query: object) -> dict[str, str]:
+            return {}
+
+        def install_cni(self, _query: object) -> None:
+            return None
+
+    monkeypatch.setattr(provisioner, "get_provider", lambda _name: Provider())
+    monkeypatch.setattr(
+        cloud,
+        "provisioner_for",
+        lambda _version, _modules: ClusterProvisioner(runner=Runner(run=terraform)),
+    )
+    monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
+    serve_spec(arena)
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = CLUSTER_VIEW
+    result = run("create", CLUSTER, "--yes", "--output-dir", str(tmp_path / "out"))
+    return result, ran
+
+
+def test_a_failed_apply_says_the_cluster_may_be_billing_and_how_to_finish_or_remove_it(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, ran = create_with_terraform_failing_at(
+        "apply", arena, tmp_path, monkeypatch
+    )
+
+    output = " ".join(result.output.split())
+    assert result.exit_code != 0
+    assert "terraform apply" in output, "Terraform's own failure is kept"
+    assert (
+        "The cluster may be partly built and is billing in your cloud. Fix the cause "
+        f"and run 'arena clusters create {CLUSTER}' to finish it, or "
+        f"'arena clusters destroy {CLUSTER}' to remove it."
+    ) in output
+    assert "destroy" not in ran, "a failed create leaves the cluster alone"
+
+
+def test_a_failed_plan_keeps_its_error_and_says_nothing_about_billing(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, ran = create_with_terraform_failing_at("plan", arena, tmp_path, monkeypatch)
+
+    output = " ".join(result.output.split())
+    assert result.exit_code != 0
+    assert "terraform plan" in output
+    assert "billing" not in output
+    assert "partly built" not in output
+    assert "apply" not in ran, "nothing is applied after a failed plan"

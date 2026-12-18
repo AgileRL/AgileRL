@@ -57,12 +57,3 @@ def command_text(argv: list[str]) -> str:
     """
     plain = re.compile(r"[\w./:=-]+")
     return " ".join(word if plain.fullmatch(word) else f'"{word}"' for word in argv)
-
-
-def upgrade_hint(requirement: str) -> str:
-    """The upgrade command to show the user.
-
-    :param requirement: ``agilerl`` with any extras.
-    :return: The command line that :func:`upgrade_command` runs.
-    """
-    return command_text(upgrade_command(requirement))

@@ -7,23 +7,30 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
 from importlib.resources import as_file, files
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import click
 
 from agilerl.byoc.provisioning.module_catalog import (
+    RESOURCE_ADDRESSES,
     ModuleCatalog,
     install_pinned_module,
+    load_manifest,
 )
 from agilerl.byoc.provisioning.providers import get_provider
 from agilerl.byoc.provisioning.spec import ClusterSpec
 
 MISSING_STATE_MARKER = "no state file was found"
+PLAN_FILE = "arena.tfplan"
+MODULES_PACKAGE = "agilerl.byoc.provisioning.terraform_modules"
+# The `module.NAME.` or `module.NAME[KEY].` steps before a child module's resource.
+CHILD_MODULE_PREFIX = re.compile(r"^(module\.[^.\[]+(\[[^\]]*\])?\.)+")
 
 
 def configured_backend_type(work_dir: Path) -> str | None:
@@ -73,6 +80,14 @@ def terraform_address_matches(address: str, resources: tuple[str, ...]) -> bool:
     )
 
 
+def state_address(resource: dict[str, Any], instance: dict[str, Any]) -> str:
+    """Return the address of one resource instance in Terraform's state file."""
+    address = f"{resource['type']}.{resource['name']}"
+    if "index_key" not in instance:
+        return address
+    return f"{address}[{json.dumps(instance['index_key'])}]"
+
+
 def local_terraform_state_has_resources(path: Path) -> bool:
     """Return whether a local state file records managed resources."""
     try:
@@ -85,6 +100,10 @@ def local_terraform_state_has_resources(path: Path) -> bool:
     return isinstance(resources, list) and any(
         isinstance(item, dict) and item.get("mode") == "managed" for item in resources
     )
+
+
+class TerraformApplyError(click.ClickException):
+    """``terraform apply`` failed after it may have created resources."""
 
 
 @dataclass(frozen=True)
@@ -114,6 +133,36 @@ class ClusterOutputs:
     catalog_access_key_id: str | None = None
     catalog_secret_access_key: str | None = None
     catalog_group_id: str | None = None
+    # The job network of a cluster whose jobs run on per-job VMs, as Arena's
+    # install route takes it under the provider's name.
+    job_network: dict[str, object] | None = None
+
+
+def checked_job_network(
+    value: object,
+    keys: frozenset[str],
+    hint: str = "",
+    optional: frozenset[str] = frozenset(),
+) -> dict[str, object]:
+    """Return Terraform's ``job_network`` output, or fail naming the keys it must hold.
+
+    It holds every one of *keys*, and may hold any of *optional*.
+    """
+    if not isinstance(value, dict) or not keys <= set(value) <= keys | optional:
+        msg = f"Terraform output job_network must hold {', '.join(sorted(keys))}.{hint}"
+        raise click.ClickException(msg)
+    return value
+
+
+def bundled_module_version(module_name: str) -> str:
+    """The release of module *module_name* this CLI ships.
+
+    :param module_name: A provider's ``terraform_module``.
+    :return: Its version.
+    """
+    source = files(MODULES_PACKAGE).joinpath(module_name).joinpath("manifest.json")
+    with as_file(source) as manifest:
+        return load_manifest(Path(manifest)).version
 
 
 class TerraformRunner:
@@ -143,9 +192,7 @@ class TerraformRunner:
         if shutil.which(self.terraform) is None:
             msg = "terraform not found on PATH."
             raise click.ClickException(msg)
-        source = files("agilerl.byoc.provisioning.terraform_modules").joinpath(
-            module_name
-        )
+        source = files(MODULES_PACKAGE).joinpath(module_name)
         work_dir = absolute_path(state_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
         with as_file(source) as packed:
@@ -190,22 +237,68 @@ class TerraformRunner:
         self._run(work_dir, "init", "-input=false", "-backend=false")
 
     def adopt_resources(self, work_dir: Path, resources: dict[str, str]) -> None:
-        """Import existing resources that are missing from Terraform state."""
+        """Import existing resources the module declares that are missing from Terraform state.
+
+        A module older than a resource, such as one pinned with
+        ``--module-version``, does not declare it, so it is not imported.
+        """
         if not resources:
             return
-        click.echo("Adopting existing experiment storage into Terraform state.")
+        declared = {
+            f"{kind}.{name}"
+            for path in work_dir.glob("*.tf")
+            for kind, name in RESOURCE_ADDRESSES.findall(
+                path.read_text(encoding="utf-8")
+            )
+        }
         present = set(self.state_list(work_dir))
-        for address, resource_id in resources.items():
-            if address not in present:
-                self._run(work_dir, "import", "-input=false", address, resource_id)
+        missing = {
+            address: resource_id
+            for address, resource_id in resources.items()
+            if address.split("[", 1)[0] in declared and address not in present
+        }
+        if missing:
+            click.echo("Adopting existing resources into Terraform state.")
+        for address, resource_id in missing.items():
+            self._run(work_dir, "import", "-input=false", address, resource_id)
 
     def plan(self, work_dir: Path) -> None:
         """Create a Terraform plan without changing infrastructure."""
-        self._run(work_dir, "plan", "-input=false", "-out=arena.tfplan")
+        self._run(work_dir, "plan", "-input=false", f"-out={PLAN_FILE}")
 
     def apply(self, work_dir: Path) -> None:
-        """Apply the previously generated Terraform plan."""
-        self._run(work_dir, "apply", "-input=false", "arena.tfplan")
+        """Apply the previously generated Terraform plan.
+
+        :raises TerraformApplyError: When the apply fails.
+        """
+        try:
+            self._run(work_dir, "apply", "-input=false", PLAN_FILE)
+        except click.ClickException as exc:
+            raise TerraformApplyError(exc.message) from exc
+
+    def planned_deletions(self, work_dir: Path) -> dict[str, str]:
+        """The resources the saved plan deletes or replaces.
+
+        A replacement deletes the old object, whether it is created again
+        before or after.
+
+        :param work_dir: Terraform working directory holding the plan.
+        :return: ``"deleted"`` or ``"replaced"``, by resource address.
+        """
+        result = self._run(work_dir, "show", "-json", PLAN_FILE, capture_output=True)
+        try:
+            plan = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            msg = "Terraform returned an invalid JSON plan."
+            raise click.ClickException(msg) from exc
+        return {
+            change["address"]: (
+                "replaced" if "create" in change["change"]["actions"] else "deleted"
+            )
+            # Terraform leaves the key out of a plan that changes no resource.
+            for change in plan.get("resource_changes", [])
+            if "delete" in change["change"]["actions"]
+        }
 
     def apply_targets(self, work_dir: Path, targets: tuple[str, ...]) -> None:
         """Create the given Terraform target resources."""
@@ -225,7 +318,9 @@ class TerraformRunner:
     ) -> None:
         """Destroy infrastructure recorded in Terraform state.
 
-        ``exclude`` skips those addresses. ``only`` destroys just those addresses.
+        ``exclude`` skips those addresses and every data source: a targeted
+        data source would take everything that reads it down too, excluded or
+        not. ``only`` destroys just those addresses.
 
         :param work_dir: Terraform working directory.
         :param exclude: Addresses to leave in state.
@@ -242,7 +337,9 @@ class TerraformRunner:
             targets = [
                 address
                 for address in self.state_list(work_dir)
-                if not terraform_address_matches(address, exclude)
+                # Data sources, in the root module or a child one.
+                if not CHILD_MODULE_PREFIX.sub("", address).startswith("data.")
+                and not terraform_address_matches(address, exclude)
             ]
         else:
             self._run(work_dir, *args)
@@ -265,6 +362,29 @@ class TerraformRunner:
         return tuple(
             line.strip() for line in result.stdout.splitlines() if line.strip()
         )
+
+    def state_rm(self, work_dir: Path, address: str) -> None:
+        """Make Terraform forget *address*, leaving whatever it was in the cloud alone."""
+        self._run(work_dir, "state", "rm", address)
+
+    def state_attributes(self, work_dir: Path) -> dict[str, dict[str, Any]]:
+        """Return the attributes of each root-module resource in Terraform state, by address.
+
+        A backend whose state object does not exist yet holds none.
+        """
+        result = self._invoke(work_dir, "state", "pull", capture_output=True)
+        if result.returncode:
+            if is_missing_state_error(result.stderr):
+                return {}
+            self._raise_failure(("state", "pull"), result.stderr)
+        if not result.stdout.strip():
+            return {}
+        return {
+            state_address(resource, instance): instance["attributes"]
+            for resource in json.loads(result.stdout)["resources"]
+            if resource["mode"] == "managed" and "module" not in resource
+            for instance in resource["instances"]
+        }
 
     def terraform_output(self, work_dir: Path, name: str) -> object:
         """Read one Terraform output. ``terraform output -json NAME`` prints the value JSON."""
@@ -316,3 +436,22 @@ class TerraformRunner:
         detail = stderr.strip() if stderr else ""
         msg = f"terraform {' '.join(args)} failed.{f' {detail}' if detail else ''}"
         raise click.ClickException(msg)
+
+
+def worker_node_group_ids(value: object) -> dict[str, str]:
+    """Return worker node group ids, or an empty map when there are none."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        msg = "Terraform output worker_node_group_ids must be a string map."
+        raise click.ClickException(msg)
+    ids: dict[str, str] = {}
+    for name, group_id in value.items():
+        if not isinstance(name, str) or not name.strip():
+            msg = "Terraform output worker_node_group_ids must be a string map."
+            raise click.ClickException(msg)
+        if not isinstance(group_id, str) or not group_id.strip():
+            msg = "Terraform output worker_node_group_ids must be a string map."
+            raise click.ClickException(msg)
+        ids[name] = group_id
+    return ids

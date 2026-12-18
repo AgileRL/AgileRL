@@ -5,23 +5,19 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import os
 import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
-from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse
 
 import click
 
+from agilerl.byoc.provisioning.providers.base import query_concurrently
 from agilerl.byoc.provisioning.providers.nebius.kubeconfig import (
     resolve_kubeconfig_executable,
 )
@@ -33,7 +29,6 @@ ConfirmFn = Callable[[str], bool]
 TFSTATE_CREDENTIALS_FILE = "tfstate-credentials.json"
 NEBIUS_STORAGE_HOST = re.compile(r"^storage\.(?P<region>[a-z0-9-]+)\.nebius\.cloud$")
 DEFAULT_NEBIUS_REGION = "eu-north1"
-EMPTY_PAYLOAD_SHA256 = hashlib.sha256(b"").hexdigest()
 # Nebius list commands default to 10 items and page with next_page_token.
 NEBIUS_LIST_PAGE_SIZE = "100"
 # Most list responses carry `items`; group memberships carry `memberships`.
@@ -46,8 +41,22 @@ MISSING_BUCKET_MARKERS = (
     "bucket doesn't exist",
     "bucket does not exist",
 )
+# The gRPC status the Nebius CLI prints for a resource that does not exist.
+# --format sets only the output; errors are always text.
+NEBIUS_NOT_FOUND = re.compile(r"\bcode = NotFound\b")
+GIB = 1024 * 1024 * 1024
 STORAGE_SIZE_QUOTA = "storage.bucket.size.standard"
-STATE_BUCKET_MAX_BYTES = 1024 * 1024 * 1024
+STATE_BUCKET_MAX_BYTES = GIB
+MK8S_CLUSTER_QUOTA = "mk8s.cluster.count"
+NON_GPU_VCPU_QUOTA = "compute.instance.non-gpu.vcpu"
+NETWORK_SSD_DISK_QUOTA = "compute.disk.size.network-ssd"
+# Each bucket policy is one. The state bucket and the data bucket have one each.
+STORAGE_ACCESS_POLICY_QUOTA = "iam.storageaccesspolicy.count"
+CLUSTER_BUCKET_POLICIES = 2
+# The module's host node group sets no boot disk, so Nebius gives each node
+# its default: a 93 GiB NETWORK_SSD disk.
+HOST_BOOT_DISK_BYTES = 93 * GIB
+PRESET_VCPUS = re.compile(r"(?P<vcpus>\d+)vcpu")
 
 
 @dataclass(frozen=True)
@@ -85,6 +94,35 @@ def storage_project_id(spec: ClusterSpec) -> str:
     return project_id
 
 
+def find_tenant_project_id(
+    tenant_id: str, name: str, run: NebiusRun = subprocess.run
+) -> str | None:
+    """The id of the tenant's project called *name*, or ``None`` when there is none.
+
+    :param tenant_id: The Nebius tenant.
+    :param name: The project's name.
+    :param run: Subprocess runner for the Nebius CLI.
+    :return: The project id, or ``None``.
+    """
+    found = _find_named_resource(["iam", "v2", "project"], name, tenant_id, run=run)
+    return _resource_id(found) if found is not None else None
+
+
+def find_storage_project_id(
+    spec: ClusterSpec, run: NebiusRun = subprocess.run
+) -> str | None:
+    """The storage project: the spec's, or the ``{cluster}-storage`` one provisioning made.
+
+    :param spec: The cluster spec.
+    :param run: Subprocess runner for the Nebius CLI.
+    :return: The project id, or ``None`` when there is none yet.
+    """
+    cloud = spec.nebius_cloud()
+    if cloud.storage_project_id is not None:
+        return cloud.storage_project_id
+    return find_tenant_project_id(cloud.tenant_id, f"{spec.name}-storage", run=run)
+
+
 def credentials_path(state_dir: Path) -> Path:
     """Return the local file that caches Terraform state-bucket keys."""
     return state_dir.expanduser().resolve().parent / TFSTATE_CREDENTIALS_FILE
@@ -101,13 +139,28 @@ def terraform_state_bucket_exists(
     run: NebiusRun = subprocess.run,
 ) -> bool:
     """Return whether the spec's Terraform state bucket exists in Nebius."""
+    return bucket_exists(spec, spec.terraform_state.bucket, "Terraform state", run)
+
+
+def bucket_exists(
+    spec: ClusterSpec, bucket: str, what: str, run: NebiusRun = subprocess.run
+) -> bool:
+    """Return whether bucket *bucket* exists in the spec's storage project.
+
+    :param spec: The cluster spec, naming its storage project.
+    :param bucket: The bucket's name.
+    :param what: The bucket in words for an error (``Terraform state``).
+    :param run: Runs the Nebius CLI.
+    :return: Whether it exists.
+    :raises click.ClickException: When Nebius doesn't say.
+    """
     result = _run_nebius(
         [
             "storage",
             "bucket",
             "get-by-name",
             "--name",
-            spec.terraform_state.bucket,
+            bucket,
             "--parent-id",
             storage_project_id(spec),
         ],
@@ -119,11 +172,7 @@ def terraform_state_bucket_exists(
     if is_missing_bucket_error(result.stdout, result.stderr):
         return False
     detail = (result.stderr or result.stdout).strip()
-    msg = (
-        "Could not look up Terraform state bucket "
-        f"{spec.terraform_state.bucket!r}."
-        f"{f' {detail}' if detail else ''}"
-    )
+    msg = f"Could not look up {what} bucket {bucket!r}.{f' {detail}' if detail else ''}"
     raise click.ClickException(msg)
 
 
@@ -226,31 +275,118 @@ def ensure_terraform_state_bucket(
 
 def _storage_quota_bytes(spec: ClusterSpec) -> int:
     """Return the standard-storage quota for the experiment bucket and state."""
-    data_bytes = spec.nebius_cloud().object_storage.size_gib * 1024 * 1024 * 1024
+    data_bytes = spec.nebius_cloud().object_storage.size_gib * GIB
     return data_bytes + STATE_BUCKET_MAX_BYTES
+
+
+def _storage_region(spec: ClusterSpec) -> str:
+    """Return the region of the state and experiment buckets."""
+    return nebius_region_from_endpoint(
+        spec.terraform_state.s3_endpoint(spec.arena.storage.endpoint)
+    )
 
 
 def _ensure_project_storage_quota(spec: ClusterSpec, run: NebiusRun) -> None:
     """Set the project standard-storage quota when it is below the buckets."""
-    region = nebius_region_from_endpoint(
-        spec.terraform_state.s3_endpoint(spec.arena.storage.endpoint)
-    )
+    region = _storage_region(spec)
     limit = _storage_quota_bytes(spec)
     _raise_quota_allowance(storage_project_id(spec), region, limit, run)
     _require_tenant_storage_quota(spec, region, limit, run)
 
 
+def cluster_quota_needs(spec: ClusterSpec) -> list[tuple[str, str, int]]:
+    """Return the tenant quotas a new cluster uses, as (quota, region, amount).
+
+    The host node group starts at its minimum size. GPU worker groups are
+    left out: they start empty by default and use GPU quotas.
+    """
+    cloud = spec.nebius_cloud()
+    storage_region = _storage_region(spec)
+    # A spec that names both projects may omit the region; Arena's specs
+    # give one region for the cluster and its buckets.
+    region = cloud.region or storage_region
+    hosts = cloud.system.min_node_count
+    needs = [
+        (MK8S_CLUSTER_QUOTA, region, 1),
+        (NON_GPU_VCPU_QUOTA, region, hosts * _preset_vcpus(cloud.system.preset)),
+        (NETWORK_SSD_DISK_QUOTA, region, hosts * HOST_BOOT_DISK_BYTES),
+        (STORAGE_SIZE_QUOTA, storage_region, _storage_quota_bytes(spec)),
+        (STORAGE_ACCESS_POLICY_QUOTA, storage_region, CLUSTER_BUCKET_POLICIES),
+    ]
+    filesystem = cloud.shared_filesystem
+    if filesystem.provision:
+        kind = filesystem.type.lower().replace("_", "-")
+        needs.append(
+            (f"compute.filesystem.size.{kind}", region, filesystem.size_gib * GIB)
+        )
+    return needs
+
+
+def require_region_quotas(spec: ClusterSpec, run: NebiusRun = subprocess.run) -> None:
+    """Stop when the tenant has too little free quota for a new cluster.
+
+    It runs before anything is created, so a short quota stops ``create``
+    with nothing to clean up. A quota Nebius has no allowance for is not
+    checked. The allowances are read a few at a time
+    (:func:`query_concurrently`).
+    """
+    tenant_id = spec.nebius_cloud().tenant_id
+    needs = cluster_quota_needs(spec)
+    allowances = query_concurrently(
+        lambda need: _quota_allowance(need[0], tenant_id, need[1], run), needs
+    )
+    short = []
+    for (name, region, needed), allowance in zip(needs, allowances, strict=True):
+        if allowance is None:
+            continue
+        limit = _spec_int(allowance, "limit")
+        if limit is None:
+            continue
+        free = max(limit - (_section_int(allowance, "status", "usage") or 0), 0)
+        if free < needed:
+            unit = _section_text(allowance, "status", "unit")
+            short.append(
+                f"{name} in {region}: needs {_quota_amount(needed, unit)}, "
+                f"{_quota_amount(free, unit)} free of {_quota_amount(limit, unit)}"
+            )
+    if short:
+        listed = "\n".join(f"  - {line}" for line in short)
+        msg = (
+            f"Nebius tenant {tenant_id} has too little quota for this cluster:\n"
+            f"{listed}\n"
+            "Nothing was created. Ask a tenant admin to raise these quotas, or "
+            "register the cluster in another region."
+        )
+        raise click.ClickException(msg)
+
+
+def _preset_vcpus(preset: str) -> int:
+    """Return the vCPUs of a Nebius preset such as ``2vcpu-8gb``."""
+    match = PRESET_VCPUS.search(preset)
+    if match is None:
+        msg = f"Nebius preset {preset!r} does not name its vCPUs."
+        raise click.ClickException(msg)
+    return int(match["vcpus"])
+
+
+def _quota_amount(amount: int, unit: str) -> str:
+    """Return a quota amount for a message, in GiB when the unit is bytes."""
+    if unit == "byte":
+        return f"{amount / GIB:g} GiB"
+    return str(amount)
+
+
 def _quota_allowance(
-    parent_id: str, region: str, run: NebiusRun
+    name: str, parent_id: str, region: str, run: NebiusRun
 ) -> dict[str, Any] | None:
-    """Return one standard-storage quota allowance, if Nebius has it."""
+    """Return one quota allowance, if Nebius has it."""
     return _get_by_name(
         [
             "quotas",
             "quota-allowance",
             "get-by-name",
             "--name",
-            STORAGE_SIZE_QUOTA,
+            name,
             "--parent-id",
             parent_id,
             "--region",
@@ -264,7 +400,7 @@ def _raise_quota_allowance(
     parent_id: str, region: str, limit: int, run: NebiusRun
 ) -> None:
     """Replace a standard-storage allowance that is below ``limit`` bytes."""
-    current = _quota_allowance(parent_id, region, run)
+    current = _quota_allowance(STORAGE_SIZE_QUOTA, parent_id, region, run)
     granted = _spec_int(current, "limit") if current is not None else None
     if granted is not None and granted >= limit:
         return
@@ -291,7 +427,7 @@ def _require_tenant_storage_quota(
 ) -> None:
     """Stop when the tenant standard-storage quota is below the buckets."""
     tenant_id = spec.nebius_cloud().tenant_id
-    current = _quota_allowance(tenant_id, region, run)
+    current = _quota_allowance(STORAGE_SIZE_QUOTA, tenant_id, region, run)
     granted = _spec_int(current, "limit") if current is not None else None
     if granted is None or granted >= limit:
         return
@@ -333,10 +469,22 @@ def _ensure_state_bucket_limit(spec: ClusterSpec, run: NebiusRun) -> None:
 
 def _spec_int(payload: dict[str, Any], field: str) -> int | None:
     """Return one non-negative integer from a Nebius resource spec."""
-    spec = payload.get("spec")
-    if not isinstance(spec, dict) or field not in spec:
+    return _section_int(payload, "spec", field)
+
+
+def _section_text(payload: dict[str, Any], section: str, field: str) -> str:
+    """Return one text field from a Nebius resource section, or ``""``."""
+    values = payload.get(section)
+    raw = values.get(field) if isinstance(values, dict) else None
+    return raw if isinstance(raw, str) else ""
+
+
+def _section_int(payload: dict[str, Any], section: str, field: str) -> int | None:
+    """Return one non-negative integer from a Nebius resource section."""
+    values = payload.get(section)
+    if not isinstance(values, dict) or field not in values:
         return None
-    raw = spec[field]
+    raw = values[field]
     if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
         return raw
     if isinstance(raw, str) and raw.strip().isdigit():
@@ -360,19 +508,6 @@ def read_terraform_state_credentials(
         if file_id and file_secret:
             return TerraformStateCredentials(file_id, file_secret)
     return None
-
-
-def load_terraform_state_credentials(state_dir: Path) -> TerraformStateCredentials:
-    """Load S3 backend keys from the environment or the local credentials file."""
-    credentials = read_terraform_state_credentials(state_dir)
-    if credentials is not None:
-        return credentials
-    msg = (
-        "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are required to use the "
-        "Terraform state bucket. Export them, or keep "
-        f"{credentials_path(state_dir)} from a previous --create-state-bucket run."
-    )
-    raise click.ClickException(msg)
 
 
 def fetch_terraform_state_credentials(
@@ -522,25 +657,67 @@ def delete_project_storage_buckets(
         ["storage", "bucket", "list", "--parent-id", project_id],
         run=run,
     ):
-        bucket_id = _resource_id(item)
-        status = item.get("status")
-        state = status.get("state") if isinstance(status, dict) else ""
-        scheduled = (
-            isinstance(state, str)
-            and state.upper().replace("_", "") == "SCHEDULEDFORDELETION"
+        _delete_and_purge_bucket(item, run)
+
+
+def delete_bucket(bucket_id: str, name: str, run: NebiusRun = subprocess.run) -> None:
+    """Delete a bucket with everything in it, and check that it is gone.
+
+    Terraform's delete refuses a bucket that holds objects; a delete with a
+    zero TTL, then a purge, does not.
+
+    :param bucket_id: The bucket's id.
+    :param name: The name the bucket must have.
+    :param run: Runs the Nebius CLI.
+    :raises click.ClickException: When the bucket has another name, the CLI
+        fails other than with NotFound, or the bucket is still there after
+        the purge.
+    """
+    bucket = _bucket_by_id(bucket_id, run)
+    if bucket is None:
+        return
+    if _resource_name(bucket) != name:
+        msg = (
+            f"Nebius storage bucket {bucket_id} is named "
+            f"{_resource_name(bucket)!r}, not {name!r}, so it was not deleted."
         )
-        if not scheduled:
-            click.echo(f"Deleting storage bucket {bucket_id}.")
-            _delete_nebius_resource(
-                ["storage", "bucket", "delete", "--id", bucket_id, "--ttl", "0s"],
-                run,
-            )
-        # A scheduled bucket still belongs to the project until it is purged.
-        click.echo(f"Purging storage bucket {bucket_id}.")
+        raise click.ClickException(msg)
+    _delete_and_purge_bucket(bucket, run)
+    if _bucket_by_id(bucket_id, run) is not None:
+        msg = f"Nebius storage bucket {bucket_id} still exists after its purge."
+        raise click.ClickException(msg)
+
+
+def _bucket_by_id(bucket_id: str, run: NebiusRun) -> dict[str, Any] | None:
+    """The bucket, or ``None`` only when Nebius answers NotFound."""
+    return _get_by_name(
+        ["storage", "bucket", "get", "--id", bucket_id], run=run, missing=is_not_found
+    )
+
+
+def is_not_found(stdout: str, stderr: str) -> bool:
+    """Whether the Nebius CLI failed with the gRPC NotFound status."""
+    return NEBIUS_NOT_FOUND.search(f"{stdout} {stderr}") is not None
+
+
+def _delete_and_purge_bucket(bucket: dict[str, Any], run: NebiusRun) -> None:
+    """Delete a bucket now, objects and all, unless already scheduled, then purge it."""
+    bucket_id = _resource_id(bucket)
+    status = bucket.get("status")
+    state = status.get("state") if isinstance(status, dict) else ""
+    scheduled = (
+        isinstance(state, str)
+        and state.upper().replace("_", "") == "SCHEDULEDFORDELETION"
+    )
+    if not scheduled:
+        click.echo(f"Deleting storage bucket {bucket_id}.")
         _delete_nebius_resource(
-            ["storage", "bucket", "purge", "--id", bucket_id],
+            ["storage", "bucket", "delete", "--id", bucket_id, "--ttl", "0s"],
             run,
         )
+    # A scheduled bucket still belongs to the project until it is purged.
+    click.echo(f"Purging storage bucket {bucket_id}.")
+    _delete_nebius_resource(["storage", "bucket", "purge", "--id", bucket_id], run)
 
 
 def delete_project_compute_disks(
@@ -560,30 +737,56 @@ def delete_project_compute_disks(
 def delete_nebius_project(
     project_id: str,
     run: NebiusRun = subprocess.run,
-) -> None:
-    """Delete a Nebius project that Terraform created for a cluster."""
-    _delete_nebius_resource(["iam", "v2", "project", "delete", "--id", project_id], run)
+) -> str | None:
+    """Delete a Nebius project that Terraform created for a cluster.
+
+    Nebius gives a project a default public IP pool with its first network,
+    keeps the pool when the network goes, refuses to delete a project that
+    holds one, and lets no tenant delete it. Such a project is kept.
+
+    :param project_id: The project's id.
+    :param run: Runs the Nebius CLI.
+    :return: The project and the pools that keep it, or ``None`` once it is deleted.
+    :raises click.ClickException: When the delete fails for any other reason,
+        or anything but default public pools blocks it.
+    """
+    args = ["iam", "v2", "project", "delete", "--id", project_id]
+    result = _run_nebius(args, run=run, check=False)
+    if result.returncode == 0 or is_missing_bucket_error(result.stdout, result.stderr):
+        return None
+    # A delete only VPC pools block: the error names them and nothing else.
+    blocking = re.search(
+        r"desc = Project \S+ has VPC pools: (?P<pools>[\w, -]+)$",
+        f"{result.stdout}\n{result.stderr}",
+        re.MULTILINE,
+    )
+    if blocking is not None:
+        named = {pool_id.strip() for pool_id in blocking["pools"].split(",")}
+        pools = [
+            pool
+            for pool in _nebius_list_items(
+                ["vpc", "pool", "list", "--parent-id", project_id], run=run
+            )
+            if _resource_id(pool) in named and _is_default_public_pool(pool)
+        ]
+        if {_resource_id(pool) for pool in pools} == named:
+            names = ", ".join(
+                f"{_resource_name(pool)} ({_resource_id(pool)})" for pool in pools
+            )
+            return f"Nebius project {project_id}, kept by its default public IP pool {names}"
+    detail = (result.stderr or result.stdout).strip()
+    msg = f"nebius {' '.join(args)} failed.{f' {detail}' if detail else ''}"
+    raise click.ClickException(msg)
 
 
-def delete_cluster_terraform_state(
-    spec: ClusterSpec,
-    state_dir: Path,
-    opener: Callable[..., object] = urlopen,
-) -> None:
-    """Delete this cluster's Terraform state object. The state bucket is kept."""
-    credentials = load_terraform_state_credentials(state_dir)
-    endpoint = spec.terraform_state.s3_endpoint(spec.arena.storage.endpoint)
-    region = nebius_region_from_endpoint(endpoint)
-    key = spec.terraform_state.object_key(spec.name)
-    for object_key in (key, f"{key}.tflock"):
-        _delete_s3_object(
-            bucket=spec.terraform_state.bucket,
-            key=object_key,
-            endpoint=endpoint,
-            region=region,
-            credentials=credentials,
-            opener=opener,
-        )
+def _is_default_public_pool(pool: dict[str, Any]) -> bool:
+    """Whether *pool* is the public pool Nebius makes with a project's first network."""
+    spec = pool.get("spec")
+    return (
+        _resource_name(pool).startswith("default-public-pool")
+        and isinstance(spec, dict)
+        and spec.get("visibility") == "PUBLIC"
+    )
 
 
 def write_terraform_state_credentials(
@@ -720,91 +923,6 @@ def _ensure_state_access_key(
     return _access_key_credentials(created)
 
 
-def _delete_s3_object(
-    bucket: str,
-    key: str,
-    endpoint: str,
-    region: str,
-    credentials: TerraformStateCredentials,
-    opener: Callable[..., object],
-) -> None:
-    url = _s3_object_url(endpoint, bucket, key)
-    amz_date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    headers = _s3_sigv4_headers(
-        method="DELETE",
-        url=url,
-        region=region,
-        amz_date=amz_date,
-        credentials=credentials,
-    )
-    request = Request(url, method="DELETE", headers=headers)
-    try:
-        with opener(request, timeout=30):
-            return
-    except HTTPError as exc:
-        if exc.code == 404:
-            return
-        detail = exc.reason if isinstance(exc.reason, str) else str(exc.reason)
-        msg = f"Could not delete Terraform state object {key!r}: HTTP {exc.code} {detail}."
-        raise click.ClickException(msg) from exc
-
-
-def _s3_object_url(endpoint: str, bucket: str, key: str) -> str:
-    encoded_key = "/".join(quote(part, safe="") for part in key.split("/"))
-    return f"{endpoint.rstrip('/')}/{quote(bucket, safe='')}/{encoded_key}"
-
-
-def _s3_sigv4_headers(
-    method: str,
-    url: str,
-    region: str,
-    amz_date: str,
-    credentials: TerraformStateCredentials,
-) -> dict[str, str]:
-    parsed = urlparse(url)
-    host = parsed.netloc
-    canonical_uri = parsed.path or "/"
-    date_stamp = amz_date[:8]
-    signed_headers = "host;x-amz-content-sha256;x-amz-date"
-    canonical_headers = (
-        f"host:{host}\n"
-        f"x-amz-content-sha256:{EMPTY_PAYLOAD_SHA256}\n"
-        f"x-amz-date:{amz_date}\n"
-    )
-    canonical_request = (
-        f"{method}\n{canonical_uri}\n\n{canonical_headers}\n"
-        f"{signed_headers}\n{EMPTY_PAYLOAD_SHA256}"
-    )
-    credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
-    payload_hash = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
-    string_to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{payload_hash}"
-    signing_key = _aws_signing_key(credentials.secret_access_key, date_stamp, region)
-    signature = hmac.new(
-        signing_key, string_to_sign.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
-    authorization = (
-        "AWS4-HMAC-SHA256 "
-        f"Credential={credentials.access_key_id}/{credential_scope}, "
-        f"SignedHeaders={signed_headers}, "
-        f"Signature={signature}"
-    )
-    return {
-        "Host": host,
-        "x-amz-content-sha256": EMPTY_PAYLOAD_SHA256,
-        "x-amz-date": amz_date,
-        "Authorization": authorization,
-    }
-
-
-def _aws_signing_key(secret: str, date_stamp: str, region: str) -> bytes:
-    date_key = hmac.new(
-        f"AWS4{secret}".encode(), date_stamp.encode("utf-8"), hashlib.sha256
-    ).digest()
-    region_key = hmac.new(date_key, region.encode("utf-8"), hashlib.sha256).digest()
-    service_key = hmac.new(region_key, b"s3", hashlib.sha256).digest()
-    return hmac.new(service_key, b"aws4_request", hashlib.sha256).digest()
-
-
 def _nebius_cmd(*args: str) -> list[str]:
     executable = resolve_kubeconfig_executable(["nebius"])
     if executable is None:
@@ -842,7 +960,12 @@ def _run_nebius_json(args: list[str], run: NebiusRun) -> dict[str, Any]:
     return payload
 
 
-def _get_by_name(args: list[str], run: NebiusRun) -> dict[str, Any] | None:
+def _get_by_name(
+    args: list[str],
+    run: NebiusRun,
+    missing: Callable[[str, str], bool] = is_missing_bucket_error,
+) -> dict[str, Any] | None:
+    """Run a Nebius ``get``; ``None`` when *missing* reads the error as not found."""
     result = _run_nebius(args, run=run, check=False)
     if result.returncode == 0:
         payload = _parse_nebius_json(result.stdout)
@@ -850,7 +973,7 @@ def _get_by_name(args: list[str], run: NebiusRun) -> dict[str, Any] | None:
             msg = "Nebius CLI returned invalid JSON."
             raise click.ClickException(msg)
         return payload
-    if is_missing_bucket_error(result.stdout, result.stderr):
+    if missing(result.stdout, result.stderr):
         return None
     detail = (result.stderr or result.stdout).strip()
     msg = f"nebius {' '.join(args)} failed.{f' {detail}' if detail else ''}"

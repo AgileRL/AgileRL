@@ -1,0 +1,989 @@
+# Copyright 2026 AgileRL
+# SPDX-License-Identifier: Apache-2.0
+
+"""What an agent trains and is scored with: environments, rubrics, prompts and harness configs; datasets are in ``cli_datasets``."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import click
+
+from agilerl import console
+from agilerl.choices import name_description_patch
+from agilerl.cli_common import (
+    Settings,
+    agent_command,
+    agent_id,
+    agent_path,
+    arena,
+    call,
+    call_confirming_price,
+    confirm,
+    emit_page,
+    page_options,
+    paged_id,
+    yes_option,
+)
+from agilerl.client import ArenaClient, segment
+from agilerl.env_versions import image_command, upload_files, version_body
+from agilerl.output import JSON_OUTPUT_META_KEY, emit_result, json_output_enabled
+
+EXISTING_FILE = click.Path(exists=True, dir_okay=False, path_type=Path)
+
+
+@click.group("environments")
+def environments_group() -> None:
+    """The agent's environments, versioned. ENV and VERSION are a name or an id."""
+
+
+def environment_path(client: ArenaClient, agent: str, env: str) -> str:
+    """One environment's route, from its name or id.
+
+    :param client: The client.
+    :param agent: The agent's id.
+    :param env: The environment's name or id.
+    :return: The path.
+    """
+    return agent_path(agent, "environments", environment_id(client, agent, env))
+
+
+def environment_id(client: ArenaClient, agent: str, env: str) -> str:
+    """One environment's id, from its name or id.
+
+    :param client: The client.
+    :param agent: The agent's id.
+    :param env: The environment's name or id.
+    :return: The id.
+    """
+    root = agent_path(agent, "environments")
+    # Archived environments stay readable, so the lookup includes them.
+    return paged_id(
+        client, root, env, "name", "environment", {"includeArchived": "true"}
+    )
+
+
+def version_id(client: ArenaClient, env_path: str, version: str) -> str:
+    """A version's id, from its name or id.
+
+    :param client: The client.
+    :param env_path: The environment's route.
+    :param version: The version's name or id.
+    :return: The id.
+    """
+    path = f"{env_path}/versions"
+    # Archived and Failed versions stay readable, so the lookup includes them.
+    params = {"includeArchived": "true", "includeFailed": "true"}
+    return paged_id(client, path, version, "versionName", "version", params)
+
+
+def env_version_path(
+    client: ArenaClient, agent: str, env: str, version: str, *parts: str
+) -> str:
+    """One environment version's route, or its *parts*, from the names or ids of both.
+
+    :param client: The client.
+    :param agent: The agent's id.
+    :param env: The environment's name or id.
+    :param version: The version's name or id.
+    :param parts: The route's segments under the version, if any.
+    :return: The path.
+    """
+    env_id = environment_id(client, agent, env)
+    found = version_id(client, agent_path(agent, "environments", env_id), version)
+    return agent_path(agent, "environments", env_id, "versions", found, *parts)
+
+
+@environments_group.command("list")
+@click.option("--include-archived", is_flag=True, help="Also list archived ones.")
+@page_options
+@agent_command
+@click.pass_obj
+def env_list(
+    settings: Settings,
+    agent: str,
+    include_archived: bool,
+    cursor: str | None,
+    page_size: int | None,
+) -> None:
+    """List the agent's environments."""
+    params = {
+        "includeArchived": str(include_archived).lower(),
+        "cursor": cursor,
+        "pageSize": page_size,
+    }
+    with arena(settings) as client:
+        page = client.request(
+            "GET",
+            agent_path(agent, "environments"),
+            params=params,
+        )
+    emit_page(page, "items")
+
+
+@environments_group.command("show")
+@click.argument("env")
+@agent_command
+@click.pass_obj
+def env_show(settings: Settings, agent: str, env: str) -> None:
+    """Show environment ENV."""
+    with arena(settings) as client:
+        emit_result(client.request("GET", environment_path(client, agent, env)))
+
+
+@environments_group.command("create")
+@click.argument("name")
+@click.option("--description", default=None, help="What the environment is.")
+@click.option("--multi-agent", is_flag=True, help="More than one agent acts in it.")
+@agent_command
+@click.pass_obj
+def env_create(
+    settings: Settings,
+    agent: str,
+    name: str,
+    description: str | None,
+    multi_agent: bool,
+) -> None:
+    """Create environment NAME, with no versions yet."""
+    body = {"name": name, "description": description, "multiAgent": multi_agent}
+    call(settings, "POST", agent_path(agent, "environments"), json=body)
+
+
+@environments_group.command("update")
+@click.argument("env")
+@click.option("--name", default=None, help="The environment's new name.")
+@click.option("--description", default=None, help="Its new description.")
+@agent_command
+@click.pass_obj
+def env_update(
+    settings: Settings,
+    agent: str,
+    env: str,
+    name: str | None,
+    description: str | None,
+) -> None:
+    """Rename environment ENV or change its description."""
+    body = name_description_patch(name, description)
+    with arena(settings) as client:
+        path = environment_path(client, agent, env)
+        emit_result(client.request("PATCH", path, json=body))
+
+
+@environments_group.command("archive")
+@click.argument("env")
+@yes_option
+@agent_command
+@click.pass_obj
+def env_archive(settings: Settings, agent: str, env: str, yes: bool) -> None:
+    """Archive environment ENV."""
+    confirm(f"Archive environment {env}?", yes)
+    with arena(settings) as client:
+        client.request("POST", f"{environment_path(client, agent, env)}/archive")
+    console.print(f"Archived {env}.")
+
+
+@environments_group.command("share")
+@click.argument("env")
+@click.option("--to", "to_agent", required=True, help="The agent to share it with.")
+@click.option("--as", "as_name", default=None, help="Its name for that agent.")
+@agent_command
+@click.pass_obj
+def env_share(
+    settings: Settings, agent: str, env: str, to_agent: str, as_name: str | None
+) -> None:
+    """Share environment ENV, every version, by link with another agent of your organization."""
+    with arena(settings) as client:
+        path = f"{environment_path(client, agent, env)}/share"
+        body = {"toAgentId": agent_id(client, to_agent), "name": as_name}
+        emit_result(client.request("POST", path, json=body))
+
+
+@environments_group.command("unshare")
+@click.argument("env")
+@click.option(
+    "--from",
+    "from_agent",
+    default=None,
+    help="The agent to stop sharing it with; default: this agent.",
+)
+@yes_option
+@agent_command
+@click.pass_obj
+def env_unshare(
+    settings: Settings, agent: str, env: str, from_agent: str | None, yes: bool
+) -> None:
+    """Stop sharing environment ENV with an agent; its owner keeps it."""
+    confirm(
+        f"Stop sharing {env} with {from_agent or agent}? That agent loses access.", yes
+    )
+    with arena(settings) as client:
+        linked = agent if from_agent is None else agent_id(client, from_agent)
+        path = agent_path(
+            linked, "environments", environment_id(client, agent, env), "link"
+        )
+        client.request("DELETE", path)
+    console.print(f"Unshared {env}.")
+
+
+@environments_group.command("set-current")
+@click.argument("env")
+@click.argument("version")
+@agent_command
+@click.pass_obj
+def env_set_current(settings: Settings, agent: str, env: str, version: str) -> None:
+    """Make VERSION environment ENV's current version."""
+    with arena(settings) as client:
+        path = environment_path(client, agent, env)
+        body = {"versionId": version_id(client, path, version)}
+        emit_result(client.request("PUT", f"{path}/current-version", json=body))
+
+
+@environments_group.group("versions")
+def env_versions_group() -> None:
+    """An environment's versions."""
+
+
+@env_versions_group.command("list")
+@click.argument("env")
+@click.option("--include-archived", is_flag=True, help="Also list archived versions.")
+@click.option("--include-failed", is_flag=True, help="Also list Failed versions.")
+@page_options
+@agent_command
+@click.pass_obj
+def env_versions_list(
+    settings: Settings,
+    agent: str,
+    env: str,
+    include_archived: bool,
+    include_failed: bool,
+    cursor: str | None,
+    page_size: int | None,
+) -> None:
+    """List environment ENV's versions, each with why training refuses it (``trainingRefusal``)."""
+    params = {
+        "cursor": cursor,
+        "pageSize": page_size,
+        "includeArchived": "true" if include_archived else None,
+        "includeFailed": "true" if include_failed else None,
+    }
+    with arena(settings) as client:
+        page = client.request(
+            "GET",
+            f"{environment_path(client, agent, env)}/versions",
+            params=params,
+        )
+    emit_page(page, "items")
+
+
+@env_versions_group.command("show")
+@click.argument("env")
+@click.argument("version")
+@agent_command
+@click.pass_obj
+def env_versions_show(settings: Settings, agent: str, env: str, version: str) -> None:
+    """Show version VERSION of environment ENV."""
+    with arena(settings) as client:
+        path = env_version_path(client, agent, env, version)
+        emit_result(client.request("GET", path))
+
+
+@env_versions_group.command("rebuild-image")
+@click.argument("env")
+@click.argument("version")
+@click.option(
+    "--compute",
+    default=None,
+    help="Only this compute: 'hosted' or a cluster's name. Default: every one not built.",
+)
+@yes_option
+@agent_command
+@click.pass_obj
+def env_versions_rebuild_image(
+    settings: Settings,
+    agent: str,
+    env: str,
+    version: str,
+    compute: str | None,
+    yes: bool,
+) -> None:
+    """Build pip or upload version VERSION's sandbox image again where it failed or is missing."""
+    with arena(settings) as client:
+        path = env_version_path(client, agent, env, version, "sandbox-image")
+        confirm(f"Rebuild {version}'s sandbox image?", yes)
+        emit_result(client.request("POST", path, params={"compute": compute}))
+
+
+@env_versions_group.command("delete")
+@click.argument("env")
+@click.argument("version")
+@yes_option
+@agent_command
+@click.pass_obj
+def env_versions_delete(
+    settings: Settings, agent: str, env: str, version: str, yes: bool
+) -> None:
+    """Delete version VERSION of environment ENV."""
+    confirm(f"Delete version {version} of environment {env}?", yes)
+    with arena(settings) as client:
+        client.request("DELETE", env_version_path(client, agent, env, version))
+    console.print(f"Deleted {version}.")
+
+
+@env_versions_group.command("archive")
+@click.argument("env")
+@click.argument("version")
+@yes_option
+@agent_command
+@click.pass_obj
+def env_versions_archive(
+    settings: Settings, agent: str, env: str, version: str, yes: bool
+) -> None:
+    """Archive version VERSION of environment ENV: training can't use it, and it stays readable."""
+    with arena(settings) as client:
+        path = env_version_path(client, agent, env, version, "archive")
+        confirm(f"Archive version {version} of {env}? Training can't use it.", yes)
+        emit_result(client.request("POST", path))
+
+
+@env_versions_group.command("add")
+@click.argument("env")
+@click.argument("name")
+@click.option(
+    "--files",
+    "files_dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="A directory of the environment's code to upload.",
+)
+@click.option(
+    "--package",
+    "packages",
+    multiple=True,
+    help="A pip spec to install; repeat for more. With --files, what the upload needs.",
+)
+@click.option("--image", default=None, help="A container image that serves it.")
+@click.option("--url", "urls", multiple=True, help="Where it runs; repeat for more.")
+@click.option("--port", type=int, default=None, help="The image's port.")
+@click.option(
+    "--command",
+    default=None,
+    help="The image's command, as a JSON array of strings; only with --image.",
+)
+@click.option("--entrypoint", default=None, help="module:Class of the environment.")
+@click.option(
+    "--factory", default=None, help="The callable the entrypoint is passed to."
+)
+@click.option(
+    "--max-turns", type=click.IntRange(1), default=None, help="Turns per episode."
+)
+@click.option("--action-field", default=None, help="The field that holds the action.")
+@click.option(
+    "--env-config",
+    type=EXISTING_FILE,
+    default=None,
+    help="A YAML file of the environment's arguments and its eval tasks.",
+)
+@agent_command
+@click.pass_obj
+def env_versions_add(
+    settings: Settings,
+    agent: str,
+    env: str,
+    name: str,
+    files_dir: Path | None,
+    packages: tuple[str, ...],
+    image: str | None,
+    urls: tuple[str, ...],
+    port: int | None,
+    command: str | None,
+    entrypoint: str | None,
+    factory: str | None,
+    max_turns: int | None,
+    action_field: str | None,
+    env_config: Path | None,
+) -> None:
+    """Add version NAME of environment ENV from one source: --files, --package, --image or --url."""
+    argv = None if command is None else image_command(command, image)
+    config = None if env_config is None else env_config.read_text(encoding="utf-8")
+    body = version_body(
+        name,
+        None if files_dir is None else str(files_dir),
+        packages,
+        image,
+        urls,
+        port=port,
+        command=argv,
+        entrypoint=entrypoint,
+        factory=factory,
+        maxTurns=max_turns,
+        actionField=action_field,
+        envConfig=config,
+    )
+    with arena(settings) as client:
+        path = environment_path(client, agent, env)
+        if files_dir is None:
+            emit_result(client.request("POST", f"{path}/versions", json=body))
+            return
+        # The upload route sets sourceKind itself and reads JSON-valued fields as JSON text.
+        del body["sourceKind"]
+        form = {
+            key: value if isinstance(value, str) else json.dumps(value)
+            for key, value in body.items()
+        }
+        files = [
+            ("files", (relative, file.read_bytes()))
+            for relative, file in upload_files(files_dir)
+        ]
+        emit_result(
+            client.request("POST", f"{path}/versions/upload", data=form, files=files)
+        )
+
+
+@env_versions_group.command("copy")
+@click.argument("env")
+@click.argument("version")
+@click.option("--name", required=True, help="The copy's version name.")
+@click.option(
+    "--to-environment",
+    default=None,
+    help="Another environment of this agent to copy it to; default: ENV.",
+)
+@agent_command
+@click.pass_obj
+def env_versions_copy(
+    settings: Settings,
+    agent: str,
+    env: str,
+    version: str,
+    name: str,
+    to_environment: str | None,
+) -> None:
+    """Copy version VERSION of environment ENV as a new version NAME."""
+    with arena(settings) as client:
+        body: dict[str, str] = {"versionName": name}
+        if to_environment is not None:
+            body["toEnvironmentId"] = environment_id(client, agent, to_environment)
+        copy_path = env_version_path(client, agent, env, version, "copy")
+        emit_result(client.request("POST", copy_path, json=body))
+
+
+def file_reference(reference: str) -> tuple[str, ...]:
+    """The route segments of a file ``NAME`` or ``NAME:vN``.
+
+    :param reference: The command-line value.
+    :return: ``(NAME,)`` or ``(NAME, "versions", N)``.
+    :raises click.BadParameter: If ``:v`` is followed by anything but a number.
+    """
+    name, pinned, number = reference.partition(":v")
+    if not pinned:
+        return (name,)
+    if not number.isdigit():
+        msg = f"{reference!r} is not NAME or NAME:vN."
+        raise click.BadParameter(msg, param_hint="REFERENCE")
+    return (name, "versions", number)
+
+
+def version_number(value: str) -> int:
+    """A version given as ``vN`` or ``N``.
+
+    :param value: The command-line value.
+    :return: ``N``.
+    :raises click.BadParameter: If it is neither.
+    """
+    digits = value.removeprefix("v")
+    if not digits.isdigit():
+        msg = f"{value!r} is not a version: give vN or N."
+        raise click.BadParameter(msg)
+    return int(digits)
+
+
+FILE_OPTION = click.option(
+    "-f",
+    "--file",
+    "path",
+    type=EXISTING_FILE,
+    required=True,
+    help="The file to save, read as UTF-8.",
+)
+
+
+def as_json(ctx: click.Context, _param: click.Parameter, value: bool) -> None:
+    """Turn on JSON output for the command, as the root ``--json`` does.
+
+    :param ctx: The command's context.
+    :param _param: The option.
+    :param value: Whether the flag was given.
+    """
+    if value:
+        ctx.meta[JSON_OUTPUT_META_KEY] = True
+
+
+JSON_OPTION = click.option(
+    "--json",
+    is_flag=True,
+    expose_value=False,
+    callback=as_json,
+    help="Print the whole version as JSON.",
+)
+TITLE_OPTION = click.option("--title", default=None, help="A display title.")
+TAG_OPTION = click.option(
+    "--tag", "tags", multiple=True, help="A tag; repeat for more."
+)
+
+
+@dataclass(frozen=True)
+class MetadataFlags:
+    """A kind's version metadata as flags of ``create`` and ``push``.
+
+    :param options: The click options, outermost first.
+    :param build: Takes the options' values by name; returns the ``metadata`` to send,
+        empty to send none.
+    :param push_help: What ``push`` does with the metadata, for its help.
+    """
+
+    options: tuple[Callable[[Callable[..., None]], Callable[..., None]], ...]
+    build: Callable[..., dict[str, object]]
+    push_help: str
+
+
+def save(settings: Settings, path: str, body: dict[str, object]) -> None:
+    """POST a file version and print it; the save stands even when a refusal follows.
+
+    :param settings: The CLI settings.
+    :param path: The route to POST to.
+    :param body: The request body.
+    """
+    with arena(settings) as client:
+        saved = client.request("POST", path, json=body)
+    refusal = saved.get("checkRefusal") or saved.get("trainingRefusal")
+    if not json_output_enabled():
+        saved.pop("checkRefusal", None)
+        saved.pop("trainingRefusal", None)
+    emit_result(saved)
+    if refusal:
+        click.echo(refusal, err=True)
+
+
+def add_contract_commands(
+    group: click.Group, route: str, noun: str, archive_whole: bool
+) -> None:
+    """Add ``set-current``, ``label`` and ``archive``, the routes on the agent files contract.
+
+    :param group: The group to add to.
+    :param route: The agent-scoped route, e.g. ``prompts``.
+    :param noun: What the file is, for help text.
+    :param archive_whole: Whether ``archive`` without VERSION archives the whole file.
+    """
+
+    @group.command(
+        "set-current",
+        help=f"Make VERSION (vN or N) {noun} NAME's current version, the one NAME alone names.",
+    )
+    @click.argument("name")
+    @click.argument("version")
+    @agent_command
+    @click.pass_obj
+    def set_current(settings: Settings, agent: str, name: str, version: str) -> None:
+        body = {"version": version_number(version)}
+        call(settings, "PUT", agent_path(agent, route, name, "current"), json=body)
+
+    @group.command(
+        "label",
+        help=f"Set {noun} NAME's title or tags; others are unchanged. --tag replaces its tags.",
+    )
+    @click.argument("name")
+    @TITLE_OPTION
+    @TAG_OPTION
+    @click.option("--clear-title", is_flag=True, help="Remove the title.")
+    @click.option("--no-tags", is_flag=True, help="Remove every tag.")
+    @agent_command
+    @click.pass_obj
+    def label(
+        settings: Settings,
+        agent: str,
+        name: str,
+        title: str | None,
+        tags: tuple[str, ...],
+        clear_title: bool,
+        no_tags: bool,
+    ) -> None:
+        if title is not None and clear_title:
+            msg = "Pass --title or --clear-title, not both."
+            raise click.UsageError(msg)
+        if tags and no_tags:
+            msg = "Pass --tag or --no-tags, not both."
+            raise click.UsageError(msg)
+        body: dict[str, object] = {}
+        if title is not None or clear_title:
+            body["title"] = title
+        if tags or no_tags:
+            body["tags"] = list(tags)
+        if not body:
+            msg = "Pass --title, --tag, --clear-title or --no-tags."
+            raise click.UsageError(msg)
+        call(settings, "PATCH", agent_path(agent, route, name), json=body)
+
+    version_help = (
+        f"Archive VERSION (vN or N) of {noun} NAME: it stays readable as NAME:vN "
+        "but can't be made current."
+    )
+    whole_help = (
+        f" Without VERSION, archive {noun} NAME itself: it leaves the list, nothing "
+        "finds it, and its name stays taken."
+    )
+
+    @group.command("archive", help=version_help + (whole_help if archive_whole else ""))
+    @click.argument("name")
+    @click.argument("version", required=not archive_whole)
+    @yes_option
+    @agent_command
+    @click.pass_obj
+    def archive(
+        settings: Settings, agent: str, name: str, version: str | None, yes: bool
+    ) -> None:
+        if version is None:
+            confirm(f"Archive {noun} {name}?", yes)
+            call(settings, "POST", agent_path(agent, route, name, "archive"))
+            return
+        number = version_number(version)
+        confirm(f"Archive {name}:v{number}? It can't be made current again.", yes)
+        parts = (name, "versions", str(number), "archive")
+        call(settings, "POST", agent_path(agent, route, *parts))
+
+
+def versioned_file_group(
+    route: str,
+    noun: str,
+    metadata: MetadataFlags | None = None,
+    archive_whole: bool = False,
+    builtin_route: Callable[[str], str] | None = None,
+) -> click.Group:
+    """A command group for one kind of agent file, on the agent files contract.
+
+    :param route: The command name and agent-scoped route, e.g. ``prompts``.
+    :param noun: What the file is, for help text.
+    :param metadata: The kind's metadata flags; ``None`` for a kind with no metadata.
+    :param archive_whole: Whether ``archive NAME`` without a version archives the whole file.
+    :param builtin_route: The route of NAME's built-in ``NAME:v0``, for a kind that has one.
+    :return: The group.
+    """
+
+    def metadata_options(command: Callable[..., None]) -> Callable[..., None]:
+        for option in reversed(metadata.options if metadata else ()):
+            command = option(command)
+        return command
+
+    def add_metadata(body: dict[str, object], flags: dict[str, Any]) -> None:
+        sent = metadata.build(**flags) if metadata else {}
+        if sent:
+            body["metadata"] = sent
+
+    @click.group(
+        route, help=f"The agent's {noun}s, versioned: each push is a new version."
+    )
+    def group() -> None:
+        pass
+
+    @group.command("list", help=f"List the agent's {noun}s.")
+    @agent_command
+    @click.pass_obj
+    def list_files(settings: Settings, agent: str) -> None:
+        call(settings, "GET", agent_path(agent, route))
+
+    @group.command("create", help=f"Create {noun} NAME from --file (version 1).")
+    @click.argument("name")
+    @FILE_OPTION
+    @TITLE_OPTION
+    @TAG_OPTION
+    @metadata_options
+    @agent_command
+    @click.pass_obj
+    def create(
+        settings: Settings,
+        agent: str,
+        name: str,
+        path: Path,
+        title: str | None,
+        tags: tuple[str, ...],
+        **flags: Any,
+    ) -> None:
+        body: dict[str, object] = {
+            "name": name,
+            "body": path.read_text(encoding="utf-8"),
+        }
+        if title is not None:
+            body["title"] = title
+        if tags:
+            body["tags"] = list(tags)
+        add_metadata(body, flags)
+        save(settings, agent_path(agent, route), body)
+
+    @group.command(
+        "push",
+        help=f"Save --file as a new version of {noun} NAME."
+        + (f" {metadata.push_help}" if metadata else ""),
+    )
+    @click.argument("name")
+    @FILE_OPTION
+    @metadata_options
+    @agent_command
+    @click.pass_obj
+    def push(
+        settings: Settings, agent: str, name: str, path: Path, **flags: Any
+    ) -> None:
+        body: dict[str, object] = {"body": path.read_text(encoding="utf-8")}
+        add_metadata(body, flags)
+        save(settings, agent_path(agent, route, name, "versions"), body)
+
+    @group.command("versions", help=f"List {noun} NAME's versions.")
+    @click.argument("name")
+    @agent_command
+    @click.pass_obj
+    def versions(settings: Settings, agent: str, name: str) -> None:
+        call(settings, "GET", agent_path(agent, route, name, "versions"))
+
+    show_help = f"Print {noun} NAME, or NAME:vN" + (
+        f"; NAME:v0 is the built-in {noun}." if builtin_route is not None else "."
+    )
+
+    @group.command("show", help=show_help)
+    @click.argument("reference")
+    @JSON_OPTION
+    @agent_command
+    @click.pass_obj
+    def show(settings: Settings, agent: str, reference: str) -> None:
+        parts = file_reference(reference)
+        with arena(settings) as client:
+            if builtin_route is not None and parts[1:] == ("versions", "0"):
+                # The built-in v0 is the catalog's YAML text, not a stored version.
+                version = {"body": client.request("GET", builtin_route(parts[0]))}
+            else:
+                version = client.request("GET", agent_path(agent, route, *parts))
+        if json_output_enabled():
+            emit_result(version)
+        else:
+            click.echo(version["body"])
+
+    add_contract_commands(group, route, noun, archive_whole)
+    return group
+
+
+prompt_group = versioned_file_group("prompts", "system prompt")
+
+
+@prompt_group.command("serve")
+@click.argument("reference", required=False)
+@click.option("--none", "no_prompt", is_flag=True, help="Serve no system prompt.")
+@yes_option
+@agent_command
+@click.pass_obj
+def serve_prompt(
+    settings: Settings, agent: str, reference: str | None, no_prompt: bool, yes: bool
+) -> None:
+    """Serve system prompt NAME, or NAME:vN: a new revision of a live agent, or a stopped agent's next start."""
+    if (reference is None) != no_prompt:
+        msg = "Name a prompt, or pass --none, not both."
+        raise click.UsageError(msg)
+    path = agent_path(agent, "deployments", "current", "prompt")
+    call_confirming_price(settings, path, {"prompt": reference}, yes)
+
+
+harness_config_group = versioned_file_group(
+    "harness-configs",
+    "harness config",
+    builtin_route=lambda name: f"harnesses/{segment(name)}/builtin-config",
+)
+
+JUDGE_PROVIDERS = ("openai", "anthropic", "bedrock", "vertex")
+# Providers called with the cluster's own cloud identity: a region, no key or URL.
+CLOUD_JUDGE_PROVIDERS = ("bedrock", "vertex")
+
+
+def judge_choice(
+    model: str | None,
+    provider: str | None,
+    base_url: str | None,
+    key_secret: str | None,
+    limits: dict[str, float | int | None],
+    region: str | None = None,
+) -> dict[str, object] | None:
+    """Build a rubric version's ``judge``: managed without ``--judge-provider``, else on the organization's own key.
+
+    :param model: ``--judge-model``.
+    :param provider: ``--judge-provider``, ``openai``, ``anthropic``, ``bedrock`` or ``vertex``.
+    :param base_url: ``--judge-base-url``; ``None`` is the provider's hosted API.
+    :param key_secret: ``--judge-key-secret``, the name of an organization secret.
+    :param limits: ``max_concurrency`` and ``max_output_tokens``; ``None`` keeps the default.
+    :param region: ``--judge-region``: a ``bedrock`` judge's AWS region, or a ``vertex`` judge's location.
+    :return: The ``JudgeChoice``, or ``None`` when no judge flag is given.
+    :raises click.UsageError: If the flags cannot describe one judge.
+    """
+    given_limits = {key: value for key, value in limits.items() if value is not None}
+    if model is None:
+        if any((provider, base_url, key_secret, region, given_limits)):
+            msg = "--judge-* flags need --judge-model."
+            raise click.UsageError(msg)
+        return None
+    if provider is None:
+        if any((base_url, key_secret, region)):
+            msg = "--judge-base-url, --judge-key-secret and --judge-region need --judge-provider; a managed judge takes none."
+            raise click.UsageError(msg)
+        if "max_concurrency" in given_limits:
+            msg = "A managed judge takes no --judge-max-concurrency: Arena caps its calls in flight. It is for a judge on your own key."
+            raise click.UsageError(msg)
+        return {"kind": "managed", "model": model, **given_limits}
+    if provider in CLOUD_JUDGE_PROVIDERS:
+        if not region or any((base_url, key_secret)):
+            msg = f"A {provider} judge needs --judge-region and takes no --judge-base-url or --judge-key-secret: it runs on your own cluster, which calls the model with its own cloud identity."
+            raise click.UsageError(msg)
+        return {
+            "kind": "own_key",
+            "provider": provider,
+            "model": model,
+            "region": region,
+            **given_limits,
+        }
+    return key_judge(provider, model, base_url, key_secret, region, given_limits)
+
+
+def key_judge(
+    provider: str,
+    model: str,
+    base_url: str | None,
+    key_secret: str | None,
+    region: str | None,
+    limits: dict[str, float | int],
+) -> dict[str, object]:
+    """Build an own-key judge called with an organization secret: ``openai`` or ``anthropic``.
+
+    :param provider: ``--judge-provider``.
+    :param model: ``--judge-model``.
+    :param base_url: ``--judge-base-url``; ``None`` is the provider's hosted API.
+    :param key_secret: ``--judge-key-secret``.
+    :param region: ``--judge-region``, which these providers take none of.
+    :param limits: The limits given.
+    :return: The ``JudgeChoice``.
+    :raises click.UsageError: If the flags cannot describe the judge.
+    """
+    if region:
+        msg = "--judge-region is for a bedrock or vertex judge only."
+        raise click.UsageError(msg)
+    if key_secret is None:
+        msg = "--judge-provider needs --judge-key-secret, the secret that holds the API key."
+        raise click.UsageError(msg)
+    return {
+        "kind": "own_key",
+        "provider": provider,
+        "model": model,
+        "base_url": base_url,
+        "api_key_secret": key_secret,
+        **limits,
+    }
+
+
+def rubric_metadata(
+    entrypoint: str | None,
+    judge_model: str | None,
+    judge_provider: str | None,
+    judge_base_url: str | None,
+    judge_key_secret: str | None,
+    judge_region: str | None,
+    judge_max_concurrency: int | None,
+    judge_max_output_tokens: int | None,
+) -> dict[str, object]:
+    """A rubric version's ``metadata`` from its flags: only the fields given.
+
+    :param entrypoint: ``--entrypoint``.
+    :param judge_model: ``--judge-model``; the other ``judge_*`` are its ``--judge-*`` flags.
+    :return: The metadata; empty when no flag is given.
+    """
+    judge = judge_choice(
+        judge_model,
+        judge_provider,
+        judge_base_url,
+        judge_key_secret,
+        {
+            "max_concurrency": judge_max_concurrency,
+            "max_output_tokens": judge_max_output_tokens,
+        },
+        judge_region,
+    )
+    given = {
+        "entrypoint": entrypoint,
+        "judge": judge,
+    }
+    return {key: value for key, value in given.items() if value is not None}
+
+
+RUBRIC_METADATA_OPTIONS = (
+    click.option(
+        "--entrypoint",
+        default=None,
+        help="The rubric, class or function in the file that scores a row; default: the one Arena finds.",
+    ),
+    click.option(
+        "--judge-model",
+        default=None,
+        help=(
+            "The judge's model; alone, a managed (Arena-paid) judge, which training runs "
+            "take. With --judge-provider, a judge on your own key."
+        ),
+    ),
+    click.option(
+        "--judge-provider",
+        type=click.Choice(JUDGE_PROVIDERS),
+        default=None,
+        help="Run the judge on your own key with this provider.",
+    ),
+    click.option(
+        "--judge-base-url",
+        default=None,
+        help="The provider's URL; default: its hosted API.",
+    ),
+    click.option(
+        "--judge-key-secret",
+        default=None,
+        help="The organization secret that holds the provider's API key.",
+    ),
+    click.option(
+        "--judge-region",
+        default=None,
+        help="Where a bedrock or vertex judge's model runs: an AWS region (us-east-1) or a Vertex AI location (global).",
+    ),
+    click.option(
+        "--judge-max-concurrency",
+        type=click.IntRange(min=1),
+        default=None,
+        help="Judge calls in flight at once, to stay under your provider's rate limit; own-key judges only.",
+    ),
+    click.option(
+        "--judge-max-output-tokens",
+        type=click.IntRange(min=1),
+        default=None,
+        help="Most output tokens per judge reply, thinking included; default 4096. Too few cuts the verdict off and scores 0.",
+    ),
+)
+
+rubric_group = versioned_file_group(
+    "rubrics",
+    "rubric",
+    metadata=MetadataFlags(
+        options=RUBRIC_METADATA_OPTIONS,
+        build=rubric_metadata,
+        push_help="Without --entrypoint, Arena finds the scorer in the new file again. "
+        "Without judge flags it keeps the current version's judge.",
+    ),
+    archive_whole=True,
+)
+
+
+@rubric_group.command("judge-options")
+@agent_command
+@click.pass_obj
+def rubric_judge_options(settings: Settings, agent: str) -> None:
+    """List the judges a rubric can use: managed models, own-key providers and secrets."""
+    call(settings, "GET", agent_path(agent, "rubrics", "judge-options"))

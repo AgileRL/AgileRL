@@ -1,0 +1,151 @@
+{
+  "job_vm_cache_disk_gib": 750,
+  "host_nodes": {
+    "min_node_count": 2,
+    "max_node_count": 10
+  },
+  "object_storage_gib": 1000,
+  "min_kubernetes_version": "1.30",
+  "providers": {
+    "nebius": {
+      "host_machine": "cpu-d3/2vcpu-8gb",
+      "shared_filesystem": {
+        "provision": false,
+        "type": "NETWORK_SSD",
+        "size_gib": 256,
+        "mount_tag": "csi-storage"
+      },
+      "regions": [
+        {"name": "eu-north1", "default_gpu_type": "gpu-h100-sxm/1gpu-16vcpu-200gb"},
+        {"name": "eu-west1", "default_gpu_type": "gpu-h200-sxm/1gpu-16vcpu-200gb"},
+        {"name": "me-west1", "default_gpu_type": "gpu-b200-sxm-a/1gpu-20vcpu-224gb"},
+        {"name": "uk-south1", "default_gpu_type": "gpu-b300-sxm/1gpu-24vcpu-346gb"},
+        {"name": "uk-south2", "default_gpu_type": "gpu-rtx6000-a/1gpu-24vcpu-218gb"},
+        {"name": "us-central1", "default_gpu_type": "gpu-h200-sxm/1gpu-16vcpu-200gb"}
+      ],
+      "default_gpu_type": null,
+      "gpu_types": [
+        {"name": "gpu-h100-sxm/1gpu-16vcpu-200gb", "gpu": "nvidia-h100-80gb", "gpus": 1, "cpus": 16, "memory_gib": 200, "vram_gib": 80, "regions": ["eu-north1"]},
+        {"name": "gpu-h100-sxm/8gpu-128vcpu-1600gb", "gpu": "nvidia-h100-80gb", "gpus": 8, "cpus": 128, "memory_gib": 1600, "vram_gib": 80, "regions": ["eu-north1"]},
+        {"name": "gpu-h200-sxm/1gpu-16vcpu-200gb", "gpu": "nvidia-h200", "gpus": 1, "cpus": 16, "memory_gib": 200, "vram_gib": 141, "regions": ["eu-north1", "eu-west1", "us-central1"]},
+        {"name": "gpu-h200-sxm/8gpu-128vcpu-1600gb", "gpu": "nvidia-h200", "gpus": 8, "cpus": 128, "memory_gib": 1600, "vram_gib": 141, "regions": ["eu-north1", "eu-west1", "us-central1"]},
+        {"name": "gpu-b200-sxm-a/1gpu-20vcpu-224gb", "gpu": "nvidia-b200", "gpus": 1, "cpus": 20, "memory_gib": 224, "vram_gib": 180, "regions": ["me-west1"]},
+        {"name": "gpu-b200-sxm-a/8gpu-160vcpu-1792gb", "gpu": "nvidia-b200", "gpus": 8, "cpus": 160, "memory_gib": 1792, "vram_gib": 180, "regions": ["me-west1"]},
+        {"name": "gpu-b300-sxm/1gpu-24vcpu-346gb", "gpu": "nvidia-b300", "gpus": 1, "cpus": 24, "memory_gib": 346, "vram_gib": 288, "regions": ["uk-south1"]},
+        {"name": "gpu-b300-sxm/8gpu-192vcpu-2768gb", "gpu": "nvidia-b300", "gpus": 8, "cpus": 192, "memory_gib": 2768, "vram_gib": 288, "regions": ["uk-south1"]},
+        {"name": "gpu-rtx6000-a/1gpu-24vcpu-218gb", "gpu": "nvidia-rtx-pro-6000", "gpus": 1, "cpus": 24, "memory_gib": 218, "vram_gib": 96, "regions": ["uk-south2"]},
+        {"name": "gpu-l40s-a/1gpu-16vcpu-64gb", "gpu": "nvidia-l40s", "gpus": 1, "cpus": 16, "memory_gib": 64, "vram_gib": 48, "regions": ["eu-north1"]}
+      ]
+    },
+    "aws": {
+      "host_machine": "t3.xlarge",
+      "network_blocks": [
+        "10.128.0.0/12",
+        "10.144.0.0/12",
+        "10.160.0.0/12",
+        "10.176.0.0/12",
+        "10.208.0.0/12",
+        "10.224.0.0/12",
+        "10.240.0.0/12"
+      ],
+      "shared_filesystem": {
+        "provision": false
+      },
+      "regions": [
+        {"name": "us-east-1", "default_gpu_type": "g6e.2xlarge"},
+        {"name": "us-east-2", "default_gpu_type": "g6e.2xlarge"},
+        {"name": "us-west-2", "default_gpu_type": "g6e.2xlarge"},
+        {"name": "eu-central-1", "default_gpu_type": "g6e.2xlarge"},
+        {"name": "ap-northeast-2", "default_gpu_type": "g6e.2xlarge"},
+        {"name": "ca-central-1", "default_gpu_type": "g6.12xlarge"},
+        {"name": "eu-west-2", "default_gpu_type": "g6.12xlarge"},
+        {"name": "eu-north-1", "default_gpu_type": "g6.12xlarge"},
+        {"name": "ap-northeast-1", "default_gpu_type": "g6.12xlarge"},
+        {"name": "ap-south-1", "default_gpu_type": "g6.12xlarge"},
+        {"name": "ap-southeast-2", "default_gpu_type": "g6.12xlarge"},
+        {"name": "sa-east-1", "default_gpu_type": "g6.12xlarge"}
+      ],
+      "default_gpu_type": null,
+      "gpu_types": [
+        {"name": "g6e.2xlarge", "gpu": "nvidia-l40s", "gpus": 1, "cpus": 8, "memory_gib": 64, "vram_gib": 48, "regions": ["us-east-1", "us-east-2", "us-west-2", "eu-central-1", "ap-northeast-2"]},
+        {"name": "g6e.12xlarge", "gpu": "nvidia-l40s", "gpus": 4, "cpus": 48, "memory_gib": 384, "vram_gib": 48, "regions": ["us-east-1", "us-east-2", "us-west-2", "eu-central-1", "ap-northeast-2"]},
+        {"name": "g6.8xlarge", "gpu": "nvidia-l4", "gpus": 1, "cpus": 32, "memory_gib": 128, "vram_gib": 24, "regions": ["us-east-1", "us-east-2", "us-west-2"]},
+        {"name": "g6.12xlarge", "gpu": "nvidia-l4", "gpus": 4, "cpus": 48, "memory_gib": 192, "vram_gib": 24, "regions": ["us-east-1", "us-east-2", "us-west-2", "ca-central-1", "eu-west-2", "eu-central-1", "eu-north-1", "ap-northeast-1", "ap-northeast-2", "ap-south-1", "ap-southeast-2", "sa-east-1"]},
+        {"name": "p5.4xlarge", "gpu": "nvidia-h100-80gb", "gpus": 1, "cpus": 16, "memory_gib": 256, "vram_gib": 80, "regions": ["us-east-1", "us-east-2", "us-west-2", "eu-central-1"]},
+        {"name": "p5.48xlarge", "gpu": "nvidia-h100-80gb", "gpus": 8, "cpus": 192, "memory_gib": 2048, "vram_gib": 80, "regions": ["us-east-2", "us-west-2", "eu-central-1", "ap-northeast-2"]}
+      ]
+    },
+    "gcp": {
+      "host_machine": "e2-standard-4",
+      "network_blocks": [
+        "10.64.0.0/15",
+        "10.66.0.0/15",
+        "10.68.0.0/15",
+        "10.70.0.0/15",
+        "10.72.0.0/15",
+        "10.74.0.0/15",
+        "10.76.0.0/15",
+        "10.78.0.0/15",
+        "10.80.0.0/15",
+        "10.82.0.0/15",
+        "10.84.0.0/15",
+        "10.86.0.0/15",
+        "10.88.0.0/15",
+        "10.90.0.0/15",
+        "10.92.0.0/15",
+        "10.94.0.0/15",
+        "10.96.0.0/15",
+        "10.98.0.0/15",
+        "10.100.0.0/15",
+        "10.102.0.0/15",
+        "10.104.0.0/15",
+        "10.106.0.0/15",
+        "10.108.0.0/15",
+        "10.110.0.0/15",
+        "10.112.0.0/15",
+        "10.114.0.0/15",
+        "10.116.0.0/15",
+        "10.118.0.0/15",
+        "10.120.0.0/15",
+        "10.122.0.0/15",
+        "10.124.0.0/15",
+        "10.126.0.0/15"
+      ],
+      "shared_filesystem": {
+        "provision": false
+      },
+      "boot_image": "projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2204-nvidia-580",
+      "regions": [
+        {"name": "asia-east1", "default_gpu_type": "g2-standard-8"},
+        {"name": "asia-northeast1", "default_gpu_type": "g2-standard-8"},
+        {"name": "asia-northeast3", "default_gpu_type": "g2-standard-8"},
+        {"name": "asia-south1", "default_gpu_type": "g2-standard-8"},
+        {"name": "asia-southeast1", "default_gpu_type": "g2-standard-8"},
+        {"name": "australia-southeast1", "default_gpu_type": "a3-highgpu-8g"},
+        {"name": "europe-west1", "default_gpu_type": "g2-standard-8"},
+        {"name": "europe-west2", "default_gpu_type": "g2-standard-8"},
+        {"name": "europe-west3", "default_gpu_type": "g2-standard-8"},
+        {"name": "europe-west4", "default_gpu_type": "g2-standard-8"},
+        {"name": "europe-west6", "default_gpu_type": "g2-standard-8"},
+        {"name": "me-central2", "default_gpu_type": "g2-standard-8"},
+        {"name": "me-west1", "default_gpu_type": "a2-highgpu-1g"},
+        {"name": "northamerica-northeast1", "default_gpu_type": "g2-standard-8"},
+        {"name": "northamerica-northeast2", "default_gpu_type": "g2-standard-8"},
+        {"name": "us-central1", "default_gpu_type": "g2-standard-8"},
+        {"name": "us-east1", "default_gpu_type": "g2-standard-8"},
+        {"name": "us-east5", "default_gpu_type": "a2-ultragpu-1g"},
+        {"name": "us-west1", "default_gpu_type": "g2-standard-8"},
+        {"name": "us-west3", "default_gpu_type": "a2-highgpu-1g"},
+        {"name": "us-west4", "default_gpu_type": "g2-standard-8"}
+      ],
+      "default_gpu_type": null,
+      "gpu_types": [
+        {"name": "g2-standard-8", "gpu": "nvidia-l4", "gpus": 1, "cpus": 8, "memory_gib": 32, "vram_gib": 24, "regions": ["asia-east1", "asia-northeast1", "asia-northeast3", "asia-south1", "asia-southeast1", "europe-west1", "europe-west2", "europe-west3", "europe-west4", "europe-west6", "me-central2", "northamerica-northeast1", "northamerica-northeast2", "us-central1", "us-east1", "us-west1", "us-west4"]},
+        {"name": "g2-standard-48", "gpu": "nvidia-l4", "gpus": 4, "cpus": 48, "memory_gib": 192, "vram_gib": 24, "regions": ["asia-east1", "asia-northeast1", "asia-northeast3", "asia-south1", "asia-southeast1", "europe-west1", "europe-west2", "europe-west3", "europe-west4", "europe-west6", "me-central2", "northamerica-northeast1", "northamerica-northeast2", "us-central1", "us-east1", "us-west1", "us-west4"]},
+        {"name": "a2-highgpu-1g", "gpu": "nvidia-tesla-a100", "gpus": 1, "cpus": 12, "memory_gib": 85, "vram_gib": 40, "regions": ["asia-northeast1", "asia-northeast3", "asia-southeast1", "europe-west4", "me-west1", "us-central1", "us-east1", "us-west1", "us-west3", "us-west4"]},
+        {"name": "a2-ultragpu-1g", "gpu": "nvidia-a100-80gb", "gpus": 1, "cpus": 12, "memory_gib": 170, "vram_gib": 80, "regions": ["asia-southeast1", "europe-west4", "us-central1", "us-east5"]},
+        {"name": "a3-highgpu-8g", "gpu": "nvidia-h100-80gb", "gpus": 8, "cpus": 208, "memory_gib": 1872, "vram_gib": 80, "regions": ["asia-east1", "asia-northeast1", "asia-south1", "asia-southeast1", "australia-southeast1", "europe-west1", "europe-west3", "europe-west4", "us-central1", "us-east5", "us-west1", "us-west4"]}
+      ]
+    }
+  }
+}

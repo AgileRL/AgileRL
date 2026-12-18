@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import click
 
@@ -26,6 +26,10 @@ if TYPE_CHECKING:
 TFSTATE_CREDENTIALS_FILE = "tfstate-credentials.json"
 TFSTATE_BACKEND_CREDENTIALS_FILE = "tfstate-backend-credentials"
 TFSTATE_BACKEND_PROFILE = "arena-tfstate"
+# State addresses of the job regions' peerings and egress route tables, before
+# the region key.
+JOB_REGION_ACCEPTER = "aws_vpc_peering_connection_accepter.job_region"
+JOB_REGION_NAT_TABLE = "aws_route_table.job_region_nat"
 AwsRun = Callable[..., subprocess.CompletedProcess[str]]
 ConfirmFn = Callable[[str], bool]
 
@@ -70,6 +74,85 @@ def run_aws(
     )
 
 
+def coredns_import_ids(
+    cluster_name: str,
+    region: str,
+    run: AwsRun = subprocess.run,
+) -> dict[str, str]:
+    """Return the Terraform import id of the cluster's CoreDNS add-on, or none.
+
+    Clusters created before the module managed CoreDNS have the add-on
+    already, and Terraform must adopt it rather than create it again.
+    """
+    result = run_aws(
+        [
+            "eks",
+            "describe-addon",
+            "--cluster-name",
+            cluster_name,
+            "--addon-name",
+            "coredns",
+            "--region",
+            region,
+        ],
+        run=run,
+    )
+    if result.returncode == 0:
+        return {"aws_eks_addon.coredns": f"{cluster_name}:coredns"}
+    detail = (result.stderr or result.stdout or "").strip()
+    if "ResourceNotFoundException" in detail:
+        return {}
+    msg = f"aws eks describe-addon failed. {detail}".strip()
+    raise click.ClickException(msg)
+
+
+def route_import_ids(state: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Return the Terraform import ids of routes a module before 2.2.1 made inside its route tables.
+
+    Those modules declared each table's routes inline, so every apply removed
+    routes AWS services add, such as GuardDuty's. The routes are ``aws_route``
+    resources now. A cluster made before has them in AWS but not in state, and
+    Terraform must adopt them rather than create them again.
+
+    :param state: Resource attributes from Terraform state, by address.
+    :return: Import ids by ``aws_route`` address.
+    """
+    ids: dict[str, str] = {}
+    arena = state.get("aws_route_table.arena")
+    if arena is not None:
+        if _has_route(arena, "0.0.0.0/0"):
+            ids["aws_route.arena_internet"] = _route_import_id(arena, "0.0.0.0/0")
+        peerings = {
+            attributes["id"]: address.removeprefix(JOB_REGION_ACCEPTER)
+            for address, attributes in state.items()
+            if address.startswith(JOB_REGION_ACCEPTER)
+        }
+        for route in arena["route"]:
+            key = peerings.get(route["vpc_peering_connection_id"])
+            if key is not None:
+                ids[f"aws_route.arena_to_job_region{key}"] = _route_import_id(
+                    arena, route["cidr_block"]
+                )
+    for address, attributes in state.items():
+        if address.startswith(JOB_REGION_NAT_TABLE) and _has_route(
+            attributes, "0.0.0.0/0"
+        ):
+            key = address.removeprefix(JOB_REGION_NAT_TABLE)
+            ids[f"aws_route.job_region_nat_internet{key}"] = _route_import_id(
+                attributes, "0.0.0.0/0"
+            )
+    return ids
+
+
+def _has_route(table: dict[str, Any], cidr_block: str) -> bool:
+    return any(route["cidr_block"] == cidr_block for route in table["route"])
+
+
+def _route_import_id(table: dict[str, Any], cidr_block: str) -> str:
+    # The @region suffix lets Terraform import a route outside the provider's region.
+    return f"{table['id']}_{cidr_block}@{table['region']}"
+
+
 def _bucket_missing(stdout: str, stderr: str) -> bool:
     combined = f"{stdout} {stderr}".lower()
     return any(
@@ -83,27 +166,32 @@ def terraform_state_bucket_exists(
     run: AwsRun = subprocess.run,
 ) -> bool:
     """Return whether the spec's Terraform state bucket exists in AWS."""
-    result = run_aws(
-        [
-            "s3api",
-            "head-bucket",
-            "--bucket",
-            spec.terraform_state.bucket,
-            "--region",
-            spec.aws_cloud().region,
-        ],
-        run=run,
-    )
+    return bucket_exists(spec, spec.terraform_state.bucket, "Terraform state", run)
+
+
+def bucket_exists(
+    spec: ClusterSpec, bucket: str, what: str, run: AwsRun = subprocess.run
+) -> bool:
+    """Return whether S3 bucket *bucket* exists in the spec's region.
+
+    :param spec: The cluster spec.
+    :param bucket: The bucket's name.
+    :param what: The bucket in words for an error (``Terraform state``).
+    :param run: Runs the AWS CLI.
+    :return: Whether it exists.
+    :raises click.ClickException: When AWS doesn't say.
+    """
+    aws = spec.aws_cloud()
+    args = ["s3api", "head-bucket", "--bucket", bucket, "--region", aws.region]
+    if aws.account_id is not None:
+        args.extend(("--expected-bucket-owner", aws.account_id))
+    result = run_aws(args, run=run)
     if result.returncode == 0:
         return True
     if _bucket_missing(result.stdout or "", result.stderr or ""):
         return False
     detail = (result.stderr or result.stdout or "").strip()
-    msg = (
-        "Could not look up Terraform state bucket "
-        f"{spec.terraform_state.bucket!r}."
-        f"{f' {detail}' if detail else ''}"
-    )
+    msg = f"Could not look up {what} bucket {bucket!r}.{f' {detail}' if detail else ''}"
     raise click.ClickException(msg)
 
 
@@ -125,12 +213,27 @@ def ensure_terraform_state_credentials(
     state_dir: Path,
     run: AwsRun = subprocess.run,
 ) -> TerraformStateCredentials:
-    """Return keys for the state IAM user, creating the user and a key if needed."""
+    """Return keys for the state IAM user: the saved ones while IAM still has them, else a new key.
+
+    A run from another folder has no saved keys. When the user already holds
+    IAM's two, the older one is deleted before a new one is made.
+    """
     credentials = read_terraform_state_credentials(state_dir)
-    if credentials is None:
-        credentials = provision_tfstate_user(spec, run=run)
-        write_terraform_state_credentials(state_dir, credentials)
+    user_name = tfstate_user_name(spec)
+    if (
+        credentials is not None
+        and iam_user_exists(user_name, run=run)
+        and credentials.access_key_id in access_key_ids(user_name, run=run)
+    ):
+        return credentials
+    credentials = provision_tfstate_user(spec, run=run)
+    write_terraform_state_credentials(state_dir, credentials)
     return credentials
+
+
+def tfstate_user_name(spec: ClusterSpec) -> str:
+    """Return the IAM user that reads and writes this cluster's Terraform state."""
+    return f"{spec.name}-tfstate"
 
 
 def read_terraform_state_credentials(
@@ -187,8 +290,8 @@ def provision_tfstate_user(
     spec: ClusterSpec,
     run: AwsRun = subprocess.run,
 ) -> TerraformStateCredentials:
-    """Create the state IAM user and a new access key."""
-    user_name = f"{spec.name}-tfstate"
+    """Create the state IAM user and a new access key, deleting its oldest at IAM's limit of two."""
+    user_name = tfstate_user_name(spec)
     if not iam_user_exists(user_name, run=run):
         run_aws_json(["iam", "create-user", "--user-name", user_name], run=run)
     run_aws_ok(
@@ -204,13 +307,23 @@ def provision_tfstate_user(
         ],
         run=run,
     )
+    existing = access_key_ids(user_name, run=run)
+    # IAM allows two keys. At the limit the oldest goes, so a run elsewhere on the newest keeps working.
+    older = existing[:-1] if len(existing) >= 2 else []
+    for access_key_id in older:
+        _delete_access_key(user_name, access_key_id, run)
+    if older:
+        click.echo(
+            f"Deleted {len(older)} older Terraform state access key(s) of IAM user "
+            f"{user_name!r}; a folder that saved one makes a new key on its next run."
+        )
     credentials = _create_access_key(user_name, run=run)
     _wait_for_access_key(credentials, run=run)
     return credentials
 
 
-def delete_access_keys(user_name: str, run: AwsRun = subprocess.run) -> None:
-    """Delete every access key on an IAM user."""
+def access_key_ids(user_name: str, run: AwsRun = subprocess.run) -> list[str]:
+    """Return the ids of an IAM user's access keys, oldest first."""
     listed = run_aws_json(
         ["iam", "list-access-keys", "--user-name", user_name], run=run
     )
@@ -218,29 +331,39 @@ def delete_access_keys(user_name: str, run: AwsRun = subprocess.run) -> None:
     if not isinstance(metadata, list):
         msg = f"IAM user {user_name!r} returned an unexpected access key list."
         raise click.ClickException(msg)
-    for item in metadata:
-        if not isinstance(item, dict):
-            continue
-        access_key_id = item.get("AccessKeyId")
-        if not isinstance(access_key_id, str) or not access_key_id.strip():
-            continue
-        run_aws_ok(
-            [
-                "iam",
-                "delete-access-key",
-                "--user-name",
-                user_name,
-                "--access-key-id",
-                access_key_id,
-            ],
-            run=run,
-            failure=f"Could not delete an access key for IAM user {user_name!r}.",
-        )
+    # IAM's CreateDate is ISO 8601 in UTC, so it sorts as text.
+    keys = sorted(
+        (str(item.get("CreateDate", "")), item.get("AccessKeyId"))
+        for item in metadata
+        if isinstance(item, dict)
+    )
+    return [key_id for _, key_id in keys if isinstance(key_id, str) and key_id]
+
+
+def delete_access_keys(user_name: str, run: AwsRun = subprocess.run) -> None:
+    """Delete every access key on an IAM user."""
+    for access_key_id in access_key_ids(user_name, run=run):
+        _delete_access_key(user_name, access_key_id, run)
+
+
+def _delete_access_key(user_name: str, access_key_id: str, run: AwsRun) -> None:
+    run_aws_ok(
+        [
+            "iam",
+            "delete-access-key",
+            "--user-name",
+            user_name,
+            "--access-key-id",
+            access_key_id,
+        ],
+        run=run,
+        failure=f"Could not delete an access key for IAM user {user_name!r}.",
+    )
 
 
 def delete_tfstate_user(spec: ClusterSpec, run: AwsRun = subprocess.run) -> None:
     """Delete the IAM user that owns this cluster's Terraform state keys."""
-    user_name = f"{spec.name}-tfstate"
+    user_name = tfstate_user_name(spec)
     if not iam_user_exists(user_name, run=run):
         return
     delete_access_keys(user_name, run=run)
@@ -294,44 +417,6 @@ def delete_terraform_state_bucket(
         f"Could not delete Terraform state bucket {bucket!r}. {detail.strip()}".strip()
     )
     raise click.ClickException(msg)
-
-
-def delete_cluster_terraform_state(
-    spec: ClusterSpec,
-    state_dir: Path,
-    run: AwsRun = subprocess.run,
-) -> None:
-    """Delete this cluster's Terraform state object. The state bucket is kept."""
-    credentials = read_terraform_state_credentials(state_dir)
-    if credentials is None:
-        msg = (
-            "Terraform state credentials are missing. Restore "
-            f"{credentials_path(state_dir)}."
-        )
-        raise click.ClickException(msg)
-    key = spec.terraform_state.object_key(spec.name)
-    for object_key in (key, f"{key}.tflock"):
-        result = run_aws(
-            [
-                "s3api",
-                "delete-object",
-                "--bucket",
-                spec.terraform_state.bucket,
-                "--key",
-                object_key,
-                "--region",
-                spec.aws_cloud().region,
-            ],
-            run=run,
-            env=credentials.environ(),
-        )
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()
-            msg = (
-                "Could not delete Terraform state for cluster "
-                f"{spec.name!r}. {detail}".strip()
-            )
-            raise click.ClickException(msg)
 
 
 def _create_terraform_state_bucket(
@@ -392,19 +477,6 @@ def iam_user_exists(user_name: str, run: AwsRun) -> bool:
 
 
 def _create_access_key(user_name: str, run: AwsRun) -> TerraformStateCredentials:
-    listed = run_aws_json(
-        ["iam", "list-access-keys", "--user-name", user_name], run=run
-    )
-    existing = listed.get("AccessKeyMetadata", [])
-    if not isinstance(existing, list):
-        msg = f"IAM user {user_name!r} returned an unexpected access key list."
-        raise click.ClickException(msg)
-    if len(existing) >= 2:
-        msg = (
-            f"IAM user {user_name!r} already has two access keys. "
-            "Delete one, or restore the Terraform state credentials file."
-        )
-        raise click.ClickException(msg)
     created = run_aws_json(
         ["iam", "create-access-key", "--user-name", user_name], run=run
     )

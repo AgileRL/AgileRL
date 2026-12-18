@@ -5,6 +5,11 @@
 
 from __future__ import annotations
 
+import re
+
+DNS_NAME = re.compile(
+    r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*"
+)
 DEFAULT_INFERENCE_HOSTNAME_TEMPLATE = "inference-{deploymentId}"
 DEFAULT_INFERENCE_TLS_SECRET_NAME = "arena-inference-tls"
 
@@ -12,7 +17,8 @@ DEFAULT_INFERENCE_TLS_SECRET_NAME = "arena-inference-tls"
 def normalize_inference_domain(domain: str) -> str:
     """Return a bare DNS domain suitable for Gateway listeners and agent values."""
     value = domain.strip().lower().rstrip(".")
-    if not value or "://" in value or "/" in value or " " in value:
+    # It goes into Gateway listeners and an OpenSSL config, so only DNS labels.
+    if DNS_NAME.fullmatch(value) is None:
         msg = (
             "inference domain must be a bare DNS name "
             "(for example inference.example.com)."

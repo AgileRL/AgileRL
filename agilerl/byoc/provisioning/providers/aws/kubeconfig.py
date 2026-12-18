@@ -6,7 +6,13 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 from pathlib import Path
+
+import click
+import yaml
+
+from agilerl.byoc.provisioning.kubectl import KubectlRun
 
 
 def resolve_aws_executable() -> str | None:
@@ -35,3 +41,32 @@ def build_eks_kubeconfig_argv(
         "--kubeconfig",
         str(kubeconfig_path),
     ]
+
+
+def write_eks_kubeconfig(
+    cluster_name: str,
+    region: str,
+    kubeconfig_path: Path,
+    run: KubectlRun = subprocess.run,
+) -> None:
+    """Write the EKS cluster's kubeconfig to *kubeconfig_path* with the AWS CLI.
+
+    :raises click.ClickException: When the AWS CLI can't write it.
+    """
+    argv = build_eks_kubeconfig_argv(cluster_name, region, kubeconfig_path)
+    result = run(argv, check=False, text=True)
+    if result.returncode != 0:
+        msg = (
+            "Could not retrieve kubeconfig from EKS "
+            f"({argv[0]} exited {result.returncode})."
+        )
+        raise click.ClickException(msg)
+    if not kubeconfig_path.is_file():
+        msg = "AWS CLI did not write a kubeconfig file."
+        raise click.ClickException(msg)
+
+
+def kubeconfig_server(kubeconfig_path: Path) -> str:
+    """The API server URL of the kubeconfig's first cluster."""
+    config = yaml.safe_load(kubeconfig_path.read_text(encoding="utf-8"))
+    return config["clusters"][0]["cluster"]["server"]

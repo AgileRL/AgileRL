@@ -23,10 +23,10 @@ It's fast, too: in our [benchmarks](https://agilerl.com/blog/arena-finishes-awm-
 
 ## What the CLI gives you
 
-- **Experiments as code.** Describe a run in a YAML manifest, keep it in git, and launch it with `arena experiments submit`.
-- **Know before you spend.** `arena memory estimate` tells you whether a run fits your GPUs before you launch it, and `arena memory solve max_model_len` finds the longest context you can train at.
-- **Check your inputs.** `arena env validate` tests your environment before any GPU time is used.
-- **The whole platform from your shell.** Create projects and datasets, list GPU types, track experiments and checkpoints, register your own cluster, and generate client code for a deployed agent.
+- **Agents as the unit of work.** Each agent has one URL, its keys, its datasets, its training runs and its evals. `arena agent use NAME` picks the one later commands act on.
+- **Training from a short manifest.** Write the kind of training (`training_type`: supervised, preference, reinforcement or distillation), a dataset or environment, and a rubric for reinforcement; Arena chooses every hyperparameter. Every manifest field is also a flag of `arena agent train`, and `--dry-run` checks it before anything runs.
+- **Serve, evaluate, promote.** Deploy the agent, evaluate a trained version against what it serves, and promote or roll back behind the same URL.
+- **Your own clusters.** Run training, evals and dedicated serving on a cluster in your cloud: `arena targets` lists where work can go.
 - **A Python SDK.** Use `from agilerl import ArenaClient` in scripts, notebooks and CI.
 
 ## Install
@@ -41,18 +41,20 @@ This installs the `arena` command in its own environment. To use the Python SDK 
 
 ## Quickstart
 
-Log in once, then submit an experiment from a manifest:
+Log in once, pick an agent, then train it:
 
 ```bash
 arena login
-arena experiments submit manifest.yaml
+arena agent use support-bot
+arena agent train --training-type supervised --dataset support-chats --dry-run
+arena agent train --training-type supervised --dataset support-chats
 ```
 
-Writing a manifest, preparing datasets and environments, and deploying your agent are all covered in the [Arena docs](https://docs.arena.agilerl.com/).
+Creating agents, preparing datasets and rubrics, and deploying are all covered in the [Arena docs](https://docs.agilerl.com/).
 
 ## Docs
 
-The [Arena CLI guide](https://docs.arena.agilerl.com/cli) covers every command, or you can run `arena --help` to see them in your terminal.
+The [Arena CLI guide](https://docs.agilerl.com/cli) covers every command, or you can run `arena --help` to see them in your terminal.
 
 ## Migrating from `agilerl-arena`
 
@@ -80,7 +82,14 @@ Then change your imports from `agilerl.arena.*` to `agilerl.*`, for example `fro
 
 ## Looking for the AgileRL framework?
 
-Before 3.0, `agilerl` was our open-source reinforcement learning framework. From 3.0, `agilerl` is the Arena CLI, and installing it replaces the framework in the same environment. To keep using the framework, install it in a separate virtualenv:
+Before 3.0, `agilerl` was our open-source reinforcement learning framework. From 3.0, `agilerl` is the Arena CLI, and installing it replaces the framework in the same environment. These are gone from 3.0 on, and Arena does not run them either:
+
+- Classic RL: the `agilerl.algorithms` DQN, Rainbow DQN, DDPG, TD3, PPO, Recurrent PPO, CQN, NeuralUCB, NeuralTS, MADDPG, MATD3, IPPO, ILQL and BC-LM, their training loops in `agilerl.training` (`train_off_policy`, `train_on_policy`, `train_multi_agent_off_policy`, `train_multi_agent_on_policy`, `train_bandits`, `train_offline`), and `agilerl.networks`, `agilerl.vector` and `agilerl.wrappers`.
+- Evolutionary HPO: `agilerl.hpo` (`Mutations`, `TournamentSelection` and multi-frequency selection), `agilerl.population`, `create_population`, and the hyperparameter registry (`HyperparameterConfig`, `RLParameter`).
+- LatentPPO, and supervised training of non-LLM models.
+- The training manifest's HPO and population keys: `mutation`, `tournament_selection` (or `selection_strategy`), `training.hpo`, `training.pop_size` (or `population_size`) and `training.experience_sharing`. Each run trains one agent. Arena refuses a manifest that turns HPO or a population on, and ignores these keys, with a warning, when they are left at values that change nothing.
+
+To keep using the framework, install it in a separate virtualenv:
 
 ```bash
 python -m venv .venv-agilerl2

@@ -1,0 +1,287 @@
+# Copyright 2026 AgileRL
+# SPDX-License-Identifier: Apache-2.0
+
+"""``Arena.agents.create`` sends at most one of ``baseModel``, ``managedModel`` and ``modelVersionId``; a run can replace another."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from agilerl.client import ArenaClient
+from agilerl.sdk import Arena
+
+
+def arena_recording(sent: list[httpx.Request]) -> Arena:
+    """An SDK whose client records each request and answers 201."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(201, json={"id": "01JA0000000000000000000001"})
+
+    client = ArenaClient(api_key="test-key", base_url="https://arena.test")
+    client.http = httpx.Client(
+        base_url="https://arena.test/api", transport=httpx.MockTransport(answer)
+    )
+    return Arena(client)
+
+
+def test_create_sends_base_model_when_given_it() -> None:
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).agents.create("small", base_model="Qwen/Qwen3.5-0.8B")
+
+    assert len(sent) == 1
+    body = json.loads(sent[0].content)
+    assert body["baseModel"] == "Qwen/Qwen3.5-0.8B"
+    assert body.get("managedModel") is None
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        {"base_model": "Qwen/Qwen3.5-0.8B", "managed_model": "zai-org/GLM-5.3-Flash"},
+        {
+            "base_model": "Qwen/Qwen3.5-0.8B",
+            "model_version_id": "01JA0000000000000000000002",
+        },
+    ],
+    ids=["both", "base-and-version"],
+)
+def test_create_refuses_two_models_before_any_request(
+    models: dict[str, str],
+) -> None:
+    sent: list[httpx.Request] = []
+
+    with pytest.raises(ValueError, match=r"base_model|managed_model"):
+        arena_recording(sent).agents.create("small", **models)
+
+    assert sent == []
+
+
+def test_create_with_no_model_sends_none_and_arena_picks_its_default() -> None:
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).agents.create("small")
+
+    body = json.loads(sent[0].content)
+    assert body == {"name": "small", "description": None}
+
+
+def test_create_from_a_checkpoint_sends_its_version_and_only_the_serving_fields_given() -> (
+    None
+):
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).agents.create(
+        "support-b",
+        model_version_id="01JA0000000000000000000002",
+        resource_class_name="l4",
+        confirm_price_per_hour_usd=2.0,
+    )
+
+    body = json.loads(sent[0].content)
+    assert body == {
+        "name": "support-b",
+        "description": None,
+        "modelVersionId": "01JA0000000000000000000002",
+        "resourceClassName": "l4",
+        "confirmPricePerHourUsd": 2.0,
+    }
+
+
+def test_create_by_gpu_type_sends_the_type() -> None:
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).agents.create(
+        "support-c",
+        base_model="Qwen/Qwen3.5-4B",
+        deployment_type="dedicated",
+        gpu_type="l4",
+    )
+
+    body = json.loads(sent[0].content)
+    assert body == {
+        "name": "support-c",
+        "description": None,
+        "baseModel": "Qwen/Qwen3.5-4B",
+        "deploymentType": "dedicated",
+        "gpuType": "l4",
+    }
+
+
+def test_a_run_created_to_replace_another_names_it_and_a_plain_one_does_not() -> None:
+    sent: list[httpx.Request] = []
+    arena = arena_recording(sent)
+
+    arena.training_runs.create(
+        "01JA0000000000000000000001", {"training_type": "reinforcement"}
+    )
+    arena.training_runs.create(
+        "01JA0000000000000000000001",
+        {"training_type": "reinforcement"},
+        replaces="01JA0000000000000000000009",
+    )
+
+    assert "replaces" not in sent[0].url.params
+    assert sent[1].url.params["replaces"] == "01JA0000000000000000000009"
+
+
+def test_base_models_get_sends_the_hub_id_slash_as_a_path_separator() -> None:
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).base_models.get("Qwen/Qwen3-8B")
+
+    assert [(request.method, request.url.path) for request in sent] == [
+        ("GET", "/api/base-models/Qwen/Qwen3-8B")
+    ]
+
+
+def test_model_versions_get_reads_the_one_version_route() -> None:
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).model_versions.get(
+        "01JA0000000000000000000001", "01JV0000000000000000000001"
+    )
+
+    assert [(request.method, request.url.path) for request in sent] == [
+        (
+            "GET",
+            "/api/agents/01JA0000000000000000000001/model-versions/01JV0000000000000000000001",
+        )
+    ]
+
+
+def test_summary_reads_the_summary_route_with_the_page_and_sort() -> None:
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).agents.summary(page_size=10, sort="lastActiveAt")
+
+    assert [(r.method, r.url.path, dict(r.url.params)) for r in sent] == [
+        ("GET", "/api/agents/summary", {"pageSize": "10", "sort": "lastActiveAt"})
+    ]
+
+
+def test_eval_suites_resolved_names_the_version_when_given() -> None:
+    sent: list[httpx.Request] = []
+    arena = arena_recording(sent)
+
+    arena.eval_suites.resolved("01JA0000000000000000000001", "release")
+    arena.eval_suites.resolved("01JA0000000000000000000001", "release", version=2)
+
+    assert [str(request.url) for request in sent] == [
+        "https://arena.test/api/agents/01JA0000000000000000000001/eval-suites/release/resolved",
+        "https://arena.test/api/agents/01JA0000000000000000000001/eval-suites/release/resolved?version=2",
+    ]
+
+
+def test_evals_create_posts_the_file_text(tmp_path: Path) -> None:
+    sent: list[httpx.Request] = []
+    eval_file = tmp_path / "eval.yaml"
+    eval_file.write_text("source:\n  dataset: traffic\nrubric: default\n")
+
+    arena_recording(sent).evals.create(
+        "01JA0000000000000000000001", "refunds", eval_file
+    )
+
+    [request] = sent
+    assert request.url.path == "/api/agents/01JA0000000000000000000001/evals"
+    assert (
+        json.loads(request.content)["body"]
+        == "source:\n  dataset: traffic\nrubric: default\n"
+    )
+
+
+def test_eval_suite_runs_send_only_the_filters_given() -> None:
+    sent: list[httpx.Request] = []
+    arena = arena_recording(sent)
+    agent = "01JA0000000000000000000001"
+
+    arena.eval_suite_runs.list(agent)
+    arena.eval_suite_runs.list(agent, suite="release", include_comparison_runs=True)
+    arena.eval_suite_runs.latest(agent, model_version_id="01JA0000000000000000000002")
+
+    assert [str(request.url) for request in sent] == [
+        f"https://arena.test/api/agents/{agent}/eval-suite-runs",
+        f"https://arena.test/api/agents/{agent}/eval-suite-runs?suite=release&includeComparisonRuns=true",
+        f"https://arena.test/api/agents/{agent}/eval-suite-runs/latest?modelVersionId=01JA0000000000000000000002",
+    ]
+
+
+def test_eval_suite_run_quote_leaves_the_compute_to_arena_unless_given() -> None:
+    sent: list[httpx.Request] = []
+    arena = arena_recording(sent)
+    agent = "01JA0000000000000000000001"
+
+    arena.eval_suite_runs.quote(agent, "01JA0000000000000000000002", "release")
+    arena.eval_suite_runs.quote(
+        agent, "01JA0000000000000000000002", "release:v2", compute="lab"
+    )
+
+    assert [request.url.path for request in sent] == [
+        f"/api/agents/{agent}/eval-suite-runs/quote"
+    ] * 2
+    assert [json.loads(request.content) for request in sent] == [
+        {"model": "01JA0000000000000000000002", "suite": "release"},
+        {
+            "model": "01JA0000000000000000000002",
+            "suite": "release:v2",
+            "compute": "lab",
+        },
+    ]
+
+
+def test_eval_suite_run_create_posts_the_quotes_body_to_create() -> None:
+    sent: list[httpx.Request] = []
+    arena = arena_recording(sent)
+    agent = "01JA0000000000000000000001"
+    model = "01JA0000000000000000000002"
+
+    arena.eval_suite_runs.quote(agent, model, "release", compute="lab", rerun=True)
+    started = arena.eval_suite_runs.create(
+        agent, model, "release", compute="lab", rerun=True
+    )
+    arena.eval_suite_runs.create(agent, model, "release")
+
+    assert started == {"id": "01JA0000000000000000000001"}
+    assert [(request.method, request.url.path) for request in sent] == [
+        ("POST", f"/api/agents/{agent}/eval-suite-runs/quote"),
+        ("POST", f"/api/agents/{agent}/eval-suite-runs"),
+        ("POST", f"/api/agents/{agent}/eval-suite-runs"),
+    ]
+    rerun_on_lab = {"model": model, "suite": "release", "compute": "lab", "rerun": True}
+    assert [json.loads(request.content) for request in sent] == [
+        rerun_on_lab,
+        rerun_on_lab,
+        {"model": model, "suite": "release"},
+    ]
+
+
+def test_eval_suite_run_quote_and_create_without_a_suite_send_no_suite() -> None:
+    """cli-command-cleanup promise 47: Arena picks the agent's default suite."""
+    sent: list[httpx.Request] = []
+    arena = arena_recording(sent)
+    agent = "01JA0000000000000000000001"
+    model = "01JA0000000000000000000002"
+
+    arena.eval_suite_runs.quote(agent, model)
+    arena.eval_suite_runs.create(agent, model)
+
+    assert [json.loads(request.content) for request in sent] == [{"model": model}] * 2
+
+
+def test_eval_suite_run_stop_posts_the_stop_route() -> None:
+    sent: list[httpx.Request] = []
+    agent = "01JA0000000000000000000001"
+
+    arena_recording(sent).eval_suite_runs.stop(agent, "01JA0000000000000000000003")
+
+    [request] = sent
+    assert request.method == "POST"
+    assert (
+        request.url.path
+        == f"/api/agents/{agent}/eval-suite-runs/01JA0000000000000000000003/stop"
+    )

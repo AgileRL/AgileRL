@@ -3,8 +3,9 @@ terraform {
 
   required_providers {
     aws = {
-      source  = "hashicorp/aws"
-      version = ">= 5.58.0"
+      source = "hashicorp/aws"
+      # 6.0 takes a region on each resource, for the job regions' networks.
+      version = ">= 6.0.0"
     }
   }
 }
@@ -19,9 +20,14 @@ data "aws_availability_zones" "available" {
 
 locals {
   azs = slice(data.aws_availability_zones.available.names, 0, 2)
-  enable_pod_identity = (
-    var.provision_shared_filesystem || var.enable_gateway_api || length(var.workers) > 0
-  )
+  # Without network_cidr, the ranges every cluster had before Arena picked
+  # one: the VPC 10.0.0.0/16 and job regions from 10.64.0.0/10.
+  vpc_cidr                  = var.network_cidr == null ? "10.0.0.0/16" : cidrsubnet(var.network_cidr, 4, 15)
+  job_regions_cidr          = coalesce(var.network_cidr, "10.64.0.0/10")
+  job_regions_prefix_length = tonumber(split("/", local.job_regions_cidr)[1])
+  # The Gateway's NLB, and the internal NLB job VMs dial the operator's
+  # jobs WireGuard interface through.
+  enable_load_balancer_controller = var.enable_gateway_api || var.job_vms
   # Unpacked CUDA train image plus content-store blobs, with kubelet's 10% eviction reserve.
   node_disk_size_gib = 100
   # The node-group taint is a kubelet flag and replaces this list. This part is
@@ -45,7 +51,7 @@ locals {
 }
 
 resource "aws_vpc" "arena" {
-  cidr_block           = "10.0.0.0/16"
+  cidr_block           = local.vpc_cidr
   enable_dns_support   = true
   enable_dns_hostnames = true
 
@@ -69,20 +75,38 @@ resource "aws_subnet" "arena" {
   availability_zone       = local.azs[count.index]
   map_public_ip_on_launch = true
 
-  tags = {
+  # With job VMs, the first one also holds the provisioner's NAT gateway for
+  # jobs in this region (jobs.tf).
+  tags = merge(var.job_vms && count.index == 0 ? local.job_egress_tags : {}, {
     Name                                        = "${var.cluster_name}-${local.azs[count.index]}"
     "kubernetes.io/cluster/${var.cluster_name}" = "shared"
     "kubernetes.io/role/elb"                    = "1"
-  }
+  })
 }
 
+# AWS services add routes of their own to the VPC's tables (GuardDuty's
+# runtime monitoring endpoint, for one), so Terraform leaves the table's
+# routes alone and adds its own as aws_route.
 resource "aws_route_table" "arena" {
   vpc_id = aws_vpc.arena.id
 
-  route {
-    cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.arena.id
+  lifecycle {
+    ignore_changes = [route]
   }
+}
+
+resource "aws_route" "arena_internet" {
+  route_table_id         = aws_route_table.arena.id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id             = aws_internet_gateway.arena.id
+}
+
+# The provisioner's pods SSH to job VMs in the other job regions.
+resource "aws_route" "arena_to_job_region" {
+  for_each                  = aws_vpc_peering_connection_accepter.job_region
+  route_table_id            = aws_route_table.arena.id
+  destination_cidr_block    = local.job_region_cidrs[each.key]
+  vpc_peering_connection_id = each.value.id
 }
 
 resource "aws_route_table_association" "arena" {
@@ -113,7 +137,7 @@ resource "aws_eks_cluster" "arena" {
   name     = var.cluster_name
   role_arn = aws_iam_role.cluster.arn
   version  = var.kubernetes_version
-  # Cilium is the CNI and replaces kube-proxy. CoreDNS is installed after Cilium.
+  # Cilium is the CNI and replaces kube-proxy. CoreDNS is the coredns add-on.
   bootstrap_self_managed_addons = false
 
   # Access entries require this mode. The creator-admin flag cannot change after create.
@@ -177,6 +201,12 @@ resource "aws_eks_node_group" "arena" {
   instance_types  = [var.arena_instance_type]
   disk_size       = local.node_disk_size_gib
 
+  # The system pool label every Arena cluster's system nodes carry, as on GCP.
+  # EKS changes a node group's labels in place.
+  labels = {
+    "arena.agilerl.com/pool" = "system"
+  }
+
   scaling_config {
     min_size     = var.arena_min_node_count
     max_size     = var.arena_max_node_count
@@ -186,6 +216,100 @@ resource "aws_eks_node_group" "arena" {
   # The node group changes desired size after apply.
   lifecycle {
     ignore_changes = [scaling_config[0].desired_size]
+  }
+
+  depends_on = [aws_iam_role_policy_attachment.node]
+}
+
+# The edge node: Traefik takes ports 80 and 443 by hostPort and the operator
+# publishes its public address as the cluster's DNS. The taint keeps other
+# pods off, and the node's own security group admits only 443, and 80 for the
+# https redirect, from outside the cluster.
+resource "aws_security_group" "edge" {
+  count       = var.edge_node ? 1 : 0
+  name        = "${var.cluster_name}-edge"
+  description = "HTTPS from callers to the arena-edge node of the cluster"
+  vpc_id      = aws_vpc.arena.id
+
+  tags = {
+    Name = "${var.cluster_name}-edge"
+  }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "edge" {
+  for_each = var.edge_node ? {
+    for pair in setproduct(toset(var.edge_source_ranges), [80, 443]) :
+    "${pair[0]}-${pair[1]}" => { cidr = pair[0], port = pair[1] }
+  } : {}
+
+  security_group_id = aws_security_group.edge[0].id
+  description       = "Callers to arena-edge"
+  cidr_ipv4         = each.value.cidr
+  ip_protocol       = "tcp"
+  from_port         = each.value.port
+  to_port           = each.value.port
+}
+
+# A launch template's security groups replace the ones EKS gives a node, so
+# the edge node also gets the cluster security group, which carries traffic
+# between nodes and with the control plane and allows all egress.
+resource "aws_launch_template" "edge" {
+  count = var.edge_node ? 1 : 0
+  name  = "${var.cluster_name}-edge"
+
+  vpc_security_group_ids = [
+    aws_eks_cluster.arena.vpc_config[0].cluster_security_group_id,
+    aws_security_group.edge[0].id,
+  ]
+
+  # Only host-network pods reach IMDS; Traefik's pods never need it.
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
+
+  # Traefik and the node's system pods only: no training images.
+  block_device_mappings {
+    device_name = "/dev/xvda"
+    ebs {
+      volume_size           = 20
+      volume_type           = "gp3"
+      delete_on_termination = true
+    }
+  }
+}
+
+# One node in a public subnet, so it gets a public address (the operator reads
+# its ExternalIP).
+resource "aws_eks_node_group" "edge" {
+  count           = var.edge_node ? 1 : 0
+  cluster_name    = aws_eks_cluster.arena.name
+  node_group_name = "edge"
+  node_role_arn   = aws_iam_role.node.arn
+  subnet_ids      = [aws_subnet.arena[0].id]
+  instance_types  = [var.edge_instance_type]
+
+  launch_template {
+    id      = aws_launch_template.edge[0].id
+    version = aws_launch_template.edge[0].latest_version
+  }
+
+  labels = {
+    "arena.agilerl.com/pool" = "edge"
+    "arena.agilerl.com/role" = "edge"
+  }
+
+  taint {
+    key    = "arena.agilerl.com/pool"
+    value  = "edge"
+    effect = "NO_SCHEDULE"
+  }
+
+  scaling_config {
+    min_size     = 1
+    max_size     = 1
+    desired_size = 1
   }
 
   depends_on = [aws_iam_role_policy_attachment.node]
@@ -366,16 +490,32 @@ resource "aws_iam_role_policy_attachment" "efs_csi" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonEFSCSIDriverPolicy"
 }
 
+# Cluster DNS. The CLI installs Cilium before the node group, so CoreDNS can
+# start once nodes join. Every add-on whose pods reach AWS APIs by name, such
+# as the EBS and EFS CSI controllers, comes after it.
+resource "aws_eks_addon" "coredns" {
+  cluster_name                = aws_eks_cluster.arena.name
+  addon_name                  = "coredns"
+  resolve_conflicts_on_create = "OVERWRITE"
+
+  depends_on = [aws_eks_node_group.arena]
+}
+
+# The EBS CSI driver, at least, gets its role through Pod Identity.
 resource "aws_eks_addon" "pod_identity" {
-  count        = local.enable_pod_identity ? 1 : 0
   cluster_name = aws_eks_cluster.arena.name
   addon_name   = "eks-pod-identity-agent"
 
   depends_on = [aws_eks_node_group.arena]
 }
 
+moved {
+  from = aws_eks_addon.pod_identity[0]
+  to   = aws_eks_addon.pod_identity
+}
+
 resource "aws_iam_role" "load_balancer_controller" {
-  count = var.enable_gateway_api ? 1 : 0
+  count = local.enable_load_balancer_controller ? 1 : 0
   name  = "${var.cluster_name}-lbc"
 
   assume_role_policy = jsonencode({
@@ -389,13 +529,13 @@ resource "aws_iam_role" "load_balancer_controller" {
 }
 
 resource "aws_iam_policy" "load_balancer_controller" {
-  count  = var.enable_gateway_api ? 1 : 0
+  count  = local.enable_load_balancer_controller ? 1 : 0
   name   = "${var.cluster_name}-lbc"
   policy = file("${path.module}/aws_load_balancer_controller_iam.json")
 }
 
 resource "aws_iam_role_policy_attachment" "load_balancer_controller" {
-  count      = var.enable_gateway_api ? 1 : 0
+  count      = local.enable_load_balancer_controller ? 1 : 0
   role       = aws_iam_role.load_balancer_controller[0].name
   policy_arn = aws_iam_policy.load_balancer_controller[0].arn
 }
@@ -465,7 +605,7 @@ resource "aws_eks_pod_identity_association" "cluster_autoscaler" {
 }
 
 resource "aws_eks_pod_identity_association" "load_balancer_controller" {
-  count           = var.enable_gateway_api ? 1 : 0
+  count           = local.enable_load_balancer_controller ? 1 : 0
   cluster_name    = aws_eks_cluster.arena.name
   namespace       = "kube-system"
   service_account = "aws-load-balancer-controller"
@@ -501,9 +641,51 @@ resource "aws_eks_addon" "efs_csi" {
   resolve_conflicts_on_create = "OVERWRITE"
 
   depends_on = [
+    aws_eks_addon.coredns,
     aws_eks_pod_identity_association.efs_csi_controller,
     aws_eks_pod_identity_association.efs_csi_node,
     aws_efs_mount_target.arena,
+  ]
+}
+
+# Volumes for the host's PersistentVolumeClaims, such as the provisioner's
+# state. EKS without its self-managed add-ons has no other volume driver; the
+# CLI makes the default gp3 StorageClass that uses this one.
+resource "aws_iam_role" "ebs_csi" {
+  name = "${var.cluster_name}-ebs-csi"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "pods.eks.amazonaws.com" }
+      Action    = ["sts:AssumeRole", "sts:TagSession"]
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "ebs_csi" {
+  role       = aws_iam_role.ebs_csi.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy"
+}
+
+resource "aws_eks_pod_identity_association" "ebs_csi_controller" {
+  cluster_name    = aws_eks_cluster.arena.name
+  namespace       = "kube-system"
+  service_account = "ebs-csi-controller-sa"
+  role_arn        = aws_iam_role.ebs_csi.arn
+
+  depends_on = [aws_eks_addon.pod_identity]
+}
+
+resource "aws_eks_addon" "ebs_csi" {
+  cluster_name                = aws_eks_cluster.arena.name
+  addon_name                  = "aws-ebs-csi-driver"
+  resolve_conflicts_on_create = "OVERWRITE"
+
+  depends_on = [
+    aws_eks_addon.coredns,
+    aws_eks_pod_identity_association.ebs_csi_controller,
   ]
 }
 
@@ -519,6 +701,22 @@ resource "aws_s3_bucket_public_access_block" "arena_data" {
   block_public_policy     = true
   ignore_public_acls      = true
   restrict_public_buckets = true
+}
+
+# Parts of an upload cut short are aborted after 7 days, the same on every cloud.
+resource "aws_s3_bucket_lifecycle_configuration" "arena_data" {
+  bucket = aws_s3_bucket.arena_data.id
+
+  rule {
+    id     = "abort-incomplete-multipart-uploads"
+    status = "Enabled"
+
+    filter {}
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
 }
 
 resource "aws_iam_user" "storage" {

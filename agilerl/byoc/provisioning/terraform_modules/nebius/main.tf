@@ -182,6 +182,19 @@ resource "nebius_storage_v1_bucket" "arena_data" {
   versioning_policy     = "DISABLED"
   max_size_bytes        = var.object_storage_size_gib * 1024 * 1024 * 1024
 
+  # Parts of an upload cut short are aborted after 7 days, the same on every cloud.
+  lifecycle_configuration = {
+    rules = [
+      {
+        id     = "abort-incomplete-multipart-uploads"
+        status = "ENABLED"
+        abort_incomplete_multipart_upload = {
+          days_after_initiation = 7
+        }
+      }
+    ]
+  }
+
   bucket_policy = {
     rules = [{
       paths    = ["*"]
@@ -224,6 +237,12 @@ resource "nebius_mk8s_v1_node_group" "arena" {
   depends_on = [nebius_iam_v1_group_membership.arena_admin]
 
   template = {
+    # The system pool label every Arena cluster's system nodes carry, as on
+    # AWS and GCP. Nebius applies a template change by replacing the group's
+    # nodes one at a time.
+    metadata = {
+      labels = { "arena.agilerl.com/pool" = "system" }
+    }
     service_account_id = local.cluster_service_account_id
     resources = {
       platform = var.arena_platform
@@ -237,6 +256,96 @@ resource "nebius_mk8s_v1_node_group" "arena" {
       }
     }] : []
   }
+}
+
+# The edge node: Traefik takes ports 80 and 443 by hostPort and the operator
+# publishes the node's public address as the cluster's DNS. The taint keeps
+# other pods off. With a public IPv4 the node skips the network's default
+# security group: it gets mk8s's node security group and one that admits only
+# 443, and 80 for the https redirect, from outside the cluster.
+data "nebius_vpc_v1_subnet" "edge" {
+  count = var.edge_node ? 1 : 0
+  id    = local.subnet_id
+}
+
+data "nebius_vpc_v1_security_group" "nodes" {
+  count     = var.edge_node ? 1 : 0
+  parent_id = local.project_id
+  name      = "${nebius_mk8s_v1_cluster.arena.id}-node-groups-system"
+}
+
+resource "nebius_vpc_v1_security_group" "edge" {
+  count      = var.edge_node ? 1 : 0
+  parent_id  = local.project_id
+  name       = "${var.cluster_name}-edge"
+  network_id = data.nebius_vpc_v1_subnet.edge[0].network_id
+}
+
+resource "nebius_vpc_v1_security_rule" "edge_https" {
+  count     = var.edge_node ? 1 : 0
+  parent_id = nebius_vpc_v1_security_group.edge[0].id
+  name      = "${var.cluster_name}-edge-https"
+  access    = "ALLOW"
+  protocol  = "TCP"
+  type      = "STATEFUL"
+  ingress = {
+    source_cidrs      = var.edge_source_ranges
+    destination_ports = [80, 443]
+  }
+}
+
+resource "nebius_vpc_v1_security_rule" "edge_egress" {
+  count     = var.edge_node ? 1 : 0
+  parent_id = nebius_vpc_v1_security_group.edge[0].id
+  name      = "${var.cluster_name}-edge-egress"
+  access    = "ALLOW"
+  protocol  = "ANY"
+  type      = "STATEFUL"
+  egress    = {}
+}
+
+resource "nebius_mk8s_v1_node_group" "edge" {
+  count     = var.edge_node ? 1 : 0
+  name      = "edge"
+  parent_id = nebius_mk8s_v1_cluster.arena.id
+  autoscaling = {
+    min_node_count = 1
+    max_node_count = 1
+  }
+
+  template = {
+    metadata = {
+      labels = {
+        "arena.agilerl.com/pool" = "edge"
+        "arena.agilerl.com/role" = "edge"
+      }
+    }
+    service_account_id = local.cluster_service_account_id
+    resources = {
+      platform = var.edge_platform
+      preset   = var.edge_preset
+    }
+    taints = [{
+      key    = "arena.agilerl.com/pool"
+      value  = "edge"
+      effect = "NO_SCHEDULE"
+    }]
+    network_interfaces = [{
+      subnet_id         = local.subnet_id
+      public_ip_address = {}
+      security_groups = [
+        { id = data.nebius_vpc_v1_security_group.nodes[0].id },
+        { id = nebius_vpc_v1_security_group.edge[0].id },
+      ]
+    }]
+  }
+
+  # The node boots with its security rules in place.
+  depends_on = [
+    nebius_iam_v1_group_membership.arena_admin,
+    nebius_vpc_v1_security_rule.edge_https,
+    nebius_vpc_v1_security_rule.edge_egress,
+  ]
 }
 
 resource "nebius_mk8s_v1_node_group" "worker" {

@@ -1,0 +1,299 @@
+{
+  "$defs": {
+    "CheckpointExportSpec": {
+      "additionalProperties": false,
+      "description": "When to write a merged Hugging Face package next to adapter checkpoints.\n\n:param format: ``adapter`` writes LoRA weights only; ``merged`` also\n    writes ``merged/`` after a durable adapter save when ``trigger`` matches.\n:param trigger: ``final`` (last durable save of the run), ``best`` (best\n    checkpoint if the trainer marks one, otherwise ``final``), ``on_demand``\n    (no merge during train), or ``every`` (after every adapter save).",
+      "properties": {
+        "format": {
+          "default": "adapter",
+          "description": "adapter writes LoRA weights only; merged also writes merged/ after a durable adapter save when trigger matches.",
+          "enum": [
+            "adapter",
+            "merged"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "trigger": {
+          "default": "final",
+          "description": "final (last durable save of the run), best (best checkpoint if the trainer marks one, otherwise final), on_demand (no merge during train), or every (after every adapter save).",
+          "enum": [
+            "final",
+            "best",
+            "on_demand",
+            "every"
+          ],
+          "title": "Trigger",
+          "type": "string"
+        }
+      },
+      "title": "CheckpointExportSpec",
+      "type": "object"
+    },
+    "TrainingOptions": {
+      "additionalProperties": false,
+      "description": "The training manifest's ``training`` block: the trainer settings a user may set.",
+      "properties": {
+        "checkpoint_export": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointExportSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What each checkpoint holds: format merged also writes a merged Hugging Face model when trigger matches, so the checkpoint can be exported whole. Default: the LoRA adapter only."
+        },
+        "reasoning_effort": {
+          "anyOf": [
+            {
+              "enum": [
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Reinforcement and distillation only. How hard the model reasons on each rollout turn, rendered into its chat template as the nearest level the template takes; on a template with only a thinking switch, none turns thinking off and any other level turns it on. Unset renders the template's default.",
+          "title": "Reasoning Effort"
+        }
+      },
+      "title": "TrainingOptions",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The training manifest a user writes; every scalar field is top-level so it is a CLI flag.",
+  "properties": {
+    "name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The run's name. Default: <agent>-<type>-<n>.",
+      "title": "Name"
+    },
+    "description": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Notes about the run.",
+      "title": "Description"
+    },
+    "training_type": {
+      "description": "The kind of training: supervised or preference on a dataset; distillation (on-policy, from a teacher) on a dataset; reinforcement (trains with CISPO, scored by a rubric) on a dataset or in an environment.",
+      "enum": [
+        "supervised",
+        "preference",
+        "reinforcement",
+        "distillation"
+      ],
+      "title": "Training Type",
+      "type": "string"
+    },
+    "start_model": {
+      "default": "current",
+      "description": "The model version to train from: current (the version the agent serves, else its base model), a version label or id, or a live catalog Hub id such as Qwen/Qwen3.5-2B to train a new model from that base.",
+      "title": "Start Model",
+      "type": "string"
+    },
+    "dataset": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The dataset to train on: name or id. Set this or environment, not both.",
+      "title": "Dataset"
+    },
+    "environment": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The environment to train in: name, name:vN or id. Reinforcement only. Set this or dataset, not both.",
+      "title": "Environment"
+    },
+    "rubric": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "How rollouts are scored: name, name:vN or id of a rubric, including its judge. Required for reinforcement, except on Arena's built-in environments (AgentWorldModel, VisualWebArena), which score their own tasks; optional for distillation, where it adds a task reward to the teacher's signal; not used by supervised or preference.",
+      "title": "Rubric"
+    },
+    "teacher": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The model a distillation run learns from: a model version id, or a catalog model of the same family. Required for distillation; the other kinds don't take one.",
+      "title": "Teacher"
+    },
+    "prompt": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "A system prompt for this run: name, name:vN or id. Default: the agent's.",
+      "title": "Prompt"
+    },
+    "harness": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The harness this run's episodes go through: a catalog name for its latest version, or name@version. Default: harness_config's harness, else none, so Arena sends each session's messages to the model itself.",
+      "title": "Harness"
+    },
+    "harness_config": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The harness config for this run: name, name:vN, or name:v0 for the built-in. Its name is its harness's. Default: with a harness, the agent's current config for it, else v0.",
+      "title": "Harness Config"
+    },
+    "context_length": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Tokens per training sequence, up to the agent's context length. Default: 2048, or the agent's context length if smaller; for supervised and preference runs on a dataset whose rows are measured, the shortest length that holds 95% of its rows when that is longer. A run with a harness defaults to 32768, or the agent's context length if smaller, and needs at least 16384.",
+      "title": "Context Length"
+    },
+    "steps": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Training steps. Default: one pass over the dataset, or 200 steps in an environment.",
+      "title": "Steps"
+    },
+    "compute": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Where the run goes: hosted, or one of your organization's clusters. It runs only there. Default: hosted if your organization has no cluster; otherwise required.",
+      "title": "Compute"
+    },
+    "resource_class": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The GPU shape to run on, e.g. a100-80x4. Default: the cheapest one on the compute that fits.",
+      "title": "Resource Class"
+    },
+    "gpus": {
+      "anyOf": [
+        {
+          "pattern": "^\\S+[xX][1-9][0-9]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "GPUs to train on as <type>x<count>, e.g. h100-80x8, instead of resource_class. Arena packs them into as few machines as it can, on compute, or else on the cheapest compute that has them.",
+      "title": "Gpus"
+    },
+    "training": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TrainingOptions"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Trainer settings: checkpoint_export only."
+    }
+  },
+  "required": [
+    "training_type"
+  ],
+  "title": "TrainingManifest",
+  "type": "object"
+}

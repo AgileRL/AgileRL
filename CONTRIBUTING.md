@@ -12,7 +12,7 @@ When contributing to AgileRL, we ask that you:
 
 - Let us know what you plan in the GitHub Issue tracker so we can provide feedback.
 
-- Provide tests and documentation whenever possible. When fixing a bug, provide a failing test case that your patch solves.
+- Provide documentation for user-facing changes. Add a test only for behaviour users rely on, as a plain `pytest` function; tests exist to catch bugs, not to cover lines. When fixing a bug, provide one failing test case that your patch solves.
 
 - Open a GitHub Pull Request with your patches and we will review your contribution and respond as quickly as possible. Keep in mind that this is an open source project, and it may take us some time to get back to you. Your patience is very much appreciated.
 
@@ -22,7 +22,7 @@ All members of the AgileRL community are expected to follow the [Code of Conduct
 
 ## Your First Contribution
 
-We welcome bug fixes, new CLI features and better error messages. Feel free to suggest new ideas and check the GitHub Issue tracker for bugs, improvements, and feature requests. The Arena docs live at [docs.arena.agilerl.com](https://docs.arena.agilerl.com/).
+We welcome bug fixes, new CLI features and better error messages. Feel free to suggest new ideas and check the GitHub Issue tracker for bugs, improvements, and feature requests. The Arena docs live at [docs.agilerl.com](https://docs.agilerl.com/).
 
 Contributing to an open source project for the first time? You can learn how from [this great resource](https://www.firsttimersonly.com/).
 

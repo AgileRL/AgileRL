@@ -5,72 +5,61 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
-import click
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from agilerl.byoc.provisioning.defaults import (
+    CLUSTER_DEFAULTS,
+    RESERVED_GROUP_NAMES,
+    supported_kubernetes_version,
+)
+from agilerl.byoc.provisioning.records import (
+    Record,
+    checked,
+    matching,
+    not_negative,
+    optional_text,
+    positive,
+    required_text,
+)
 
-if TYPE_CHECKING:
-    from agilerl.byoc.cluster_register import ClusterResourceClass
-    from agilerl.byoc.provisioning.spec import ClusterSpec
-
-AWS_WORKER_NODE_GROUP_LABEL = "eks.amazonaws.com/nodegroup"
+AWS_ACCOUNT_ID_PATTERN = r"[0-9]{12}"
 
 
-class AwsSystemNodeGroupSpec(BaseModel):
+@dataclass(frozen=True, kw_only=True)
+class AwsSystemNodeGroupSpec(Record):
     """EKS system node group settings."""
 
-    model_config = ConfigDict(extra="forbid")
+    min_node_count: int = checked(
+        positive, default=CLUSTER_DEFAULTS.host_nodes.min_node_count
+    )
+    max_node_count: int = checked(
+        positive, default=CLUSTER_DEFAULTS.host_nodes.max_node_count
+    )
+    instance_type: str = CLUSTER_DEFAULTS.providers["aws"].host_machine
 
-    min_node_count: int = Field(default=2, gt=0)
-    max_node_count: int = Field(default=10, gt=0)
-    instance_type: str = "t3.xlarge"
-
-    @model_validator(mode="after")
-    def validate_node_count_range(self) -> AwsSystemNodeGroupSpec:
+    def __post_init__(self) -> None:
         """Autoscaling min must not exceed max."""
         if self.min_node_count > self.max_node_count:
             msg = "system min_node_count must be less than or equal to max_node_count."
             raise ValueError(msg)
-        return self
 
 
-class AwsWorkerNodeGroupSpec(BaseModel):
+@dataclass(frozen=True, kw_only=True)
+class AwsWorkerNodeGroupSpec(Record):
     """EKS worker node group settings."""
 
-    model_config = ConfigDict(extra="forbid")
+    name: str = checked(required_text, default="workers")
+    min_node_count: int = checked(not_negative, default=0)
+    max_node_count: int = checked(positive, default=10)
+    instance_type: str = checked(required_text)
+    num_cpus: int | None = checked(positive, default=None)
+    num_gpus: int = checked(not_negative, default=0)
+    memory_gib: int | None = checked(positive, default=None)
+    gpu_type: str | None = checked(optional_text, default=None)
+    vram_gib: int | None = checked(positive, default=None)
 
-    name: str = "workers"
-    min_node_count: int = Field(default=0, ge=0)
-    max_node_count: int = Field(default=10, gt=0)
-    instance_type: str = Field(min_length=1)
-    num_cpus: int | None = Field(default=None, gt=0)
-    num_gpus: int = Field(default=0, ge=0)
-    memory_gib: int | None = Field(default=None, gt=0)
-    gpu_type: str | None = None
-    vram_gib: int | None = Field(default=None, gt=0)
-
-    @field_validator("name", "instance_type")
-    @classmethod
-    def strip_required_text(cls, value: str) -> str:
-        """Require a non-empty string."""
-        stripped = value.strip()
-        if not stripped:
-            msg = "must be a non-empty string."
-            raise ValueError(msg)
-        return stripped
-
-    @field_validator("gpu_type")
-    @classmethod
-    def strip_gpu_type(cls, value: str | None) -> str | None:
-        """Treat a blank GPU type as unset."""
-        if value is None:
-            return None
-        stripped = value.strip()
-        return stripped or None
-
-    @model_validator(mode="after")
-    def validate_worker(self) -> AwsWorkerNodeGroupSpec:
+    def __post_init__(self) -> None:
         """Autoscaling min must not exceed max, and GPU workers name their device."""
         if self.min_node_count > self.max_node_count:
             msg = "worker min_node_count must be less than or equal to max_node_count."
@@ -86,77 +75,88 @@ class AwsWorkerNodeGroupSpec(BaseModel):
                 "gpu_type, and vram_gib."
             )
             raise ValueError(msg)
-        return self
 
 
-class AwsObjectStorageSpec(BaseModel):
+@dataclass(frozen=True, kw_only=True)
+class AwsObjectStorageSpec(Record):
     """EKS experiment bucket capacity."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    size_gib: int = Field(gt=0)
+    size_gib: int = checked(positive)
 
 
-class AwsSharedFilesystemSpec(BaseModel):
+@dataclass(frozen=True, kw_only=True)
+class AwsSharedFilesystemSpec(Record):
     """Whether provisioning creates an EFS file system."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    provision: bool = False
+    provision: bool = CLUSTER_DEFAULTS.providers["aws"].shared_filesystem.provision
 
 
-class AwsSpec(BaseModel):
+@dataclass(frozen=True, kw_only=True)
+class AwsSpec(Record):
     """AWS cloud infrastructure settings."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    region: str = Field(min_length=1)
-    kubernetes_version: str = "1.36"
-    system: AwsSystemNodeGroupSpec = Field(default_factory=AwsSystemNodeGroupSpec)
-    workers: list[AwsWorkerNodeGroupSpec] = Field(default_factory=list)
+    region: str = checked(required_text)
+    account_id: str | None = checked(matching(AWS_ACCOUNT_ID_PATTERN), default=None)
+    kubernetes_version: str = checked(supported_kubernetes_version, default="1.36")
+    system: AwsSystemNodeGroupSpec = field(default_factory=AwsSystemNodeGroupSpec)
+    workers: list[AwsWorkerNodeGroupSpec] = field(default_factory=list)
     object_storage: AwsObjectStorageSpec
-    shared_filesystem: AwsSharedFilesystemSpec = Field(
+    shared_filesystem: AwsSharedFilesystemSpec = field(
         default_factory=AwsSharedFilesystemSpec
     )
+    # With job VMs, what the provisioner names and tags its resources by, as
+    # Arena names it for the cluster. The module grants only it.
+    name_prefix: str | None = checked(optional_text, default=None)
+    # Regions job VMs may run in. Each other than region gets a job VPC
+    # peered with the cluster's. Empty: region alone.
+    regions: list[str] = field(default_factory=list)
+    # The /12 the cluster's VPCs take, which Arena picks so no other Arena
+    # cluster in the account holds it. None: the ranges clusters had before.
+    network_cidr: str | None = checked(optional_text, default=None)
+    # IPv4 ranges that may call the cluster's deployments: the edge node
+    # admits TCP 443 and 80 from these only. None: the module's default,
+    # anyone.
+    edge_source_ranges: list[str] | None = None
 
-    @field_validator("region", "kubernetes_version")
     @classmethod
-    def strip_required(cls, value: str) -> str:
-        """Require a non-empty string."""
-        stripped = value.strip()
-        if not stripped:
-            msg = "must be a non-empty string."
-            raise ValueError(msg)
-        return stripped
-
-    @model_validator(mode="before")
-    @classmethod
-    def reject_singular_worker(cls, value: object) -> object:
+    def prepare(cls, data: Mapping[str, object]) -> Mapping[str, object]:
         """Require the workers list instead of a single worker mapping."""
-        if isinstance(value, dict) and "worker" in value:
+        if "worker" in data:
             msg = "aws.workers must be a list of worker node groups."
             raise ValueError(msg)
-        return value
+        return data
 
-    @model_validator(mode="after")
-    def validate_aws_values(self) -> AwsSpec:
-        """Reject duplicate worker names."""
+    def __post_init__(self) -> None:
+        """Reject duplicate or reserved worker names and repeated regions; run jobs in region unless the spec lists regions."""
+        if not self.regions:
+            object.__setattr__(self, "regions", [self.region])
+        if len(set(self.regions)) != len(self.regions):
+            msg = "aws.regions must not repeat a region."
+            raise ValueError(msg)
+        if self.region not in self.regions:
+            msg = "aws.regions must include aws.region."
+            raise ValueError(msg)
         names = [worker.name for worker in self.workers]
         duplicates = sorted({name for name in names if names.count(name) > 1})
         if duplicates:
             listed = ", ".join(repr(name) for name in duplicates)
             msg = f"aws.workers names must be unique: {listed}."
             raise ValueError(msg)
-        return self
+        reserved = sorted(RESERVED_GROUP_NAMES.intersection(names))
+        if reserved:
+            listed = ", ".join(repr(name) for name in reserved)
+            msg = f"aws.workers names must not be the module's own groups: {listed}."
+            raise ValueError(msg)
 
     def terraform_values(
         self,
         storage_bucket_name: str,
         storage_endpoint: str,
         enable_gateway_api: bool,
+        job_vms: bool,
     ) -> dict[str, object]:
         """Return the module variables for this EKS cluster."""
-        return {
+        values: dict[str, object] = {
             "region": self.region,
             "storage_bucket_name": storage_bucket_name,
             "storage_endpoint": storage_endpoint,
@@ -166,6 +166,7 @@ class AwsSpec(BaseModel):
             "arena_instance_type": self.system.instance_type,
             "provision_shared_filesystem": self.shared_filesystem.provision,
             "enable_gateway_api": enable_gateway_api,
+            "job_vms": job_vms,
             "workers": [
                 {
                     "name": worker.name,
@@ -177,208 +178,15 @@ class AwsSpec(BaseModel):
                 for worker in self.workers
             ],
         }
-
-
-def registration_payload(spec: ClusterSpec) -> dict[str, object]:
-    """Return the CLI register ``byocProvider`` body for an AWS cluster spec."""
-    values = spec.aws
-    if values is None:
-        msg = f"Cluster {spec.name!r} is not an AWS spec."
-        raise click.ClickException(msg)
-    arena = spec.arena
-    state = spec.terraform_state
-    terraform_state: dict[str, str] = {"bucket": state.bucket}
-    if state.key:
-        terraform_state["key"] = state.key
-    if state.endpoint:
-        terraform_state["endpoint"] = state.endpoint
-    config: dict[str, object] = {
-        "region": values.region,
-        "storage_bucket_name": arena.storage.bucket,
-        "storage_endpoint": arena.storage.endpoint,
-        "kubernetes_version": values.kubernetes_version,
-        "terraform_state": terraform_state,
-        "arena": {
-            "min_node_count": values.system.min_node_count,
-            "max_node_count": values.system.max_node_count,
-            "instance_type": values.system.instance_type,
-        },
-        "workers": [
-            {
-                "name": worker.name,
-                "min_node_count": worker.min_node_count,
-                "max_node_count": worker.max_node_count,
-                "instance_type": worker.instance_type,
-                "num_cpus": worker.num_cpus,
-                "num_gpus": worker.num_gpus,
-                "memory_gib": worker.memory_gib,
-                "gpu_type": worker.gpu_type,
-                "vram_gib": worker.vram_gib,
-            }
-            for worker in values.workers
-        ],
-        "object_storage_size_gib": values.object_storage.size_gib,
-        "shared_filesystem": {"provision": values.shared_filesystem.provision},
-        "inference": {
-            "domain": arena.inference.domain,
-            "hostname_template": arena.inference.hostname_template,
-            "tls_secret_name": arena.inference.tls_secret_name,
-        },
-        "gateway_api": {
-            "enable": arena.gateway.enable,
-            "gateway_name": arena.gateway.name,
-        },
-    }
-    return {"provider": "aws", "config": config}
-
-
-def resource_classes(
-    spec: ClusterSpec, worker_node_group_ids: dict[str, str]
-) -> list[ClusterResourceClass]:
-    """Build GPU resource classes from each worker's instance size."""
-    # Cycle: cluster_register imports provisioning while this module is loading.
-    from agilerl.byoc.cluster_register import ClusterResourceClass
-
-    values = spec.aws
-    if values is None:
-        msg = f"Cluster {spec.name!r} is not an AWS spec."
-        raise click.ClickException(msg)
-    classes: list[ClusterResourceClass] = []
-    for worker in values.workers:
-        if worker.num_gpus < 1:
-            continue
-        group_id = worker_node_group_ids.get(worker.name)
-        if not group_id:
-            msg = f"Terraform output missing node group id for worker {worker.name!r}."
-            raise click.ClickException(msg)
-        num_cpus = worker.num_cpus
-        memory_gib = worker.memory_gib
-        vram_gib = worker.vram_gib
-        gpu_type = worker.gpu_type
-        if (
-            num_cpus is None
-            or memory_gib is None
-            or vram_gib is None
-            or gpu_type is None
-        ):
-            msg = (
-                f"GPU worker {worker.name!r} requires num_cpus, memory_gib, "
-                "gpu_type, and vram_gib."
-            )
-            raise click.ClickException(msg)
-        classes.append(
-            ClusterResourceClass(
-                name=f"{spec.name}-{worker.name}",
-                num_nodes=worker.max_node_count,
-                node_selector={AWS_WORKER_NODE_GROUP_LABEL: group_id},
-                metadata={
-                    "computeResource": {
-                        "numCpus": num_cpus,
-                        "numGpus": worker.num_gpus,
-                        "memoryBytes": f"{memory_gib} GiB",
-                        "gramPerGpu": vram_gib,
-                        "gpuMemoryBytes": f"{vram_gib * worker.num_gpus} GiB",
-                        "gpu": {
-                            "type": gpu_type,
-                            "count": worker.num_gpus,
-                            "driverVersion": "default",
-                        },
-                    }
-                },
-            )
-        )
-    return classes
-
-
-def _stored_text(value: object) -> str | None:
-    """Return a stripped string, or ``None`` when *value* is blank."""
-    if not isinstance(value, str):
-        return None
-    stripped = value.strip()
-    return stripped or None
-
-
-def _aws_stored_config(row: dict[str, object], name: str) -> dict[str, object]:
-    """Return the stored AWS provider config, or raise if it is missing."""
-    provider = row.get("byoc_provider")
-    if not isinstance(provider, dict):
-        provider = row.get("byocProvider")
-    if not isinstance(provider, dict) or provider.get("provider") != "aws":
-        msg = f"Cluster {name!r} has no stored AWS settings."
-        raise ValueError(msg)
-    config = provider.get("config")
-    if not isinstance(config, dict):
-        msg = f"Cluster {name!r} has no stored AWS settings."
-        raise ValueError(msg)
-    return config
-
-
-def _aws_gateway_values(gateway: object) -> dict[str, object]:
-    """Return Arena gateway fields stored on an AWS cluster record."""
-    values: dict[str, object] = {}
-    if not isinstance(gateway, dict):
+        # Only job-VM modules take the variable.
+        if job_vms:
+            values["name_prefix"] = self.name_prefix
+        # Only modules that make other regions' job networks take the variable.
+        if job_vms and self.regions != [self.region]:
+            values["regions"] = self.regions
+        # Only modules that place the cluster's VPCs take the variable.
+        if self.network_cidr is not None:
+            values["network_cidr"] = self.network_cidr
+        if self.edge_source_ranges is not None:
+            values["edge_source_ranges"] = self.edge_source_ranges
         return values
-    if isinstance(gateway.get("enable"), bool):
-        values["enable"] = gateway["enable"]
-    gateway_name = _stored_text(gateway.get("gateway_name"))
-    if gateway_name is not None:
-        values["name"] = gateway_name
-    return values
-
-
-def spec_from_stored_row(row: dict[str, object]) -> ClusterSpec:
-    """Build an AWS cluster spec from an Arena byoc cluster record."""
-    # Cycle: provisioning.spec imports AwsSpec from this module.
-    from agilerl.byoc.provisioning.spec import ClusterSpec, stored_cluster_values
-
-    name = row.get("name")
-    if not isinstance(name, str) or not name.strip():
-        msg = "Arena cluster record is missing a name."
-        raise ValueError(msg)
-    config = _aws_stored_config(row, name)
-    inference = config.get("inference")
-    state = config.get("terraform_state")
-    if not isinstance(inference, dict) or not isinstance(state, dict):
-        msg = f"Cluster {name!r} is missing stored AWS inference or state settings."
-        raise ValueError(msg)
-    shared = config.get("shared_filesystem")
-    provision = False
-    if isinstance(shared, dict):
-        raw_provision = shared.get("provision", False)
-        provision = raw_provision if isinstance(raw_provision, bool) else False
-    bucket = _stored_text(config.get("storage_bucket_name"))
-    endpoint = _stored_text(config.get("storage_endpoint"))
-    if bucket is None or endpoint is None:
-        msg = f"Cluster {name!r} is missing stored AWS object storage settings."
-        raise ValueError(msg)
-    system = config.get("arena")
-    stored_module = config.get("module")
-    module_version = (
-        _stored_text(stored_module.get("version"))
-        if isinstance(stored_module, dict)
-        else None
-    )
-    payload: dict[str, object] = {
-        "provider": "aws",
-        "name": name.strip(),
-        "terraform_state": state,
-        "arena": {
-            "storage": {"bucket": bucket, "endpoint": endpoint},
-            "inference": inference,
-            "gateway": _aws_gateway_values(config.get("gateway_api")),
-        },
-        "aws": {
-            "region": config.get("region"),
-            "kubernetes_version": config.get("kubernetes_version", "1.36"),
-            "system": system if isinstance(system, dict) else {},
-            "workers": config.get("workers") or [],
-            "object_storage": {"size_gib": config.get("object_storage_size_gib", 1024)},
-            "shared_filesystem": {"provision": provision},
-        },
-    }
-    if module_version is not None:
-        payload["module_version"] = module_version
-    stored_values = stored_cluster_values(row)
-    if stored_values is not None:
-        payload["values"] = stored_values
-    return ClusterSpec.model_validate(payload)

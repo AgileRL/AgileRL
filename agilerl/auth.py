@@ -1,356 +1,198 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
+"""Browser sign-in through Keycloak: ``arena login`` makes a CLI key with it, and staff-only commands send its token."""
+
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import logging
 import os
-import stat
+import sys
 import time
 import webbrowser
-from pathlib import Path
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from http import HTTPStatus
 from typing import Any
+from urllib.parse import urlsplit
 
 from keycloak import KeycloakOpenID
 from keycloak.exceptions import KeycloakError
 
-from agilerl.exceptions import ArenaAuthError, ArenaTimeoutError
+from agilerl.exceptions import (
+    ArenaAPIError,
+    ArenaAuthError,
+    ArenaConfigError,
+    ArenaTimeoutError,
+)
 
 logger = logging.getLogger(__name__)
 
-EXTERNAL_USER_ID_HEADER = "X-External-User-Id"
+KEYCLOAK_URL = "https://arena-auth.agilerl.com"
+KEYCLOAK_URL_ENV = "ARENA_KEYCLOAK_URL"
+REALM = "arena"
+CLIENT_ID = "arena-cli"
+# Each Arena with the Keycloak that signs its users in; any other needs --keycloak-url.
+KEYCLOAK_URLS = {"https://arena.agilerl.com": KEYCLOAK_URL}
 
 
-def validate_partner_credentials(
-    org_key: str | None, external_user_id: str | None
-) -> None:
-    """Raise if only one of organisation key and external user id is set."""
-    if bool(org_key) == bool(external_user_id):
-        return
-    msg = "Organisation key and external user id must be set together."
-    raise ArenaAuthError(
-        msg,
-        sdk_hint="Pass org_key and external_user_id together, or set ARENA_ORG_KEY and ARENA_EXTERNAL_USER_ID.",
-        cli_hint="Pass --org-key and --external-user-id, or set ARENA_ORG_KEY and ARENA_EXTERNAL_USER_ID.",
-    )
+def login_server(url: str) -> str:
+    """The Arena ``arena login`` signs in to, refusing plain HTTP beyond this machine.
 
-
-def oauth_token_claims(token: str | None) -> dict[str, Any] | None:
-    """Return the decoded (unverified) JWT payload, or ``None`` if *token* is not a JWT.
-
-    :param token: The token to decode.
-    :type token: str | None
-    :returns: The JWT payload, or ``None`` if not a decodable JWT.
-    :rtype: dict[str, Any] | None
+    :param url: ``--base-url``, else ``ARENA_BASE_URL``, else Arena's.
+    :return: The URL without a trailing slash.
+    :raises ArenaConfigError: For an ``http://`` server that isn't local, or another scheme.
     """
-    if not token or "." not in token:
-        return None
-    try:
-        _h, payload_b64, *_rest = token.split(".")
-        pad = "=" * (-len(payload_b64) % 4)
-        raw = base64.urlsafe_b64decode(payload_b64 + pad)
-        payload = json.loads(raw.decode("utf-8"))
-    except (
-        json.JSONDecodeError,
-        ValueError,
-        UnicodeDecodeError,
-        binascii.Error,
-    ):
-        return None
-    return payload if isinstance(payload, dict) else None
+    parts = urlsplit(url)
+    local = parts.scheme == "http" and parts.hostname in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }
+    if parts.scheme != "https" and not local:
+        msg = f"Sign in only over https (or http to this machine), not {url}."
+        raise ArenaConfigError(msg)
+    return url.rstrip("/")
 
 
-def oauth_access_token_expires_at(access_token: str | None) -> float | None:
-    """Return JWT ``exp`` claim as Unix timestamp, or ``None`` if not a decodable JWT.
+def keycloak_for(base_url: str, explicit: str | None) -> str:
+    """The Keycloak that signs users in to *base_url*.
 
-    :param access_token: The access token to decode.
-    :type access_token: str | None
-    :returns: The Unix timestamp of the JWT ``exp`` claim, or ``None`` if not a decodable JWT.
-    :rtype: float | None
+    :param base_url: The Arena signed in to.
+    :param explicit: ``--keycloak-url``, else ``ARENA_KEYCLOAK_URL``.
+    :return: Its URL.
+    :raises ArenaConfigError: When the server isn't one this CLI knows and none was given.
     """
-    claims = oauth_token_claims(access_token)
-    if claims is None or claims.get("exp") is None:
-        return None
-    try:
-        return float(claims["exp"])
-    except (TypeError, ValueError):
-        return None
+    if explicit:
+        return explicit
+    if base_url in KEYCLOAK_URLS:
+        return KEYCLOAK_URLS[base_url]
+    msg = f"Pass --keycloak-url (or set {KEYCLOAK_URL_ENV}) with the Keycloak that signs in to {base_url}."
+    raise ArenaConfigError(msg)
 
 
-def stored_issuer(credentials: dict[str, Any]) -> str | None:
-    """Return the Keycloak issuer a saved login belongs to, or ``None`` if unknown.
+class KeycloakLogin:
+    """The OAuth 2.0 device authorization flow against Arena's Keycloak."""
 
-    :param credentials: The saved credentials payload.
-    :type credentials: dict[str, Any]
-    :returns: The issuer URL (``<keycloak_url>/realms/<realm>``), or ``None``.
-    :rtype: str | None
-    """
-    issuer = credentials.get("issuer")
-    if isinstance(issuer, str):
-        return issuer
-    # Files saved before the issuer was recorded: fall back to the token's ``iss``.
-    claims = oauth_token_claims(credentials.get("access_token"))
-    iss = claims.get("iss") if claims else None
-    return iss if isinstance(iss, str) else None
+    def __init__(self, keycloak_url: str) -> None:
+        """Point at Arena's Keycloak realm.
 
-
-def load_credentials_payload(
-    credentials_path: Path | os.PathLike[str] | None = None,
-) -> dict[str, Any]:
-    """Load the raw JSON object from the credentials file (no token validation).
-
-    Used when merging OAuth tokens with other persisted keys.
-    Deployment bindings live in ``~/.arena/inference.json``.
-
-    :param credentials_path: The path to the credentials file.
-    :type credentials_path: Path | os.PathLike[str] | None
-    :returns: The raw JSON object from the credentials file.
-    :rtype: dict[str, Any]
-    """
-    path = (
-        Path(os.fspath(credentials_path)).expanduser().resolve()
-        if credentials_path is not None
-        else Path.home() / ".arena" / "credentials.json"
-    )
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError):
-        return {}
-
-
-def load_credentials(
-    credentials_path: str | os.PathLike[str] = "~/.arena/credentials.json",
-) -> dict[str, Any] | None:
-    """Read stored credentials from ``~/.arena/credentials.json``.
-
-    :param credentials_path: The path to the credentials file.
-    :type credentials_path: str | os.PathLike[str]
-    :returns: Token dictionary, or ``None`` if absent or malformed.
-    :rtype: dict[str, Any] | None
-    """
-    credentials_path = Path(os.fspath(credentials_path)).expanduser().resolve()
-    if not credentials_path.is_file():
-        return None
-    try:
-        data = json.loads(credentials_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or "access_token" not in data:
-            return None
-        return data
-    except (json.JSONDecodeError, OSError):
-        return None
-
-
-class ArenaOAuth2:
-    """Authentication for the Arena RLOps platform.
-
-    Handles authentication with Keycloak. Supports OAuth 2.0 Device Authorization Grant flow.
-    """
-
-    CREDENTIALS_DIR = Path.home() / ".arena"
-    CREDENTIALS_FILE = CREDENTIALS_DIR / "credentials.json"
-
-    KEYCLOAK_URL = "https://arena-auth.agilerl.com"
-    # Set by configure(keycloak_url=...), e.g. ``arena --keycloak-url``; beats ARENA_KEYCLOAK_URL.
-    _KEYCLOAK_URL_OVERRIDE: str | None = None
-    REALM = "arena"
-    CLIENT_ID = "arena-cli"
-
-    def __init__(self) -> None:
-        server_url = (
-            self._KEYCLOAK_URL_OVERRIDE
-            or os.environ.get("ARENA_KEYCLOAK_URL")
-            or self.KEYCLOAK_URL
-        )
-        self.issuer = f"{server_url.rstrip('/')}/realms/{self.REALM}"
+        :param keycloak_url: Keycloak's URL, from :func:`keycloak_for`.
+        """
         self.kc = KeycloakOpenID(
-            server_url=server_url,
-            realm_name=self.REALM,
-            client_id=self.CLIENT_ID,
+            server_url=keycloak_url, realm_name=REALM, client_id=CLIENT_ID
         )
 
-    @classmethod
-    def configure(
-        cls,
-        *,
-        keycloak_url: str | None = None,
-        realm: str | None = None,
-        client_id: str | None = None,
-        credentials_dir: Path | None = None,
-        credentials_file: Path | None = None,
-    ) -> type[ArenaOAuth2]:
-        """Configure the ArenaOAuth2 instance.
+    def device_login(self, timeout: int) -> dict[str, Any]:
+        """Open the browser and wait until the user approves the sign-in.
 
-        :param keycloak_url: The URL of the Keycloak server.
-        :param realm: The realm to use for authentication.
-        :param client_id: The client ID to use for authentication.
-        :param credentials_dir: The directory to store the credentials. Defaults to ``~/.arena``.
-        :param credentials_file: The file to store the credentials. Defaults to ``~/.arena/credentials.json``.
-        :returns: The configured ArenaOAuth2 instance.
-        """
-        if keycloak_url is not None:
-            cls.KEYCLOAK_URL = keycloak_url
-            cls._KEYCLOAK_URL_OVERRIDE = keycloak_url
-        if realm is not None:
-            cls.REALM = realm
-        if client_id is not None:
-            cls.CLIENT_ID = client_id
-        if credentials_dir is not None:
-            cls.CREDENTIALS_DIR = credentials_dir
-        if credentials_file is not None:
-            cls.CREDENTIALS_FILE = credentials_file
-        return cls
-
-    @classmethod
-    def _write_credentials(cls, data: dict[str, Any]) -> None:
-        """Persist credentials with owner-only file permissions.
-
-        :param data: The credentials to persist.
-        :returns: The credentials.
-        """
-        cls.CREDENTIALS_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(cls.CREDENTIALS_DIR, stat.S_IRWXU)
-        cls.CREDENTIALS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        os.chmod(cls.CREDENTIALS_FILE, stat.S_IRUSR | stat.S_IWUSR)
-
-    @staticmethod
-    def _extract_error(exc: KeycloakError) -> str:
-        """Pull the ``error`` field from a Keycloak error response body."""
-        try:
-            body = getattr(exc, "response_body", None)
-            if isinstance(body, bytes):
-                body = body.decode("utf-8", errors="replace")
-            if isinstance(body, str):
-                return json.loads(body).get("error", "")
-        except (json.JSONDecodeError, AttributeError):
-            pass
-
-        msg = str(exc)
-        for known in ("authorization_pending", "slow_down", "expired_token"):
-            if known in msg:
-                return known
-        return ""
-
-    def device_login(self, timeout: int = 300) -> dict[str, Any]:
-        """Run the OAuth 2.0 Device Authorization Grant flow.
-
-        Requests a device code from Keycloak, opens the verification URL in a browser,
-        then polls until the user authorizes or *timeout* seconds elapse.
-
-        :param timeout: Maximum seconds to wait for user authorization.
-        :returns: Token dict with ``access_token``, ``refresh_token``, etc.
-        :raises ArenaAuthError: If Keycloak rejects the request.
-        :raises ArenaTimeoutError: If the user does not authorize in time.
+        :param timeout: Seconds to wait for approval.
+        :return: Keycloak's token response.
+        :raises ArenaTimeoutError: If approval does not come in time.
+        :raises ArenaAuthError: If Keycloak refuses the sign-in.
         """
         try:
-            # Request a device code from Keycloak.
-            device_resp = self.kc.device(scope="openid profile email offline_access")
+            device = self.kc.device(scope="openid profile email")
         except KeycloakError as exc:
-            msg = f"Failed to initiate device authorization: {exc}"
+            msg = f"Could not start the browser sign-in: {exc}"
             raise ArenaAuthError(msg) from exc
-
-        # Extract the device code and verification URI from the response.
-        device_code = device_resp["device_code"]
-        verification_uri = device_resp.get(
-            "verification_uri_complete", device_resp.get("verification_uri", "")
+        url = device.get(
+            "verification_uri_complete", device.get("verification_uri", "")
         )
-        interval = device_resp.get("interval", 5)
-
-        logger.info("Opening browser for authentication... %s", verification_uri)
-        if not webbrowser.open(verification_uri):
-            logger.warning(
-                "Could not open browser automatically. Please visit the URL above."
-            )
-
+        interval = device.get("interval", 5)
+        print(f"Approve the sign-in in your browser: {url}", file=sys.stderr)
+        # The URL is printed, so with no browser the user approves on any device.
+        with suppress(webbrowser.Error):
+            webbrowser.open(url)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             time.sleep(interval)
             try:
-                tokens = self.kc.token(
+                return self.kc.token(
                     grant_type="urn:ietf:params:oauth:grant-type:device_code",
-                    device_code=device_code,
+                    device_code=device["device_code"],
                 )
-                merged = load_credentials_payload(self.CREDENTIALS_FILE)
-                merged.update(tokens)
-                merged["issuer"] = self.issuer
-                ArenaOAuth2._write_credentials(merged)
-                return tokens
             except KeycloakError as exc:
-                error = ArenaOAuth2._extract_error(exc)
+                error = keycloak_error(exc)
                 if error == "authorization_pending":
                     continue
                 if error == "slow_down":
                     interval += 5
                     continue
                 if error == "expired_token":
-                    msg = "Device code expired before authorization was completed."
+                    msg = "The sign-in expired before it was approved."
                     raise ArenaTimeoutError(msg) from exc
-                msg = f"Device authorization failed: {exc}"
+                msg = f"The sign-in failed: {exc}"
                 raise ArenaAuthError(msg) from exc
-
-        msg = f"Authentication timed out after {timeout}s. No authorization received."
+        msg = f"The sign-in was not approved within {timeout}s."
         raise ArenaTimeoutError(msg)
 
-    def refresh_access_token(self, refresh_token: str) -> dict[str, Any]:
-        """Obtain a fresh access token using a refresh token.
+    def end_session(self, refresh_token: str) -> None:
+        """End the browser session once the command is done with it.
 
-        Persists the updated token set to ``~/.arena/credentials.json``.
-
-        :param refresh_token: The stored refresh token.
-        :returns: Updated token dict.
-        :raises ArenaAuthError: If the refresh is rejected (session expired).
+        :param refresh_token: The session's refresh token.
         """
         try:
-            tokens = self.kc.refresh_token(refresh_token)
-        except KeycloakError as exc:
-            msg = "Token refresh failed — your session may have expired."
-            raise ArenaAuthError(
-                msg,
-                sdk_hint="Please run client.login() again.",
-                cli_hint="Please run 'arena login' to re-authenticate.",
-            ) from exc
-
-        creds = load_credentials_payload(self.CREDENTIALS_FILE)
-        creds.update(tokens)
-        ArenaOAuth2._write_credentials(creds)
-        return tokens
-
-    def end_session(self, refresh_token: str, issuer: str | None = None) -> None:
-        """End a Keycloak session, on the Keycloak that issued it.
-
-        :param refresh_token: The refresh token of the session to end.
-        :param issuer: The session's issuer; ``None`` means this client's Keycloak.
-        """
-        kc = self.kc
-        if issuer is not None and issuer.rstrip("/") != self.issuer:
-            server_url, sep, realm = issuer.rstrip("/").rpartition("/realms/")
-            if sep:
-                kc = KeycloakOpenID(
-                    server_url=server_url, realm_name=realm, client_id=self.CLIENT_ID
-                )
-        try:
-            kc.logout(refresh_token)
+            self.kc.logout(refresh_token)
         except KeycloakError:
-            # A dead or unreachable session must not block signing in or out.
-            logger.warning(
-                "Could not end the previous Arena session at %s; it expires on its own.",
-                issuer or self.issuer,
-            )
+            # The command is done; the session expires on its own.
+            logger.warning("Could not end the sign-in session; it expires on its own.")
 
-    def revoke(self, refresh_token: str, issuer: str | None = None) -> None:
-        """Revoke a Keycloak session and delete stored credentials.
 
-        :param refresh_token: The refresh token to revoke.
-        :param issuer: The session's issuer; ``None`` means this client's Keycloak.
-        """
-        self.end_session(refresh_token, issuer)
+@contextmanager
+def browser_sign_in(
+    base_url: str, keycloak_url: str | None, timeout: int = 300
+) -> Iterator[str]:
+    """Sign in to *base_url* through the browser for one command, then end the session.
 
-        try:
-            self.CREDENTIALS_FILE.unlink(missing_ok=True)
-        except OSError:
-            pass
+    :param base_url: The Arena signed in to, from :func:`login_server`.
+    :param keycloak_url: ``--keycloak-url``; else ``ARENA_KEYCLOAK_URL``, else the one :func:`keycloak_for` knows.
+    :param timeout: Seconds to wait for approval.
+    :return: The Keycloak access token, to send as the bearer.
+    :raises ArenaAuthError: When Arena refuses the token (401): the Keycloak isn't this Arena's, or the token expired.
+    """
+    url = keycloak_for(base_url, keycloak_url or os.environ.get(KEYCLOAK_URL_ENV))
+    keycloak = KeycloakLogin(url)
+    tokens = keycloak.device_login(timeout)
+    refused = (
+        f"{base_url} refused the sign-in from {url}. If that isn't this server's "
+        "Keycloak, pass the --keycloak-url that is; otherwise the sign-in expired, so run the command again."
+    )
+    try:
+        with refused_bearer(refused):
+            yield tokens["access_token"]
+    finally:
+        if tokens.get("refresh_token"):
+            keycloak.end_session(tokens["refresh_token"])
+
+
+@contextmanager
+def refused_bearer(message: str) -> Iterator[None]:
+    """Turn Arena's 401 for the bearer sent in the block into an :class:`ArenaAuthError`; other refusals pass through.
+
+    :param message: What to tell the user: which bearer was refused and how to fix it.
+    :raises ArenaAuthError: When Arena refuses the bearer (401).
+    """
+    try:
+        yield
+    except ArenaAPIError as exc:
+        if exc.status_code != HTTPStatus.UNAUTHORIZED:
+            raise
+        raise ArenaAuthError(message) from exc
+
+
+def keycloak_error(exc: KeycloakError) -> str:
+    """The ``error`` field of a Keycloak error response.
+
+    :param exc: Keycloak's error.
+    :return: The OAuth error code, or ``""``.
+    """
+    body = exc.response_body
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(body) if isinstance(body, str) else None
+    except ValueError:
+        return ""
+    return parsed.get("error", "") if isinstance(parsed, dict) else ""

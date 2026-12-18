@@ -31,7 +31,6 @@ RESOURCE_ADDRESSES = re.compile(r'resource\s+"([^"]+)"\s+"([^"]+)"')
 VARIABLE_BLOCK = re.compile(r'variable\s+"([^"]+)"\s*\{', re.MULTILINE)
 VARIABLE_DEFAULT = re.compile(r"^\s*default\s*=", re.MULTILINE)
 PIN_FILE = "module.json"
-BUNDLED_MODULE_VERSION = "1.0.0"
 # Files the CLI writes. They are not part of a published module.
 MODULE_FILE_SKIP = frozenset({"manifest.json", "provider.tf"})
 CATALOG_TIMEOUT_SECONDS = 60
@@ -96,6 +95,7 @@ AWS_V1 = OrchestrationContract(
     retain_on_destroy=(
         "aws_s3_bucket.arena_data",
         "aws_s3_bucket_public_access_block.arena_data",
+        "aws_s3_bucket_lifecycle_configuration.arena_data",
         "aws_iam_user.storage",
         "aws_iam_access_key.storage",
         "aws_iam_user_policy.storage",
@@ -165,8 +165,54 @@ NEBIUS_V1 = OrchestrationContract(
         "nebius_iam_v2_project.storage",
     ),
 )
-CONTRACTS = {"aws.v1": AWS_V1, "nebius.v1": NEBIUS_V1}
-MODULE_NAMES = {"aws": "arena-cluster-aws", "nebius": "arena-cluster-nebius"}
+GCP_STORAGE_RESOURCES = (
+    "google_storage_bucket.arena_data",
+    "google_service_account.storage",
+    "google_storage_bucket_iam_member.storage",
+    "google_storage_hmac_key.storage",
+)
+GCP_V2 = OrchestrationContract(
+    name="gcp.v2",
+    provider="gcp",
+    variables=frozenset(
+        {
+            "cluster_name",
+            "name_prefix",
+            "project_id",
+            "region",
+            "regions",
+            "machine_type",
+            "host_min_node_count",
+            "host_max_node_count",
+            "storage_bucket_name",
+        }
+    ),
+    required_outputs=frozenset(
+        {
+            "cluster_name",
+            "context",
+            "region",
+            "project_id",
+            "storage_access_key_id",
+            "storage_secret_access_key",
+            "job_network",
+        }
+    ),
+    required_resources=(
+        "google_container_cluster.arena",
+        "google_container_node_pool.system",
+        *GCP_STORAGE_RESOURCES,
+    ),
+    pre_apply_targets=(),
+    retain_on_destroy=GCP_STORAGE_RESOURCES,
+    always_destroy_excluded=(),
+)
+CONTRACTS = {"aws.v1": AWS_V1, "nebius.v1": NEBIUS_V1, "gcp.v2": GCP_V2}
+MODULE_NAMES = {
+    "aws": "arena-cluster-aws",
+    "nebius": "arena-cluster-nebius",
+    "gcp": "arena-cluster-gcp",
+}
 
 
 @dataclass(frozen=True)
@@ -195,6 +241,22 @@ class ModuleManifest:
 
 
 @dataclass(frozen=True)
+class ModuleFloor:
+    """The oldest module release a command accepts, and the release it upgrades to."""
+
+    minimum: str
+    upgrade_to: str
+
+    def allows(self, version: str | None) -> bool:
+        """Whether release *version* is at or past the floor.
+
+        :param version: The release, or ``None`` for the newest available.
+        :return: ``True`` when it is.
+        """
+        return version is None or Version(version) >= Version(self.minimum)
+
+
+@dataclass(frozen=True)
 class ModulePin:
     """The module release installed for one cluster."""
 
@@ -204,15 +266,6 @@ class ModulePin:
     orchestration: str
     files: tuple[str, ...]
     previous_version: str | None = None
-
-    def public_record(self) -> dict[str, str]:
-        """Return the pin stored on the Arena cluster record."""
-        return {
-            "name": self.name,
-            "version": self.version,
-            "digest": self.digest,
-            "orchestration": self.orchestration,
-        }
 
 
 @dataclass(frozen=True)
@@ -362,19 +415,57 @@ def write_module_pin(state_dir: Path, pin: ModulePin) -> Path:
     if pin.previous_version is not None:
         body["previous_version"] = pin.previous_version
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
+    # Write beside it and rename, so an interrupt never leaves half a pin.
+    staged = path.with_name(f"{path.name}.tmp")
+    staged.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
+    staged.replace(path)
     return path
 
 
+@dataclass(frozen=True)
+class SavedModule:
+    """A cluster's module pin and the module files it lists, kept to put back."""
+
+    state_dir: Path
+    pin: ModulePin
+    files: dict[str, bytes]
+
+    def restore(self) -> None:
+        """Put the saved module back where it was, removing files another release added."""
+        current = _required_module_pin(self.state_dir)
+        # The pin first: an interrupted restore then leaves the old release pinned.
+        write_module_pin(self.state_dir, self.pin)
+        _drop_files(self.state_dir, current.files, keep=self.pin.files)
+        for name, body in self.files.items():
+            (self.state_dir / name).write_bytes(body)
+
+
+def save_module(state_dir: Path) -> SavedModule:
+    """Read the module a cluster is pinned to, so a refused upgrade can put it back.
+
+    :param state_dir: The cluster's Terraform work directory.
+    :return: The pin and its files.
+    """
+    pin = _required_module_pin(state_dir)
+    return SavedModule(
+        state_dir, pin, {name: (state_dir / name).read_bytes() for name in pin.files}
+    )
+
+
 def selected_module_version(
-    state_dir: Path,
+    pin: ModulePin | None,
     spec_version: str | None,
     flag_version: str | None,
+    floor: ModuleFloor | None = None,
 ) -> str | None:
-    """Choose the module version. A pin wins unless ``--module-version`` upgrades it."""
+    """Choose the module version. A pin wins unless ``--module-version`` upgrades it.
+
+    When the spec pins no version, a pin older than ``floor.minimum`` is
+    upgraded to ``floor.upgrade_to``. A spec pin is the user's choice and stays.
+    *pin* is the cluster's local pin (:func:`read_module_pin`), if it has one.
+    """
     if flag_version is not None and MODULE_VERSION_RE.fullmatch(flag_version) is None:
         _fail(f"Module version {flag_version!r} is not MAJOR.MINOR.PATCH.")
-    pin = read_module_pin(state_dir)
     if flag_version is not None:
         return flag_version
     if pin is not None and spec_version is not None and pin.version != spec_version:
@@ -383,9 +474,16 @@ def selected_module_version(
             f"Spec module_version is {spec_version}. "
             "Pass --module-version to upgrade."
         )
-    if pin is not None:
-        return pin.version
-    return spec_version
+    version = spec_version if pin is None else pin.version
+    if floor is None or floor.allows(version):
+        return version
+    if spec_version is not None:
+        click.echo(
+            f"The cluster spec pins module {spec_version}, older than "
+            f"{floor.minimum}. It keeps the spec's release."
+        )
+        return version
+    return floor.upgrade_to
 
 
 def check_module(module_dir: Path, manifest: ModuleManifest) -> None:
@@ -657,14 +755,24 @@ def _copy_module_files(
     previous: ModulePin | None,
 ) -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
-    incoming = set(names)
     if previous is not None:
-        for name in previous.files:
-            if name not in incoming:
-                (work_dir / name).unlink(missing_ok=True)
+        _drop_files(work_dir, previous.files, keep=names)
     for name in names:
         target = work_dir / name
         shutil.copyfile(source / name, target)
+
+
+def _required_module_pin(state_dir: Path) -> ModulePin:
+    pin = read_module_pin(state_dir)
+    if pin is None:
+        _fail(f"Cluster module pin {pin_path(state_dir)} is missing.")
+    return pin
+
+
+def _drop_files(work_dir: Path, names: tuple[str, ...], keep: tuple[str, ...]) -> None:
+    """Delete the module files in *names* that are not in *keep*."""
+    for name in set(names) - set(keep):
+        (work_dir / name).unlink(missing_ok=True)
 
 
 def _previous_version(previous: ModulePin | None, version: str) -> str | None:

@@ -9,13 +9,13 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import click
 
-from agilerl.byoc.cluster_register import ClusterResourceClass
 from agilerl.byoc.provisioning.gateway_api import configure_gateway_api
 from agilerl.byoc.provisioning.inference import (
     DEFAULT_INFERENCE_TLS_SECRET_NAME,
@@ -23,32 +23,33 @@ from agilerl.byoc.provisioning.inference import (
     resolve_inference_hostname_template,
 )
 from agilerl.byoc.provisioning.providers.base import (
+    AdoptResources,
+    BeforeDestroy,
     CreatedProjectsQuery,
-    DeleteGateway,
     DestroyDeferred,
     DestroyExclusions,
     EnsureGateway,
     InstallCni,
+    refuse_destroy_while_job_vms,
 )
 from agilerl.byoc.provisioning.providers.nebius.ephemeral import (
     delete_ephemeral_regions,
     ensure_ephemeral_regions,
+    ensure_provisioner_credentials,
+    job_instances,
 )
 from agilerl.byoc.provisioning.providers.nebius.kubeconfig import (
     build_nebius_kubeconfig_argv,
     resolve_kubeconfig_executable,
 )
 from agilerl.byoc.provisioning.providers.nebius.spec import (
-    needs_stored_config,
-    recover_stored_config,
-    registration_payload,
-    resource_classes,
     service_account_credentials,
-    spec_from_stored_row,
 )
 from agilerl.byoc.provisioning.providers.nebius.terraform import (
+    TerraformStateCredentials,
+    bucket_exists,
     credentials_path,
-    delete_cluster_terraform_state,
+    delete_bucket,
     delete_nebius_project,
     delete_project_compute_disks,
     delete_project_storage_buckets,
@@ -57,10 +58,13 @@ from agilerl.byoc.provisioning.providers.nebius.terraform import (
     ensure_terraform_state_bucket,
     experiment_storage_import_ids,
     fetch_terraform_state_credentials,
+    find_storage_project_id,
+    find_tenant_project_id,
     nebius_project_exists,
     nebius_project_name,
     nebius_region_from_endpoint,
     read_terraform_state_credentials,
+    require_region_quotas,
     terraform_state_bucket_exists,
     write_terraform_state_credentials,
 )
@@ -73,13 +77,13 @@ from agilerl.byoc.provisioning.terraform import (
     absolute_path,
     configured_backend_type,
     terraform_address_matches,
+    worker_node_group_ids,
 )
 
 NEBIUS_SA_AUTH_ENV_VARS = (
     "AUTHKEY_PRIVATE_PATH",
     "AUTHKEY_PUBLIC_ID",
 )
-NEBIUS_PROVIDER_ENV_VARS = (*NEBIUS_SA_AUTH_ENV_VARS, "SA_ID")
 NEBIUS_PROVIDER_SERVICE_ACCOUNT = """\
 provider "nebius" {
   service_account = {
@@ -98,10 +102,11 @@ provider "nebius" {
 NEBIUS_COMPUTE_PROJECT_RESOURCE = "nebius_iam_v2_project.arena"
 NEBIUS_STORAGE_PROJECT_RESOURCE = "nebius_iam_v2_project.storage"
 NEBIUS_MK8S_CLUSTER_RESOURCE = "nebius_mk8s_v1_cluster.arena"
+NEBIUS_DATA_BUCKET_RESOURCE = "nebius_storage_v1_bucket.arena_data"
 
 # Experiment data, metrics, and checkpoints live in these resources.
 NEBIUS_OBJECT_STORAGE_RESOURCES = (
-    "nebius_storage_v1_bucket.arena_data",
+    NEBIUS_DATA_BUCKET_RESOURCE,
     "nebius_iam_v2_access_key.storage",
     "nebius_iam_v1_group_membership.storage_editor",
     "nebius_iam_v1_group.storage_editors",
@@ -122,9 +127,7 @@ def resolve_nebius_service_account_id(spec: ClusterSpec) -> ClusterSpec:
     sa_id = nebius_service_account_id()
     if not sa_id:
         return spec
-    return spec.model_copy(
-        update={"nebius": cloud.model_copy(update={"service_account_id": sa_id})}
-    )
+    return replace(spec, nebius=replace(cloud, service_account_id=sa_id))
 
 
 def write_nebius_provider_config(work_dir: Path) -> None:
@@ -140,6 +143,15 @@ def write_nebius_provider_config(work_dir: Path) -> None:
 
 def validate_nebius_spec(spec: ClusterSpec) -> None:
     """Validate inputs required by the packaged Nebius module."""
+    if spec.values.customer_job_vms and (
+        spec.nebius_cloud().service_account_id or nebius_service_account_id()
+    ):
+        msg = (
+            "Per-job VMs run as the service account and key Terraform makes for "
+            "the cluster. Unset SA_ID and nebius.service_account_id, sign in with "
+            "the Nebius CLI, and run again."
+        )
+        raise click.ClickException(msg)
     if nebius_service_account_id():
         missing = [
             name
@@ -195,6 +207,40 @@ def terraform_project_id(value: object, name: str) -> str:
     return value.strip()
 
 
+def _with_storage_project(spec: ClusterSpec) -> ClusterSpec | None:
+    """*spec* naming its storage project, or ``None`` when there is none.
+
+    Arena's spec never names the projects provisioning makes, so a folder
+    that has not run for this cluster (``destroy`` from anywhere) finds the
+    ``{cluster}-storage`` project by name.
+    """
+    project_id = find_storage_project_id(spec)
+    if project_id is None:
+        return None
+    return replace(
+        spec, nebius=replace(spec.nebius_cloud(), storage_project_id=project_id)
+    )
+
+
+def _earlier_state_credentials(
+    spec: ClusterSpec,
+    state_dir: Path,
+    credentials: TerraformStateCredentials | None,
+) -> TerraformStateCredentials | None:
+    """Keys to the state bucket an earlier run made, or ``None`` when there is none.
+
+    Keys this folder lacks are read back from Nebius, so a fresh folder opens
+    the state instead of making the projects again.
+    """
+    located = _with_storage_project(spec)
+    if located is None or not terraform_state_bucket_exists(located):
+        return None
+    if credentials is None:
+        credentials = fetch_terraform_state_credentials(located)
+        write_terraform_state_credentials(state_dir, credentials)
+    return credentials
+
+
 def _bootstrap_nebius_projects(
     spec: ClusterSpec,
     runner: TerraformRunner,
@@ -208,17 +254,16 @@ def _bootstrap_nebius_projects(
     if not bootstrap_targets:
         return spec, False
     credentials = read_terraform_state_credentials(state_dir)
-    if credentials is not None:
-        runner.extra_env.update(credentials.environ())
     # Project ids may be omitted while this directory is already on the S3 backend.
-    remote_initialized = (
+    opened_remote = (
         credentials is not None and configured_backend_type(work_dir) == "s3"
     )
-    opened_remote = remote_initialized or (
-        credentials is not None
-        and spec.nebius_cloud().storage_project_id is not None
-        and terraform_state_bucket_exists(spec)
-    )
+    if not opened_remote:
+        earlier = _earlier_state_credentials(spec, state_dir, credentials)
+        opened_remote = earlier is not None
+        credentials = earlier or credentials
+    if credentials is not None:
+        runner.extra_env.update(credentials.environ())
     if opened_remote:
         if spec.nebius_cloud().storage_project_id is not None:
             runner.extra_env.update(
@@ -241,39 +286,35 @@ def _bootstrap_nebius_projects(
         if missing_targets:
             runner.apply_targets(work_dir, missing_targets)
     else:
+        if not create_state_bucket and prompt is None:
+            # destroy and status only read what create made; they never make it.
+            project = spec.nebius_cloud().storage_project_id or f"{spec.name}-storage"
+            msg = (
+                f"Cluster {spec.name!r} has no Terraform state in Nebius: no state "
+                f"bucket {spec.terraform_state.bucket!r} in project {project!r}. It "
+                "was never created, or is already destroyed."
+            )
+            raise click.ClickException(msg)
+        # Nothing exists yet, so a short quota stops here with nothing to
+        # clean up.
+        require_region_quotas(spec)
         runner.initialize_without_backend(work_dir)
         runner.apply_targets(work_dir, bootstrap_targets)
-    spec = spec.model_copy(
-        update={
-            "nebius": spec.nebius_cloud().model_copy(
-                update={
-                    "project_id": terraform_project_id(
-                        runner.terraform_output(work_dir, "project_id"),
-                        "project_id",
-                    ),
-                    "storage_project_id": terraform_project_id(
-                        runner.terraform_output(work_dir, "storage_project_id"),
-                        "storage_project_id",
-                    ),
-                }
-            )
-        }
+    spec = replace(
+        spec,
+        nebius=replace(
+            spec.nebius_cloud(),
+            project_id=terraform_project_id(
+                runner.terraform_output(work_dir, "project_id"),
+                "project_id",
+            ),
+            storage_project_id=terraform_project_id(
+                runner.terraform_output(work_dir, "storage_project_id"),
+                "storage_project_id",
+            ),
+        ),
     )
     return spec, opened_remote
-
-
-def _worker_node_group_ids(value: object) -> dict[str, str]:
-    """Return a name-to-id map of worker node groups."""
-    if not isinstance(value, dict) or not value:
-        return {}
-    ids: dict[str, str] = {}
-    for name, group_id in value.items():
-        if not isinstance(name, str) or not name.strip():
-            return {}
-        if not isinstance(group_id, str) or not group_id.strip():
-            return {}
-        ids[name] = group_id
-    return ids
 
 
 def _optional_string(value: object) -> str | None:
@@ -327,43 +368,13 @@ class NebiusProvider:
     name = "nebius"
     display_name = "Nebius"
     terraform_module = "nebius"
+    edge_module_version = "1.3.0"
     cluster_address = NEBIUS_MK8S_CLUSTER_RESOURCE
     provisioned_addresses = (NEBIUS_MK8S_CLUSTER_RESOURCE,)
 
     def validate(self, spec: ClusterSpec) -> None:
         """Reject a spec this provider cannot apply."""
         validate_nebius_spec(spec)
-
-    def needs_stored_config(self, spec: ClusterSpec) -> bool:
-        """Return whether Arena may still hold ids the spec omitted."""
-        return needs_stored_config(spec)
-
-    def recover(self, spec: ClusterSpec, stored: dict[str, object]) -> ClusterSpec:
-        """Fill omitted ids from the config Arena stored for this cluster."""
-        return recover_stored_config(spec, stored)
-
-    def registration_payload(
-        self,
-        spec: ClusterSpec,
-        project_id: str | None = None,
-        storage_project_id: str | None = None,
-    ) -> dict[str, object]:
-        """Return the ``byocProvider`` body sent when registering the cluster."""
-        return registration_payload(
-            spec,
-            project_id=project_id,
-            storage_project_id=storage_project_id,
-        )
-
-    def resource_classes(
-        self, spec: ClusterSpec, worker_node_group_ids: dict[str, str]
-    ) -> list[ClusterResourceClass]:
-        """Build GPU resource classes for provisioned Nebius worker groups."""
-        return resource_classes(spec, worker_node_group_ids=worker_node_group_ids)
-
-    def spec_from_stored_row(self, row: dict[str, object]) -> ClusterSpec:
-        """Rebuild a Nebius cluster spec from an Arena byoc cluster record."""
-        return spec_from_stored_row(row)
 
     def prepare(
         self,
@@ -413,14 +424,11 @@ class NebiusProvider:
         state_dir: Path,
     ) -> Path | None:
         """Initialize remote Terraform state, or ``None`` when nothing was provisioned."""
-        credentials = read_terraform_state_credentials(state_dir)
+        credentials = read_terraform_state_credentials(
+            state_dir
+        ) or _earlier_state_credentials(spec, state_dir, None)
         if credentials is None:
-            if spec.nebius_cloud().storage_project_id is None:
-                return None
-            if not terraform_state_bucket_exists(spec):
-                return None
-            credentials = fetch_terraform_state_credentials(spec)
-            write_terraform_state_credentials(state_dir, credentials)
+            return None
         runner.extra_env.update(credentials.environ())
         work_dir = runner.prepare(
             spec, module_name=self.terraform_module, state_dir=state_dir
@@ -470,18 +478,13 @@ class NebiusProvider:
             "cluster_id",
             "storage_access_key_id",
             "storage_secret_access_key",
-            "worker_node_group_ids",
         )
         missing = [name for name in required if not values.get(name)]
         if missing:
             msg = f"Terraform outputs missing required values: {', '.join(missing)}."
             raise click.ClickException(msg)
-        worker_ids = _worker_node_group_ids(values.get("worker_node_group_ids"))
-        if not worker_ids:
-            msg = (
-                "Terraform output worker_node_group_ids must be a non-empty string map."
-            )
-            raise click.ClickException(msg)
+        # Empty for a cluster whose GPU work runs on per-job VMs.
+        worker_ids = worker_node_group_ids(values.get("worker_node_group_ids"))
         kubeconfig_path = absolute_path(output_dir) / "kubeconfig"
         kubeconfig_path.parent.mkdir(parents=True, exist_ok=True)
         cluster_id = values["cluster_id"]
@@ -518,6 +521,15 @@ class NebiusProvider:
         """Nebius nodes join with the cluster CNI already running."""
         query.spec.nebius_cloud()
 
+    def cni_behind(self, cilium: Mapping[str, Any] | None) -> bool:
+        """Nebius runs and upgrades its managed Cilium."""
+        return False
+
+    def upgrade_cni(
+        self, spec: ClusterSpec, work_dir: Path, confirm: Callable[[str], None]
+    ) -> None:
+        """Nebius runs and upgrades its managed Cilium."""
+
     def post_apply(self, spec: ClusterSpec, outputs: ClusterOutputs) -> ClusterOutputs:
         """Install storage credentials, the GPU RuntimeClass, and Gateway API."""
         arena = spec.arena
@@ -552,6 +564,8 @@ class NebiusProvider:
         if parent_refs is not None:
             outputs = replace(outputs, gateway_api_parent_refs=parent_refs)
         ensure_ephemeral_regions(spec)
+        if spec.values.customer_job_vms:
+            ensure_provisioner_credentials(outputs)
         return outputs
 
     def ensure_gateway(self, query: EnsureGateway) -> list[dict[str, str]] | None:
@@ -568,28 +582,9 @@ class NebiusProvider:
             tls_secret_name=arena.inference.tls_secret_name,
         )
 
-    def import_ids(self, spec: ClusterSpec) -> dict[str, str]:
+    def import_ids(self, query: AdoptResources) -> dict[str, str]:
         """Return existing experiment-storage resources Terraform should adopt."""
-        return experiment_storage_import_ids(spec)
-
-    def assert_can_delete_storage_project(
-        self,
-        spec: ClusterSpec,
-        delete_storage_project: bool,
-        created_storage_project: bool = False,
-    ) -> None:
-        """Reject deletion of a storage project this cluster did not create."""
-        if not delete_storage_project or created_storage_project:
-            return
-        storage_project_id = spec.nebius_cloud().storage_project_id
-        if storage_project_id is None:
-            return
-        msg = (
-            "--delete-storage-project only deletes a Nebius project that "
-            "provisioning created. Remove nebius.storage_project_id from the "
-            f"spec, or delete project {storage_project_id!r} in Nebius."
-        )
-        raise click.ClickException(msg)
+        return experiment_storage_import_ids(query.spec)
 
     def created_projects(self, query: CreatedProjectsQuery) -> tuple[bool, bool]:
         """Return whether this cluster created the compute and storage projects."""
@@ -615,69 +610,127 @@ class NebiusProvider:
             )
         return (created_compute, created_storage)
 
-    def delete_gateway(self, query: DeleteGateway) -> None:
-        """The Gateway is deleted with the Kubernetes cluster."""
-        query.spec.nebius_cloud()
+    def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
+        """Refuse while the provisioner's job VMs remain in the cluster's region projects."""
+        spec.nebius_cloud()
+        if spec.values.customer_job_vms:
+            refuse_destroy_while_job_vms(
+                job_instances(spec), "the cluster's region projects"
+            )
+
+    def before_destroy(self, query: BeforeDestroy) -> None:
+        """Refuse while job VMs remain. The Gateway goes with the Kubernetes cluster."""
+        self.refuse_while_job_vms(query.spec)
 
     def destroy_exclusions(self, query: DestroyExclusions) -> tuple[str, ...]:
-        """Return Terraform addresses ``destroy`` must leave in place."""
-        exclude = () if query.delete_storage else NEBIUS_OBJECT_STORAGE_RESOURCES
+        """Leave the storage to :meth:`destroy_deferred` and the projects to ``finish_destroy``."""
         return (
-            *exclude,
+            *NEBIUS_OBJECT_STORAGE_RESOURCES,
             NEBIUS_COMPUTE_PROJECT_RESOURCE,
             NEBIUS_STORAGE_PROJECT_RESOURCE,
         )
 
     def destroy_deferred(self, query: DestroyDeferred) -> None:
-        """Cluster resources are destroyed in the first Terraform pass."""
+        """With the storage, delete the data bucket and its IAM once the cluster is gone.
+
+        Terraform can't delete a bucket that holds objects, so the Nebius CLI
+        deletes it, objects and all, and Terraform forgets it once Nebius
+        answers that it is gone.
+        """
         query.spec.nebius_cloud()
+        if not query.delete_storage:
+            return
+        state = query.runner.state_attributes(query.work_dir)
+        bucket = state.get(NEBIUS_DATA_BUCKET_RESOURCE)
+        if bucket is not None:
+            delete_bucket(bucket["id"], query.spec.arena.storage.bucket)
+            query.runner.state_rm(query.work_dir, NEBIUS_DATA_BUCKET_RESOURCE)
+        query.runner.destroy(query.work_dir, only=NEBIUS_OBJECT_STORAGE_RESOURCES)
+
+    def gpu_quota_regions(self, spec: ClusterSpec) -> list[str]:
+        """Return none: the provisioner makes a region's network when a job first lands there."""
+        return []
 
     def remote_state_available(self, spec: ClusterSpec) -> bool:
-        """Return whether the Terraform state bucket still exists."""
-        if spec.nebius_cloud().storage_project_id is None:
-            return True
-        return terraform_state_bucket_exists(spec)
+        """Return whether the storage project and its Terraform state bucket still exist."""
+        located = _with_storage_project(spec)
+        return located is not None and terraform_state_bucket_exists(located)
+
+    def data_bucket_exists(self, spec: ClusterSpec) -> bool:
+        """Return whether the data bucket still exists; it goes with its storage project."""
+        located = _with_storage_project(spec)
+        return located is not None and bucket_exists(
+            located, located.arena.storage.bucket, "data"
+        )
 
     def finish_destroy(
         self,
         spec: ClusterSpec,
         delete_compute_project: bool,
         delete_storage_project: bool,
-        delete_all: bool,
+        delete_storage: bool,
         state_dir: Path,
     ) -> None:
-        """Delete projects and cluster IAM. The state bucket goes last."""
+        """Delete the projects and the jobs' region projects; with the storage, the state too.
+
+        Without Terraform state the spec may name no project, so each is looked
+        up by name; one that is gone is already deleted. A project Nebius keeps
+        for its default public IP pool is named at the end, after everything
+        else is deleted.
+        """
         cloud = spec.nebius_cloud()
+        kept: list[str | None] = []
         if delete_compute_project:
-            project_id = cloud.project_id
-            if project_id is None:
-                msg = "Terraform did not return the Nebius project_id."
-                raise click.ClickException(msg)
-            if nebius_project_exists(project_id):
+            project_id = cloud.project_id or find_tenant_project_id(
+                cloud.tenant_id, spec.name
+            )
+            if project_id is not None and nebius_project_exists(project_id):
                 # CSI disks are not Terraform resources, so cluster destroy leaves them.
                 delete_project_compute_disks(project_id)
-                delete_nebius_project(project_id)
-        if delete_all:
-            delete_tfstate_iam(spec)
-            delete_ephemeral_regions(spec)
-        if delete_storage_project or delete_all:
-            delete_terraform_state_bucket(spec)
+                kept.append(delete_nebius_project(project_id))
+        kept.extend(delete_ephemeral_regions(spec))
+        if delete_storage:
+            located = _with_storage_project(spec)
+            if located is not None:
+                delete_tfstate_iam(located)
+                delete_terraform_state_bucket(located)
             path = credentials_path(state_dir)
             if path.is_file():
                 path.unlink()
-        # The storage project contains the state bucket, so it follows the bucket.
-        if delete_storage_project:
-            storage_project_id = cloud.storage_project_id
-            if storage_project_id is None:
-                msg = "Terraform did not return the Nebius storage_project_id."
-                raise click.ClickException(msg)
-            if nebius_project_exists(storage_project_id):
+            # The storage project contains the state bucket, so it follows the bucket.
+            storage_project_id = (
+                located.nebius_cloud().storage_project_id if located else None
+            )
+            if (
+                delete_storage_project
+                and storage_project_id is not None
+                and nebius_project_exists(storage_project_id)
+            ):
                 delete_project_storage_buckets(storage_project_id)
-                delete_nebius_project(storage_project_id)
+                kept.append(delete_nebius_project(storage_project_id))
+        echo_kept_projects([note for note in kept if note is not None], delete_storage)
 
-    def delete_terraform_state(self, spec: ClusterSpec, state_dir: Path) -> None:
-        """Delete this cluster's Terraform state object. The state bucket is kept."""
-        delete_cluster_terraform_state(spec, state_dir=state_dir)
+
+def echo_kept_projects(kept: list[str], delete_storage: bool) -> None:
+    """Name the projects Nebius keeps for their default public IP pool, and what to do.
+
+    :param kept: One line per kept project, naming its pools.
+    :param delete_storage: This destroy deleted the storage, so a re-run needs
+        --delete-storage to find the projects again; otherwise the state still
+        holds them.
+    """
+    if not kept:
+        return
+    for note in kept:
+        click.echo(f"{note}.")
+    again = " with --delete-storage" if delete_storage else ""
+    click.echo(
+        "Nebius makes a project's default public IP pool with its first network "
+        "and keeps it after the network goes. No tenant may delete the pool, and "
+        "Nebius won't delete a project that holds one. The pool costs nothing. "
+        f"Ask Nebius support to delete it, then run this destroy again{again} "
+        "to delete the project."
+    )
 
 
 NEBIUS = NebiusProvider()
