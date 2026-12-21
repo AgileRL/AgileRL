@@ -288,7 +288,7 @@
         }
       ],
       "default": null,
-      "description": "Trainer settings: checkpoint_export only."
+      "description": "Trainer settings: checkpoint_export and reasoning_effort."
     }
   },
   "required": [
