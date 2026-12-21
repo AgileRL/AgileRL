@@ -24,9 +24,15 @@ def build_eks_kubeconfig_argv(
     cluster_name: str,
     region: str,
     kubeconfig_path: Path,
+    executable: str | None = None,
 ) -> list[str]:
-    """Return ``aws eks update-kubeconfig`` arguments."""
-    executable = resolve_aws_executable()
+    """Return ``aws eks update-kubeconfig`` arguments.
+
+    *executable* lets a caller that has already resolved the AWS CLI reuse it
+    instead of looking it up a second time.
+    """
+    if executable is None:
+        executable = resolve_aws_executable()
     if executable is None:
         msg = "AWS CLI not found."
         raise FileNotFoundError(msg)
@@ -48,12 +54,16 @@ def write_eks_kubeconfig(
     region: str,
     kubeconfig_path: Path,
     run: KubectlRun = subprocess.run,
+    executable: str | None = None,
 ) -> None:
     """Write the EKS cluster's kubeconfig to *kubeconfig_path* with the AWS CLI.
 
+    *executable* is the AWS CLI a caller has already resolved; when it is
+    ``None`` the CLI is looked up here.
+
     :raises click.ClickException: When the AWS CLI can't write it.
     """
-    argv = build_eks_kubeconfig_argv(cluster_name, region, kubeconfig_path)
+    argv = build_eks_kubeconfig_argv(cluster_name, region, kubeconfig_path, executable)
     result = run(argv, check=False, text=True)
     if result.returncode != 0:
         msg = (
