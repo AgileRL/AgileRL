@@ -26,6 +26,7 @@ from typing_extensions import NotRequired, Self
 
 from agilerl.choices import TraceWindow, given
 from agilerl.cli_common import agent_path
+from agilerl.cli_datasets import clean_up, upload_dataset_file
 from agilerl.client import ArenaClient
 
 
@@ -839,12 +840,14 @@ class Datasets:
         dataset = self.client.request(
             "POST", agent_path(agent_id, "datasets"), json=body
         )
-        return self.client.request(
-            "PUT",
-            agent_path(agent_id, "datasets", dataset["id"], "file"),
-            params={"fileName": path.name},
-            content=path.read_bytes(),
-        )
+        dataset_path = agent_path(agent_id, "datasets", dataset["id"])
+        # The same upload as ``arena agent datasets upload``: a file over 50 MB
+        # goes in parts, and a failed upload leaves no empty dataset behind.
+        try:
+            return upload_dataset_file(self.client, dataset_path, path)
+        except BaseException:
+            clean_up(self.client, "DELETE", dataset_path)
+            raise
 
     def versions(self, agent_id: str, dataset_id: str) -> list[DatasetVersion]:
         """The dataset's versions, newest first, each with its held-out split.
