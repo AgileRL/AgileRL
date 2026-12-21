@@ -289,6 +289,20 @@
       ],
       "default": null,
       "description": "Trainer settings: checkpoint_export and reasoning_effort."
+    },
+    "simulation": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Reinforcement on a traces dataset only: how its simulated sessions run, with the eval file's keys (max_turns, max_simulated, tool_simulator, user_simulator, no_simulate). Default: the eval file's defaults.",
+      "title": "Simulation"
     }
   },
   "required": [
