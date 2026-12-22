@@ -1200,17 +1200,41 @@ def model_versions_show(settings: Settings, agent: str, model_version: str) -> N
 
 @model_versions_group.command("label")
 @click.argument("model_version")
-@click.argument("label")
+@click.argument("label", required=False)
+@click.option("--clear", is_flag=True, help="Remove the version's label.")
 @agent_command
 @click.pass_obj
 def model_versions_label(
-    settings: Settings, agent: str, model_version: str, label: str
+    settings: Settings,
+    agent: str,
+    model_version: str,
+    label: str | None,
+    clear: bool,
 ) -> None:
-    """Give MODEL_VERSION (a label or id) the label LABEL, which manifests can name."""
+    """Give MODEL_VERSION (a label or id) the label LABEL, which manifests can name, or remove its label with --clear."""
+    if clear == (label is not None):
+        msg = "Give either LABEL or --clear."
+        raise click.UsageError(msg)
     with arena(settings) as client:
         version = model_version_id(client, agent, model_version)
         path = agent_path(agent, "model-versions", version)
         emit_result(client.request("PATCH", path, json={"label": label}))
+
+
+@model_versions_group.command("remove")
+@click.argument("model_version")
+@yes_option
+@agent_command
+@click.pass_obj
+def model_versions_remove(
+    settings: Settings, agent: str, model_version: str, yes: bool
+) -> None:
+    """Take MODEL_VERSION (a label or id) out of the registry; 'list --all' still shows it."""
+    with arena(settings) as client:
+        version = model_version_id(client, agent, model_version)
+        confirm(f"Remove model version {model_version} from the registry?", yes)
+        path = agent_path(agent, "model-versions", version)
+        emit_result(client.request("PATCH", path, json={"inRegistry": False}))
 
 
 @model_versions_group.command("compare")

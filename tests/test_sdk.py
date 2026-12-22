@@ -6,13 +6,18 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import httpx
 import pytest
 
 from agilerl.client import ArenaClient
+from agilerl.exceptions import ArenaAPIError
 from agilerl.sdk import Arena
+
+AGENT = "01JA0000000000000000000001"
+VERSION = "01JV0000000000000000000001"
 
 
 def arena_recording(sent: list[httpx.Request]) -> Arena:
@@ -21,6 +26,21 @@ def arena_recording(sent: list[httpx.Request]) -> Arena:
     def answer(request: httpx.Request) -> httpx.Response:
         sent.append(request)
         return httpx.Response(201, json={"id": "01JA0000000000000000000001"})
+
+    client = ArenaClient(api_key="test-key", base_url="https://arena.test")
+    client.http = httpx.Client(
+        base_url="https://arena.test/api", transport=httpx.MockTransport(answer)
+    )
+    return Arena(client)
+
+
+def arena_refusing(status: int, description: str) -> Arena:
+    """An SDK whose Arena answers every request with ``status`` and ``description``."""
+
+    def answer(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status, json={"error": "refused", "description": description}
+        )
 
     client = ArenaClient(api_key="test-key", base_url="https://arena.test")
     client.http = httpx.Client(
@@ -285,3 +305,78 @@ def test_eval_suite_run_stop_posts_the_stop_route() -> None:
         request.url.path
         == f"/api/agents/{agent}/eval-suite-runs/01JA0000000000000000000003/stop"
     )
+
+
+# AF14.156 (docs/design/af14-156-label-registry-parity.md): change a version's label or registry entry.
+
+
+@pytest.mark.parametrize(
+    ("changes", "body"),
+    [
+        ({"label": "keeper"}, {"label": "keeper"}),
+        ({"label": None}, {"label": None}),
+        ({"in_registry": False}, {"inRegistry": False}),
+        (
+            {"label": "keeper", "in_registry": False},
+            {"label": "keeper", "inRegistry": False},
+        ),
+    ],
+    ids=["set-label", "clear-label", "unregister", "both"],
+)
+def test_model_versions_update_patches_only_the_fields_given(
+    changes: dict[str, object], body: dict[str, object]
+) -> None:
+    """Promise 3: each field is sent only when passed, so a label change leaves the registry alone."""
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).model_versions.update(AGENT, VERSION, **changes)
+
+    assert [(r.method, r.url.path, json.loads(r.content)) for r in sent] == [
+        ("PATCH", f"/api/agents/{AGENT}/model-versions/{VERSION}", body)
+    ]
+
+
+def test_model_versions_update_with_nothing_to_change_is_refused_before_any_request() -> (
+    None
+):
+    """Promise 3: passing neither ``label`` nor ``in_registry`` is an error and sends nothing."""
+    sent: list[httpx.Request] = []
+
+    with pytest.raises((TypeError, ValueError), match=r"label|in_registry"):
+        arena_recording(sent).model_versions.update(AGENT, VERSION)
+
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "status", "text"),
+    [
+        (
+            {"label": "keeper"},
+            409,
+            'Another of this agent\'s model versions is labelled "keeper".',
+        ),
+        (
+            {"in_registry": False},
+            409,
+            (
+                "The model version is in use, so it can't be taken out of the registry: "
+                "deployment 01JP0000000000000000000001."
+            ),
+        ),
+        (
+            {"in_registry": False},
+            422,
+            "A base model version can't be taken out of the registry.",
+        ),
+    ],
+    ids=["label-taken", "in-use", "base-version"],
+)
+def test_model_versions_update_raises_with_arenas_refusal_unchanged(
+    changes: dict[str, object], status: int, text: str
+) -> None:
+    """Promise 5: the API's 409 and 422 text is the error's message, as Arena wrote it."""
+    with pytest.raises(ArenaAPIError, match=re.escape(text)) as raised:
+        arena_refusing(status, text).model_versions.update(AGENT, VERSION, **changes)
+
+    assert raised.value.status_code == status

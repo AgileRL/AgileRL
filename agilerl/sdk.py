@@ -16,6 +16,7 @@ its errors arrive as the client's exceptions.
 
 from __future__ import annotations
 
+import enum
 import uuid
 from pathlib import Path
 from types import TracebackType
@@ -27,6 +28,15 @@ from typing_extensions import NotRequired, Self
 from agilerl.choices import TraceWindow, given
 from agilerl.cli_common import agent_path
 from agilerl.client import ArenaClient
+
+
+class Unset(enum.Enum):
+    """A keyword the caller left out, where ``None`` means something."""
+
+    UNSET = enum.auto()
+
+
+UNSET = Unset.UNSET
 
 
 class Replicas(TypedDict):
@@ -226,6 +236,14 @@ class ModelVersion(TypedDict):
     inRegistry: bool
     registryReason: str
     latestEval: dict[str, Any] | None
+
+
+class LabelledVersion(TypedDict):
+    """A model version after a label or registry change."""
+
+    id: str
+    label: str | None
+    inRegistry: bool
 
 
 class Dataset(TypedDict):
@@ -626,6 +644,33 @@ class ModelVersions:
         """
         path = agent_path(agent_id, "model-versions", model_version_id)
         return self.client.request("GET", path)
+
+    def update(
+        self,
+        agent_id: str,
+        model_version_id: str,
+        label: str | Unset | None = UNSET,
+        in_registry: Literal[False, Unset.UNSET] = UNSET,
+    ) -> LabelledVersion:
+        """Change the version's label, take it out of the registry, or both; a field left out is not sent.
+
+        :param agent_id: The agent's id.
+        :param model_version_id: The version's id.
+        :param label: The new label, which manifests can name; ``None`` clears it.
+        :param in_registry: ``False`` takes the version out of the registry.
+        :return: The version's id, label and whether it is in the registry.
+        :raises ValueError: Neither *label* nor *in_registry* is given.
+        """
+        body: dict[str, Any] = {}
+        if label is not UNSET:
+            body["label"] = label
+        if in_registry is not UNSET:
+            body["inRegistry"] = in_registry
+        if not body:
+            msg = "Give label, in_registry, or both."
+            raise ValueError(msg)
+        path = agent_path(agent_id, "model-versions", model_version_id)
+        return self.client.request("PATCH", path, json=body)
 
 
 class Deployments:

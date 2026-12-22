@@ -173,16 +173,29 @@ class FakeArena(ThreadingHTTPServer):
         json_output: bool = False,
         api_key: str | None = "cli-key",
         env: dict[str, str] | None = None,
+        terminal_input: str | None = None,
     ) -> Result:
-        """Run ``arena [--json] ARGS`` against this Arena."""
+        """Run ``arena [--json] ARGS`` against this Arena, typing ``terminal_input`` at any prompt."""
         options = ["--json"] if json_output else []
         return CliRunner().invoke(
-            main, [*options, *args], env={**self.env(api_key), **(env or {})}
+            main,
+            [*options, *args],
+            input=terminal_input,
+            env={**self.env(api_key), **(env or {})},
         )
 
-    def agent(self, *args: str, json_output: bool = False) -> Result:
+    def agent(
+        self, *args: str, json_output: bool = False, terminal_input: str | None = None
+    ) -> Result:
         """Run ``arena [--json] agent ARGS --agent AGENT``."""
-        return self.cli("agent", *args, "--agent", AGENT, json_output=json_output)
+        return self.cli(
+            "agent",
+            *args,
+            "--agent",
+            AGENT,
+            json_output=json_output,
+            terminal_input=terminal_input,
+        )
 
     def writes(self) -> list[tuple[str, str, Any]]:
         """Each request that is not a GET: method, path and body."""
@@ -1391,3 +1404,117 @@ def test_metrics_dates_are_click_datetimes(arena: FakeArena) -> None:
 
     assert result.exit_code == 2, result.output
     assert arena.calls == []
+
+
+# AF14.156 (docs/design/af14-156-label-registry-parity.md): clear a label, take a version out of the registry.
+
+VERSION_ROUTE = f"{ROOT}/model-versions/{VERSION}"
+IN_USE = (
+    "The model version is in use, so it can't be taken out of the registry: "
+    f"deployment {DEPLOYMENT}."
+)
+BASE_VERSION = "A base model version can't be taken out of the registry."
+
+
+def test_model_versions_label_clear_sends_a_null_label(arena: FakeArena) -> None:
+    """Promise 1: ``label VERSION --clear`` sends ``{"label": null}``."""
+    result = arena.agent("model-versions", "label", VERSION, "--clear")
+
+    assert result.exit_code == 0, result.output
+    assert arena.writes() == [("PATCH", VERSION_ROUTE, {"label": None})]
+
+
+def test_model_versions_label_with_a_label_and_clear_is_a_usage_error_without_a_request(
+    arena: FakeArena,
+) -> None:
+    """Promise 1: a LABEL and ``--clear`` together exit 2 and send nothing."""
+    result = arena.agent("model-versions", "label", VERSION, "keeper", "--clear")
+
+    assert result.exit_code == 2, result.output
+    # Refused because the two conflict, not because ``label`` lacks ``--clear``.
+    assert "No such option" not in result.output
+    assert arena.writes() == []
+
+
+def test_model_versions_remove_yes_takes_the_version_out_of_the_registry(
+    arena: FakeArena,
+) -> None:
+    """Promise 2: ``remove VERSION --yes`` sends ``{"inRegistry": false}`` without asking."""
+    result = arena.agent("model-versions", "remove", VERSION, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert arena.writes() == [("PATCH", VERSION_ROUTE, {"inRegistry": False})]
+
+
+@pytest.fixture
+def terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A person at a terminal, so a command without --yes asks."""
+    monkeypatch.setattr("agilerl.cli_common.is_interactive", lambda: True)
+
+
+@pytest.mark.usefixtures("terminal")
+@pytest.mark.parametrize(
+    ("answer", "sent"),
+    [("y\n", [("PATCH", VERSION_ROUTE, {"inRegistry": False})]), ("n\n", [])],
+    ids=["confirmed", "declined"],
+)
+def test_model_versions_remove_asks_first_and_sends_only_when_confirmed(
+    arena: FakeArena, answer: str, sent: list[tuple[str, str, Any]]
+) -> None:
+    """Promise 2: without ``--yes``, ``remove`` asks; declining sends nothing."""
+    result = arena.agent("model-versions", "remove", VERSION, terminal_input=answer)
+
+    assert "[y/N]" in result.output
+    assert arena.writes() == sent, result.output
+
+
+def test_model_versions_remove_without_a_terminal_or_yes_sends_nothing(
+    arena: FakeArena,
+) -> None:
+    """Promise 2: with no terminal to ask on, ``remove`` stops, says to rerun with ``--yes`` and sends nothing."""
+    result = arena.agent("model-versions", "remove", VERSION)
+
+    assert result.exit_code != 0
+    assert "--yes" in result.output
+    assert arena.writes() == []
+
+
+@pytest.mark.parametrize(
+    ("args", "status", "text"),
+    [
+        (("model-versions", "remove", VERSION, "--yes"), 409, IN_USE),
+        (("model-versions", "remove", VERSION, "--yes"), 422, BASE_VERSION),
+    ],
+    ids=["in-use", "base-version"],
+)
+def test_model_versions_remove_prints_arenas_refusal_unchanged(
+    arena: FakeArena, args: tuple[str, ...], status: int, text: str
+) -> None:
+    """Promise 5: the API's 409 and 422 text reaches the user as Arena wrote it."""
+    arena.routes[("PATCH", VERSION_ROUTE)] = lambda _query: (
+        status,
+        {"error": "refused", "description": text},
+    )
+
+    result = arena.agent(*args)
+
+    assert result.exit_code != 0
+    # The console wraps at 80 columns.
+    assert text in " ".join(result.output.split())
+
+
+@pytest.mark.usefixtures("terminal")
+def test_model_versions_remove_of_an_unknown_name_is_refused_without_asking(
+    arena: FakeArena,
+) -> None:
+    """Promise 2: a name no version has fails with the CLI's lookup error before the question."""
+    serve_versions(arena)
+
+    result = arena.agent("model-versions", "remove", "missing", terminal_input="y\n")
+
+    assert result.exit_code != 0
+    assert "No model version is named or numbered 'missing'" in " ".join(
+        result.output.split()
+    )
+    assert "[y/N]" not in result.output
+    assert arena.writes() == []
