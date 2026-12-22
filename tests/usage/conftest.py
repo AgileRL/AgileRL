@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -51,7 +51,7 @@ class Arena:
     """Runs the installed ``arena`` CLI as the e2e user, with its own home."""
 
     home: Path
-    api_key: str
+    api_key: str = field(repr=False)
 
     def __call__(self, *args: str, ok: bool = True) -> subprocess.CompletedProcess[str]:
         """Run ``arena ARGS``; a non-zero exit fails the test unless ``ok`` is False."""
@@ -180,7 +180,7 @@ class AgentKey:
     """A key that calls the agent's URL."""
 
     id: str
-    token: str
+    token: str = field(repr=False)
 
 
 @pytest.fixture(scope="session")
