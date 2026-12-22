@@ -57,6 +57,8 @@ resource "azurerm_virtual_network" "job_region" {
   tags                = local.tags
 }
 
+# Both peerings wait for every subnet association: Azure can refuse a peering
+# while a subnet in either VNet is changing, and azurerm doesn't retry it.
 resource "azurerm_virtual_network_peering" "host_to_job_region" {
   for_each = azurerm_virtual_network.job_region
 
@@ -65,6 +67,15 @@ resource "azurerm_virtual_network_peering" "host_to_job_region" {
   virtual_network_name         = azurerm_virtual_network.host.name
   remote_virtual_network_id    = each.value.id
   allow_virtual_network_access = true
+
+  depends_on = [
+    azurerm_subnet_network_security_group_association.host,
+    azurerm_subnet_network_security_group_association.jobs,
+    azurerm_subnet_network_security_group_association.edge,
+    azurerm_subnet_nat_gateway_association.host,
+    azurerm_subnet_nat_gateway_association.home_jobs,
+    azurerm_subnet_nat_gateway_association.edge,
+  ]
 }
 
 resource "azurerm_virtual_network_peering" "job_region_to_host" {
@@ -75,6 +86,15 @@ resource "azurerm_virtual_network_peering" "job_region_to_host" {
   virtual_network_name         = each.value.name
   remote_virtual_network_id    = azurerm_virtual_network.host.id
   allow_virtual_network_access = true
+
+  depends_on = [
+    azurerm_subnet_network_security_group_association.host,
+    azurerm_subnet_network_security_group_association.jobs,
+    azurerm_subnet_network_security_group_association.edge,
+    azurerm_subnet_nat_gateway_association.host,
+    azurerm_subnet_nat_gateway_association.home_jobs,
+    azurerm_subnet_nat_gateway_association.edge,
+  ]
 }
 
 # One job subnet per job region: the home region's in the host VNet, each

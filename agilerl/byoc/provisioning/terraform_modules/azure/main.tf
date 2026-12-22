@@ -232,16 +232,17 @@ resource "azurerm_storage_container" "arena_data" {
 # mount targets admit only the EKS cluster's security group. NFS shares need a premium
 # FileStorage account and take no HTTPS.
 resource "azurerm_storage_account" "files" {
-  count                      = var.provision_shared_filesystem ? 1 : 0
-  name                       = "arena${local.suffix}files"
-  resource_group_name        = azurerm_resource_group.arena.name
-  location                   = var.region
-  account_kind               = "FileStorage"
-  account_tier               = "Premium"
-  account_replication_type   = "LRS"
-  https_traffic_only_enabled = false
-  shared_access_key_enabled  = false
-  tags                       = local.tags
+  count                           = var.provision_shared_filesystem ? 1 : 0
+  name                            = "arena${local.suffix}files"
+  resource_group_name             = azurerm_resource_group.arena.name
+  location                        = var.region
+  account_kind                    = "FileStorage"
+  account_tier                    = "Premium"
+  account_replication_type        = "LRS"
+  https_traffic_only_enabled      = false
+  shared_access_key_enabled       = false
+  allow_nested_items_to_be_public = false
+  tags                            = local.tags
 
   network_rules {
     default_action             = "Deny"

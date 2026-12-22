@@ -963,6 +963,21 @@ def test_azure_storage_accounts_take_no_shared_keys(account: str) -> None:
     )
 
 
+def test_azure_storage_accounts_forbid_public_access_to_anything_in_them() -> None:
+    accounts = azure_plan(provision_shared_filesystem=True).resources(
+        "azurerm_storage_account"
+    )
+
+    # azurerm allows public access when the argument is left out.
+    assert {
+        address: account.get("allow_nested_items_to_be_public")
+        for address, account in accounts.items()
+    } == {
+        "azurerm_storage_account.arena_data": False,
+        "azurerm_storage_account.files[0]": False,
+    }
+
+
 def test_azure_data_container_is_private() -> None:
     (container,) = azure_plan().resources("azurerm_storage_container").values()
 
@@ -1268,6 +1283,28 @@ def test_azure_job_vnets_peer_both_ways_with_the_host_vnet() -> None:
     assert peerings == {
         pair: True for other in others for pair in ((host, other), (other, host))
     }
+
+
+@pytest.mark.parametrize("edge_node", [True, False], ids=["with-edge", "without-edge"])
+def test_azure_peerings_wait_for_every_subnet_association(edge_node: bool) -> None:
+    plan = azure_plan(edge_node=edge_node)
+
+    def blocks(kind: str) -> set[str]:
+        # Terraform orders whole resource blocks, not their instances.
+        return {address.partition("[")[0] for address in plan.resources(kind)}
+
+    peerings = blocks("azurerm_virtual_network_peering")
+    security = blocks("azurerm_subnet_network_security_group_association")
+    egress = blocks("azurerm_subnet_nat_gateway_association")
+    assert peerings
+    assert security
+    assert egress
+
+    not_waited_for = {
+        peering: (security | egress) - plan.waits_for(peering) for peering in peerings
+    }
+
+    assert not_waited_for == {peering: set() for peering in peerings}
 
 
 def test_azure_identities_are_federated_to_their_service_accounts() -> None:

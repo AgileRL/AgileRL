@@ -6,7 +6,7 @@
   "orchestration": "azure.v1",
   "terraform_version": ">= 1.10.0",
   "archive": "module.tar.gz",
-  "digest": "sha256:71b376a0e8fc6e34b9d080f9b174ceb18d35158d0beb1cbb18da9ee7e12b098f",
+  "digest": "sha256:acdf747cb157e84f17543ea2a842993fd16c71cfd59e41d3c2582a6765c0bec3",
   "files": [
     "identity.tf",
     "main.tf",
