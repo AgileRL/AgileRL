@@ -207,11 +207,65 @@ GCP_V2 = OrchestrationContract(
     retain_on_destroy=GCP_STORAGE_RESOURCES,
     always_destroy_excluded=(),
 )
-CONTRACTS = {"aws.v1": AWS_V1, "nebius.v1": NEBIUS_V1, "gcp.v2": GCP_V2}
+AZURE_STORAGE_RESOURCES = (
+    "azurerm_resource_group.data",
+    "azurerm_storage_account.arena_data",
+    "azurerm_storage_container.arena_data",
+    "azurerm_user_assigned_identity.operator",
+    "azurerm_role_assignment.operator_data",
+    "azurerm_role_assignment.operator_delegator",
+)
+AZURE_V1 = OrchestrationContract(
+    name="azure.v1",
+    provider="azure",
+    variables=frozenset(
+        {
+            "cluster_name",
+            "name_prefix",
+            "subscription_id",
+            "tenant_id",
+            "region",
+            "regions",
+            "network_cidr",
+            "machine_type",
+            "host_min_node_count",
+            "host_max_node_count",
+            "storage_account_name",
+            "storage_bucket_name",
+        }
+    ),
+    required_outputs=frozenset(
+        {
+            "cluster_name",
+            "context",
+            "region",
+            "subscription_id",
+            "resource_group",
+            "storage_bucket",
+            "job_network",
+        }
+    ),
+    required_resources=(
+        "azurerm_kubernetes_cluster.arena",
+        "azurerm_resource_group.arena",
+        "azurerm_resource_group.jobs",
+        *AZURE_STORAGE_RESOURCES,
+    ),
+    pre_apply_targets=(),
+    retain_on_destroy=AZURE_STORAGE_RESOURCES,
+    always_destroy_excluded=(),
+)
+CONTRACTS = {
+    "aws.v1": AWS_V1,
+    "nebius.v1": NEBIUS_V1,
+    "gcp.v2": GCP_V2,
+    "azure.v1": AZURE_V1,
+}
 MODULE_NAMES = {
     "aws": "arena-cluster-aws",
     "nebius": "arena-cluster-nebius",
     "gcp": "arena-cluster-gcp",
+    "azure": "arena-cluster-azure",
 }
 
 

@@ -14,7 +14,9 @@ cluster has.
 
 from __future__ import annotations
 
+from importlib.resources import files
 from ipaddress import IPv4Network
+from pathlib import Path
 
 import pytest
 
@@ -52,8 +54,9 @@ MODULE_NETWORKS = {
         "10.0.0.0/16",
         "10.64.0.0/10",
     ),
+    "azure": (),
 }
-BLOCK_SIZES = {"gcp": 15, "aws": 12}
+BLOCK_SIZES = {"gcp": 15, "aws": 12, "azure": 12}
 
 
 def blocks(provider: str) -> list[IPv4Network]:
@@ -63,7 +66,7 @@ def blocks(provider: str) -> list[IPv4Network]:
     ]
 
 
-@pytest.mark.parametrize("provider", ["gcp", "aws"])
+@pytest.mark.parametrize("provider", ["gcp", "aws", "azure"])
 def test_each_block_is_the_size_its_module_takes_and_starts_on_its_boundary(
     provider: str,
 ) -> None:
@@ -77,7 +80,7 @@ def test_each_block_is_the_size_its_module_takes_and_starts_on_its_boundary(
         assert network.is_private
 
 
-@pytest.mark.parametrize("provider", ["gcp", "aws"])
+@pytest.mark.parametrize("provider", ["gcp", "aws", "azure"])
 def test_no_two_blocks_of_a_cloud_overlap(provider: str) -> None:
     given = blocks(provider)
 
@@ -85,7 +88,7 @@ def test_no_two_blocks_of_a_cloud_overlap(provider: str) -> None:
         assert not any(block.overlaps(other) for other in given[index + 1 :]), block
 
 
-@pytest.mark.parametrize("provider", ["gcp", "aws"])
+@pytest.mark.parametrize("provider", ["gcp", "aws", "azure"])
 def test_no_block_overlaps_arenas_own_networks_or_a_clusters_fixed_ranges(
     provider: str,
 ) -> None:
@@ -100,3 +103,28 @@ def test_no_block_overlaps_arenas_own_networks_or_a_clusters_fixed_ranges(
 
 def test_nebius_clusters_take_no_block() -> None:
     assert CLUSTER_DEFAULTS.providers["nebius"].network_blocks == ()
+
+
+def test_azure_network_blocks_match_aws_in_both_cluster_defaults_copies() -> None:
+    expected = (
+        "10.128.0.0/12",
+        "10.144.0.0/12",
+        "10.160.0.0/12",
+        "10.176.0.0/12",
+        "10.208.0.0/12",
+        "10.224.0.0/12",
+        "10.240.0.0/12",
+    )
+    api_copy = (
+        Path(__file__).parents[4]
+        / "platform/crates/api/src/clusters/provision/cluster_defaults.json"
+    )
+
+    assert CLUSTER_DEFAULTS.providers["azure"].network_blocks == expected
+    assert (
+        CLUSTER_DEFAULTS.providers["azure"].network_blocks
+        == CLUSTER_DEFAULTS.providers["aws"].network_blocks
+    )
+    if api_copy.is_file():
+        cli_copy = files("agilerl.byoc.provisioning").joinpath("cluster_defaults.json")
+        assert api_copy.read_bytes() == cli_copy.read_bytes()

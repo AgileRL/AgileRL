@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "name": "arena-cluster-azure",
+  "provider": "azure",
+  "version": "1.0.0",
+  "orchestration": "azure.v1",
+  "terraform_version": ">= 1.10.0",
+  "archive": "module.tar.gz",
+  "digest": "sha256:71b376a0e8fc6e34b9d080f9b174ceb18d35158d0beb1cbb18da9ee7e12b098f",
+  "files": [
+    "identity.tf",
+    "main.tf",
+    "network.tf",
+    "outputs.tf",
+    "variables.tf"
+  ]
+}

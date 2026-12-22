@@ -146,6 +146,24 @@
         {"name": "a2-ultragpu-1g", "gpu": "nvidia-a100-80gb", "gpus": 1, "cpus": 12, "memory_gib": 170, "vram_gib": 80, "regions": ["asia-southeast1", "europe-west4", "us-central1", "us-east5"]},
         {"name": "a3-highgpu-8g", "gpu": "nvidia-h100-80gb", "gpus": 8, "cpus": 208, "memory_gib": 1872, "vram_gib": 80, "regions": ["asia-east1", "asia-northeast1", "asia-south1", "asia-southeast1", "australia-southeast1", "europe-west1", "europe-west3", "europe-west4", "us-central1", "us-east5", "us-west1", "us-west4"]}
       ]
+    },
+    "azure": {
+      "host_machine": "Standard_D4s_v5",
+      "network_blocks": [
+        "10.128.0.0/12",
+        "10.144.0.0/12",
+        "10.160.0.0/12",
+        "10.176.0.0/12",
+        "10.208.0.0/12",
+        "10.224.0.0/12",
+        "10.240.0.0/12"
+      ],
+      "shared_filesystem": {
+        "provision": false
+      },
+      "regions": [],
+      "default_gpu_type": null,
+      "gpu_types": []
     }
   }
 }
