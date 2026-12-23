@@ -218,7 +218,7 @@ def test_a_change_on_gpus_shows_the_price_and_sends_it_back_confirmed(
     result = run(arena, args, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "This deployment bills $3.6 an hour on GPUs." in result.output
+    assert "This deployment bills $3.60 an hour on GPUs." in result.output
     assert arena.requests == [("POST", path), ("POST", path)]
     assert arena.bodies == [sent, {**sent, "confirmPricePerHourUsd": 3.6}]
 

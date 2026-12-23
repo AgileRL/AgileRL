@@ -12,7 +12,7 @@ import pytest
 
 from agilerl.client import ArenaClient
 from agilerl.sdk import Arena
-from tests.arena_views import AGENT_DETAIL
+from tests.arena_views import AGENT_DETAIL, DEPLOYED_VIEW, VERSION_VIEW
 from tests.test_cli_command_cleanup import (
     AGENT,
     CLUSTER,
@@ -82,6 +82,7 @@ def test_a_model_version_is_found_by_the_name_the_list_shows(arena: FakeArena) -
         200,
         page() if "q" in query else page(shown),
     )
+    arena.routes[("GET", f"{ROOT}/model-versions/{VERSION}")] = VERSION_VIEW
 
     result = arena.agent("model-versions", "show", "Qwen3.6 35B A3B")
 
@@ -152,10 +153,9 @@ def deployment(
     phase: str, live: bool = False, suspended_by: str | None = None
 ) -> dict[str, object]:
     return {
+        **DEPLOYED_VIEW,
         "id": DEPLOYMENT,
-        "revision": 3,
         "phase": phase,
-        "compute": "hosted",
         "live": live,
         "suspendedBy": suspended_by,
     }

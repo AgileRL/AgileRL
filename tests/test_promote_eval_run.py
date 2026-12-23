@@ -142,14 +142,14 @@ def test_cli_deploy_eval_run_sends_that_eval_run(server) -> None:
     assert server.posted[-1]["evalRunId"] == EVAL
 
 
-def test_cli_deploy_without_eval_run_sends_no_eval_key_and_prints_the_warning_on_stdout(
+def test_cli_deploy_without_eval_run_sends_no_eval_key_and_prints_the_warning_on_stderr(
     server,
 ) -> None:
     result = run_deploy(server.url)
 
     assert result.exit_code == 0, result.output
     assert "evalRunId" not in server.posted[-1]
-    assert WARNING in result.stdout
+    assert WARNING in result.stderr
 
 
 def test_cli_deploy_json_prints_the_warning_on_stderr_and_keeps_stdout_one_document(
@@ -206,7 +206,7 @@ def test_cli_deploy_to_a_shorter_context_prints_both_contexts_and_how_to_serve_l
         "either --resource-class or --gpu-type, up to its base model's context. "
         "Without either, Arena can keep the live engine, which rejects a "
         "context override."
-    ) in " ".join(result.stdout.split())
+    ) in " ".join(result.stderr.split())
 
 
 @pytest.mark.parametrize(
@@ -222,7 +222,7 @@ def test_cli_deploy_to_a_context_no_shorter_prints_no_context_line(
     result = run_deploy(server.url)
 
     assert result.exit_code == 0, result.output
-    assert "will be refused" not in " ".join(result.stdout.split())
+    assert "will be refused" not in " ".join(result.output.split())
 
 
 def test_cli_deploy_json_prints_the_context_line_on_stderr(server) -> None:
@@ -262,7 +262,7 @@ def test_cli_gpu_target_prints_the_price_and_resends_with_it_confirmed(
     result = run_cli(server.url, "agent", *command, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "bills $2.5" in result.stdout
+    assert "bills $2.50" in result.stderr
     assert "confirmPricePerHourUsd" not in server.posted[0]
     assert server.posted[1] == {**server.posted[0], "confirmPricePerHourUsd": 2.5}
 
@@ -288,7 +288,7 @@ def test_cli_gpu_price_line_goes_to_stderr_under_json(server, command) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert "bills $2.5" in result.stderr
+    assert "bills $2.50" in result.stderr
     assert "bills" not in result.stdout
 
 
@@ -307,7 +307,7 @@ def test_cli_gpu_without_yes_asks_and_resends_after_yes(
     result = run_cli(server.url, "agent", *command, input="y\ny\n")
 
     assert result.exit_code == 0, result.output
-    assert "Start billing at $2.5" in result.stdout
+    assert "Start billing at $2.50" in result.output
     assert server.posted[1]["confirmPricePerHourUsd"] == 2.5
 
 
@@ -339,7 +339,7 @@ def test_cli_gpu_price_that_moved_stops_with_the_new_price(server, command) -> N
     result = run_cli(server.url, "agent", *command, "--yes")
 
     assert result.exit_code != 0
-    assert "The price moved to $3.5 an hour" in result.output
+    assert "The price moved to $3.50 an hour" in result.output
     assert len(server.posted) == 2
 
 
@@ -389,8 +389,8 @@ def test_cli_url_change_without_yes_asks_with_both_urls_and_resends_after_yes(
     result = run_cli(server.url, "agent", *command, input="y\ny\n")
 
     assert result.exit_code == 0, result.output
-    assert OLD_URL in result.stdout
-    assert NEW_URL in result.stdout
+    assert OLD_URL in result.stderr
+    assert NEW_URL in result.stderr
     assert "confirmUrlChange" not in server.posted[0]
     assert server.posted[1] == {**server.posted[0], "confirmUrlChange": True}
 
@@ -402,8 +402,8 @@ def test_cli_url_change_with_a_no_sends_nothing_more(server, terminal, command) 
     result = run_cli(server.url, "agent", *command, input="y\nn\n")
 
     assert result.exit_code != 0
-    assert OLD_URL in result.stdout
-    assert NEW_URL in result.stdout
+    assert OLD_URL in result.stderr
+    assert NEW_URL in result.stderr
     assert len(server.posted) == 1
 
 
@@ -426,8 +426,8 @@ def test_cli_url_then_price_asks_both_and_resends_with_both_confirmed(
     result = run_cli(server.url, "agent", *command, input="y\ny\ny\n")
 
     assert result.exit_code == 0, result.output
-    assert NEW_URL in result.stdout
-    assert "Start billing at $2.5" in result.stdout
+    assert NEW_URL in result.stderr
+    assert "Start billing at $2.50" in result.output
     assert len(server.posted) == 3
     assert server.posted[2] == {
         **server.posted[0],

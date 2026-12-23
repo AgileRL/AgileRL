@@ -16,6 +16,7 @@ import pytest
 from click.testing import CliRunner
 
 from agilerl.cli import main
+from tests.arena_views import DEPLOYED_VIEW, REVISION_VIEW
 
 AGENT = "01JA0000000000000000000001"
 VERSION = "01JV0000000000000000000001"
@@ -46,16 +47,7 @@ class Arena(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length)) if length else None
         self.sent.append((self.command, self.path, body))
-        self.reply(
-            {
-                "deployment": {
-                    "id": DEPLOYMENT,
-                    "revision": 3,
-                    "phase": "Pending",
-                    "compute": "hosted",
-                }
-            }
-        )
+        self.reply({**REVISION_VIEW, **DEPLOYED_VIEW, **(body or {})})
 
     do_POST = do_PATCH = record
 

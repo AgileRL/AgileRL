@@ -14,7 +14,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import Any, TypeVar, cast
 
 import click
 import httpx
@@ -22,7 +22,7 @@ import yaml
 from click.core import ParameterSource
 from rich.markup import escape
 
-from agilerl import console, error_console
+from agilerl import error_console
 from agilerl.choices import (
     find_row,
     is_ulid,
@@ -40,7 +40,7 @@ from agilerl.exceptions import (
     ArenaRouteMissingError,
     ArenaValidationError,
 )
-from agilerl.formatting import printable
+from agilerl.formatting import money
 from agilerl.manifest_flags import (
     bundled_schema,
     cached_schema,
@@ -58,9 +58,6 @@ from agilerl.output import (
     json_output_enabled,
     print_text,
 )
-
-if TYPE_CHECKING:
-    from rich.console import Console
 
 F = TypeVar("F", bound=Callable[..., Any])
 # What date flags such as --from and --to take; read as UTC.
@@ -394,7 +391,6 @@ def resend_confirming_price(
     body: dict,
     refusal: ArenaValidationError,
     yes: bool,
-    out: Console,
 ) -> dict:
     """Ask for the price *refusal* names and POST *body* again confirming it.
 
@@ -403,21 +399,20 @@ def resend_confirming_price(
     :param body: The request body.
     :param refusal: The 409 that answered *body*; any other than ``PriceNotConfirmed`` is raised.
     :param yes: Skip the question, not the price line.
-    :param out: Where the price line goes.
     :return: The reply.
     """
     price = unconfirmed_price(refusal)
     if price is None:
         raise refusal
-    out.print(f"This deployment bills ${price:g} an hour on GPUs.")
-    confirm(f"Start billing at ${price:g} an hour?", yes)
+    print_text(f"This deployment bills {money(price)} an hour on GPUs.", err=True)
+    confirm(f"Start billing at {money(price)} an hour?", yes)
     try:
         return client.request("POST", path, json=confirmed(body, price))
     except ArenaValidationError as moved:
         new_price = unconfirmed_price(moved)
         if new_price is None:
             raise
-        msg = f"The price moved to ${new_price:g} an hour. Run the command again to confirm it."
+        msg = f"The price moved to {money(new_price)} an hour. Run the command again to confirm it."
         raise ArenaConfigError(msg) from moved
 
 
@@ -432,30 +427,28 @@ def post_confirming_price(
     :param yes: Skip the questions, not the URL and price lines.
     :return: The reply.
     """
-    # Under --json the URL, price, warning and context lines go to stderr, keeping stdout the result.
-    out = error_console if json_output_enabled() else console
     try:
         reply = client.request("POST", path, json=body)
     except ArenaValidationError as exc:
         urls = unconfirmed_url_change(exc)
         if urls is None:
-            reply = resend_confirming_price(client, path, body, exc, yes, out)
+            reply = resend_confirming_price(client, path, body, exc, yes)
         else:
-            out.print(url_change_line(*urls), markup=False)
+            print_text(url_change_line(*urls), err=True)
             confirm("Go ahead?", yes)
             body = {**body, "confirmUrlChange": True}
             try:
                 reply = client.request("POST", path, json=body)
             except ArenaValidationError as priced:
-                reply = resend_confirming_price(client, path, body, priced, yes, out)
+                reply = resend_confirming_price(client, path, body, priced, yes)
     for warning in reply.get("warnings", []):
-        out.print(printable(warning), markup=False)
+        print_text(warning, err=True)
     check = reply.get("featureCheck")
     if check is not None and "images" in check["warnings"]:
-        out.print("This version doesn't read images; the agent does now.")
+        print_text("This version doesn't read images; the agent does now.", err=True)
     context = shorter_context_line(check)
     if context is not None:
-        out.print(context, markup=False)
+        print_text(context, err=True)
     return reply
 
 
@@ -636,24 +629,16 @@ def page_options(command: Callable[..., None]) -> Callable[..., None]:
     return cursor(page_size(command))
 
 
-def emit_page(
-    page: dict,
-    rows_key: str,
-    row: Callable[[dict], dict] | None = None,
-    columns: list[str] | None = None,
-) -> None:
+def emit_page(page: dict, rows_key: str) -> None:
     """Print one page of a list, then its next cursor when there is more; ``--json`` prints the page as Arena sent it.
 
     :param page: The list route's reply.
     :param rows_key: The field that holds the rows.
-    :param row: How each row is shown; default: as sent.
-    :param columns: The fields to show, in order; default: every one.
     """
     if json_output_enabled():
         emit_result(page)
         return
-    rows = page[rows_key]
-    emit_result([row(item) for item in rows] if row else rows, columns=columns)
+    emit_result(page[rows_key])
     print_next_cursor(page)
 
 

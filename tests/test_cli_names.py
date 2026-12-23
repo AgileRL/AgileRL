@@ -15,7 +15,7 @@ from agilerl import cli_common
 from agilerl.cli import main
 from agilerl.cli_datasets import COPY_TIMEOUT_SECONDS
 from agilerl.client import ArenaClient
-from tests.arena_views import ANY_WRITE
+from tests.arena_views import ANY_WRITE, RUN_DETAIL
 
 AGENT = "01JA0000000000000000000001"
 OTHER_AGENT = "01JA0000000000000000000002"
@@ -59,6 +59,8 @@ class FakeArena:
         self.sent.append((request.method, path, body))
         if request.method == "DELETE":
             return httpx.Response(204)
+        if path.endswith("/metrics"):
+            return httpx.Response(200, json=[])
         reply = {
             **ANY_WRITE,
             "id": DEPLOYMENT,
@@ -66,6 +68,8 @@ class FakeArena:
             "phase": "Pending",
             "compute": "hosted",
             "rows": [],
+            "logs": "step 1",
+            "truncated": False,
             "file": "train.parquet",
             "run": {"name": "sft-1"},
             "attempt": 2,
@@ -359,17 +363,18 @@ def test_a_copy_waits_out_the_seal_arena_makes_first(
 
 
 @pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
-def test_runs_show_prints_a_runs_warnings_below_it(
+def test_runs_show_prints_a_runs_warnings_on_stderr(
     monkeypatch: pytest.MonkeyPatch, json_output: bool
 ) -> None:
     """AF14.790: a run whose answers were mostly cut off says so."""
     warning = "95% of this run's latest answers were cut off at the token limit."
-    shown = {"id": RUN, "status": "completed", "warnings": [warning]}
+    shown = {**RUN_DETAIL, "warnings": [warning]}
     fake = FakeArena({f"{ROOT}/training-runs/{RUN}": shown})
 
     result = run(fake, monkeypatch, "runs", "show", RUN, json_output=json_output)
 
     assert result.exit_code == 0, result.output
-    assert (f"Warning: {warning}" in result.output) is not json_output
+    assert (f"Warning: {warning}" in result.stderr) is not json_output
+    assert warning not in result.stdout or json_output
     if json_output:
-        assert json.loads(result.output) == shown
+        assert json.loads(result.stdout) == shown

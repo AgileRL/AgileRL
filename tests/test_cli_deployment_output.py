@@ -1,0 +1,409 @@
+# Copyright 2026 AgileRL
+# SPDX-License-Identifier: Apache-2.0
+
+"""What ``agent deployments``, ``deploy``, ``rollback``, ``start`` and ``stop`` print (docs/design/af14-760-cli-output.md, "MR 3 in detail", Deployments)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from tests.arena_views import (
+    AGENT,
+    BASE_MODEL,
+    CHANGE_VIEW,
+    DEPLOYED_VIEW,
+    DEPLOYMENT,
+    EVAL_RUN,
+    LOSES_IMAGES,
+    MODEL_VERSION,
+    OTHER_VERSION,
+    REVISION_VIEW,
+)
+from tests.test_cli_account_output import printed
+from tests.test_cli_command_cleanup import ROOT, FakeArena, page, serve
+
+ON_AGENT = ("--agent", AGENT)
+DEPLOYMENTS = f"{ROOT}/deployments"
+CURRENT = f"{DEPLOYMENTS}/current"
+SHOW_ROUTE = f"{DEPLOYMENTS}/{DEPLOYMENT}"
+MANAGED = {
+    **REVISION_VIEW,
+    "servingMode": "managed",
+    "managedModel": BASE_MODEL,
+    "modelVersionLabel": None,
+    "replicas": None,
+}
+# What Arena answers for one deployment: a DeployedView, which has no managedModel.
+SERVING_VIEW = {
+    **DEPLOYED_VIEW,
+    "phase": "Serving",
+    "startedAt": "2026-12-17T07:25:00Z",
+    "billedFrom": "2026-12-17T07:19:41Z",
+    "replicas": {"desired": 2, "ready": 1},
+}
+FOLLOW = f"arena agent deployments show {DEPLOYMENT} --agent {AGENT}"
+
+
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    fake = FakeArena()
+    fake.routes |= {
+        ("GET", DEPLOYMENTS): page(REVISION_VIEW),
+        ("GET", SHOW_ROUTE): SERVING_VIEW,
+        ("PATCH", SHOW_ROUTE): DEPLOYED_VIEW,
+    }
+    yield from serve(fake)
+
+
+# deployments list
+
+
+def test_deployments_list_prints_the_seven_columns(arena: FakeArena) -> None:
+    unlabelled = {
+        **REVISION_VIEW,
+        "revision": 2,
+        "phase": "Stopped",
+        "modelVersionLabel": None,
+        "change": {**CHANGE_VIEW, "action": "rollback", "by": None},
+    }
+    managed = {
+        **MANAGED,
+        "revision": 3,
+        "change": CHANGE_VIEW,
+    }
+    arena.routes[("GET", DEPLOYMENTS)] = page(managed, unlabelled, REVISION_VIEW)
+
+    assert printed(arena, "agent", "deployments", "list", *ON_AGENT) == [
+        "Revision\tModel\tStatus\tCompute\tStarted by\tCreated\tID",
+        (
+            f"3\t{BASE_MODEL}\tServing\thosted\tdeploy, by ada@example.com\t"
+            f"2026-12-17 07:19\t{DEPLOYMENT}"
+        ),
+        (
+            f"2\t{MODEL_VERSION}\tStopped\thosted\trollback\t"
+            f"2026-12-17 07:19\t{DEPLOYMENT}"
+        ),
+        f"1\tv3\tServing\thosted\tfirst deploy\t2026-12-17 07:19\t{DEPLOYMENT}",
+    ]
+
+
+# deployments show
+
+
+def show(arena: FakeArena, **changes: Any) -> dict[str, str]:
+    """The lines ``deployments show`` prints once the revision has ``changes``, by label."""
+    arena.routes[("GET", SHOW_ROUTE)] = {**SERVING_VIEW, **changes}
+    lines = printed(arena, "agent", "deployments", "show", DEPLOYMENT, *ON_AGENT)
+    return dict(line.partition(": ")[::2] for line in lines)
+
+
+def test_deployments_show_prints_a_first_deploy_with_its_id_last(
+    arena: FakeArena,
+) -> None:
+    lines = printed(arena, "agent", "deployments", "show", DEPLOYMENT, *ON_AGENT)
+
+    assert lines == [
+        "revision: 3",
+        "model: v3",
+        "status: Serving",
+        "serving: dedicated",
+        "compute: hosted",
+        "replicas: 1 of 2 ready",
+        "started by: first deploy",
+        "created: 2026-12-17 07:19",
+        f"id: {DEPLOYMENT}",
+    ]
+
+
+def test_deployments_show_prints_every_line_of_a_revision_that_has_them_all(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", SHOW_ROUTE)] = {
+        **SERVING_VIEW,
+        "revision": 4,
+        "servingMode": "byoc",
+        "compute": "lab",
+        "promptVersionId": "01JQ0000000000000000000002",
+        "promptReference": "support:v2",
+        "scaleToZero": {"idleMinutes": 10},
+        "wakeError": "No machine was free.",
+        "reachable": False,
+        "unreachableReason": "The cluster's edge can't reach Arena.",
+        "change": {
+            **CHANGE_VIEW,
+            "evalRunId": EVAL_RUN,
+            "featureCheck": LOSES_IMAGES,
+        },
+    }
+
+    lines = printed(arena, "agent", "deployments", "show", DEPLOYMENT, *ON_AGENT)
+
+    assert lines == [
+        "revision: 4",
+        "model: v3",
+        "status: Serving, not reachable: The cluster's edge can't reach Arena.",
+        "serving: on your cluster",
+        "compute: lab",
+        "system prompt: support:v2",
+        "replicas: 1 of 2 ready",
+        "scales to zero: after 10 idle minutes",
+        "wake error: No machine was free.",
+        "started by: deploy, by ada@example.com",
+        "replaced: v2",
+        f"eval run: {EVAL_RUN}",
+        "feature check: loses images",
+        "created: 2026-12-17 07:19",
+        f"id: {DEPLOYMENT}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "model"),
+    [
+        ({"servingMode": "managed", "replicas": None}, "v3"),
+        ({"modelVersionLabel": None}, MODEL_VERSION),
+    ],
+    ids=["managed", "unlabelled"],
+)
+def test_deployments_show_names_the_model_it_serves(
+    arena: FakeArena, changes: dict[str, Any], model: str
+) -> None:
+    assert show(arena, **changes)["model"] == model
+
+
+def test_deployments_show_says_managed_serving(arena: FakeArena) -> None:
+    assert show(arena, servingMode="managed", replicas=None)["serving"] == "managed"
+
+
+@pytest.mark.parametrize(
+    ("action", "prompt", "by", "started"),
+    [
+        ("rollback", None, "ada@example.com", "rollback, by ada@example.com"),
+        ("deploy", "support:v2", None, "deploy"),
+        (
+            "prompt",
+            "support:v2",
+            "ada@example.com",
+            "prompt support:v2, by ada@example.com",
+        ),
+        ("prompt", None, None, "prompt removed"),
+    ],
+    ids=["rollback", "deploy", "prompt", "no prompt"],
+)
+def test_deployments_show_says_what_started_a_revision_and_who(
+    arena: FakeArena, action: str, prompt: str | None, by: str | None, started: str
+) -> None:
+    change = {
+        **CHANGE_VIEW,
+        "action": action,
+        "by": None if by is None else {**CHANGE_VIEW["by"], "email": by},
+    }
+
+    assert show(arena, promptReference=prompt, change=change)["started by"] == started
+
+
+def test_deployments_show_names_an_unlabelled_replaced_version_by_its_id(
+    arena: FakeArena,
+) -> None:
+    change = {**CHANGE_VIEW, "fromModelVersionLabel": None}
+
+    assert show(arena, change=change)["replaced"] == OTHER_VERSION
+
+
+def test_deployments_show_says_a_feature_check_found_nothing(arena: FakeArena) -> None:
+    passed = {**LOSES_IMAGES, "ok": True, "warnings": []}
+
+    shown = show(arena, change={**CHANGE_VIEW, "featureCheck": passed})
+
+    assert shown["feature check"] == "ok"
+
+
+# deployments update
+
+
+@pytest.mark.parametrize(
+    ("minutes", "setting", "said"),
+    [
+        ("10", {"idleMinutes": 10}, "Scales to zero after 10 idle minutes."),
+        ("off", None, "Scale to zero is off."),
+    ],
+)
+def test_deployments_update_says_when_it_scales_to_zero(
+    arena: FakeArena, minutes: str, setting: dict[str, int] | None, said: str
+) -> None:
+    arena.routes[("PATCH", SHOW_ROUTE)] = {**DEPLOYED_VIEW, "scaleToZero": setting}
+
+    lines = printed(
+        *(arena, "agent", "deployments", "update", DEPLOYMENT),
+        *("--scale-to-zero", minutes, *ON_AGENT),
+    )
+
+    assert lines == [said]
+
+
+# deploy, rollback, start, stop and prompts serve
+
+DEPLOY = ("deploy", "--version", MODEL_VERSION)
+SERVE_PROMPT = ("prompts", "serve", "support:v2")
+CHANGES = pytest.mark.parametrize(
+    ("command", "route"),
+    [
+        (DEPLOY, DEPLOYMENTS),
+        (("rollback",), f"{ROOT}/rollback"),
+        (("start",), f"{CURRENT}/start"),
+        (SERVE_PROMPT, f"{CURRENT}/prompt"),
+    ],
+    ids=["deploy", "rollback", "start", "prompts serve"],
+)
+
+
+def asks_then_takes(arena: FakeArena, route: str, *refusals: dict[str, Any]) -> None:
+    """Arena refuses the change with each of ``refusals``, then makes it."""
+    answers = [(409, refusal) for refusal in refusals] + [(202, DEPLOYED_VIEW)]
+    arena.routes[("POST", route)] = lambda _query: answers.pop(0)
+
+
+def price(usd: float) -> dict[str, Any]:
+    """A PriceNotConfirmedView."""
+    return {
+        "error": "PriceNotConfirmed",
+        "description": "Confirm the price.",
+        "pricePerHourUsd": usd,
+    }
+
+
+@CHANGES
+def test_the_price_of_a_change_goes_to_stderr_as_money(
+    arena: FakeArena, command: tuple[str, ...], route: str
+) -> None:
+    asks_then_takes(arena, route, price(3.6))
+
+    result = arena.agent(*command, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "This deployment bills $3.60 an hour on GPUs." in result.stderr.splitlines()
+    [line] = result.stdout.splitlines()
+    assert "evision 3" in line
+    assert "bills" not in line
+
+
+@pytest.mark.parametrize(
+    ("command", "route"),
+    [(DEPLOY, DEPLOYMENTS), (("rollback",), f"{ROOT}/rollback")],
+    ids=["deploy", "rollback"],
+)
+def test_a_change_of_url_goes_to_stderr(
+    arena: FakeArena, command: tuple[str, ...], route: str
+) -> None:
+    old, new = "https://support.old.test", "https://support.new.test"
+    asks_then_takes(
+        arena,
+        route,
+        {
+            "error": "UrlChangeNotConfirmed",
+            "description": "This moves the agent.",
+            "currentUrl": old,
+            "newUrl": new,
+        },
+    )
+
+    result = arena.agent(*command, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert old in result.stderr
+    assert new in result.stderr
+    assert old not in result.stdout
+    assert new not in result.stdout
+
+
+def test_what_callers_lose_and_arenas_warnings_go_to_stderr(arena: FakeArena) -> None:
+    arena.routes[("POST", DEPLOYMENTS)] = {
+        "changeId": "01JC0000000000000000000009",
+        "deployment": DEPLOYED_VIEW,
+        "warnings": ["No finished eval found."],
+        "featureCheck": {
+            **LOSES_IMAGES,
+            "candidate": {"readsImages": True, "contextTokens": 2048},
+            "warnings": ["context"],
+        },
+    }
+
+    result = arena.agent(*DEPLOY, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "No finished eval found." in result.stderr
+    assert "Calls longer than 2,048 tokens will be refused." in " ".join(
+        result.stderr.split()
+    )
+    assert result.stdout.splitlines() == [
+        f"Revision 3 is Pending on hosted. '{FOLLOW}' shows when it serves."
+    ]
+
+
+@pytest.mark.parametrize(("usd", "shown"), [(3.6, "$3.60"), (1234.5, "$1,234.50")])
+def test_a_deploys_quote_is_money_on_stdout(
+    arena: FakeArena, usd: float, shown: str
+) -> None:
+    arena.routes[("POST", f"{DEPLOYMENTS}/quote")] = {
+        "pricePerHourUsd": usd,
+        "resourceClassName": "l4x1",
+    }
+
+    assert printed(arena, "agent", *DEPLOY, "--quote", *ON_AGENT) == [
+        f"This deploy bills {shown} an hour on l4x1."
+    ]
+
+
+def test_a_price_that_moved_is_money(arena: FakeArena) -> None:
+    asks_then_takes(arena, DEPLOYMENTS, price(2.5), price(3.5))
+
+    result = arena.agent(*DEPLOY, "--yes")
+
+    assert result.exit_code == 1
+    assert "The price moved to $3.50 an hour" in " ".join(result.stderr.split())
+
+
+def test_stop_says_what_it_stops_and_how_to_serve_again(arena: FakeArena) -> None:
+    arena.routes[("POST", f"{CURRENT}/stop")] = {**DEPLOYED_VIEW, "phase": "Serving"}
+
+    assert printed(arena, "agent", "stop", "--yes", *ON_AGENT) == [
+        f"Stopping revision 3. 'arena agent start --agent {AGENT}' serves it again."
+    ]
+
+
+# --json
+
+
+def test_json_of_a_deployment_update_is_arenas_reply(arena: FakeArena) -> None:
+    result = arena.agent(
+        *("deployments", "update", DEPLOYMENT, "--scale-to-zero", "10"),
+        json_output=True,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == DEPLOYED_VIEW
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    ("args", "path", "reply"),
+    [
+        (("list",), DEPLOYMENTS, page({**REVISION_VIEW, "change": CHANGE_VIEW})),
+        (("show", DEPLOYMENT), SHOW_ROUTE, SERVING_VIEW),
+    ],
+    ids=["list", "show"],
+)
+def test_json_of_the_history_is_arenas_reply(
+    arena: FakeArena, args: tuple[str, ...], path: str, reply: Any
+) -> None:
+    arena.routes[("GET", path)] = reply
+
+    result = arena.agent("deployments", *args, json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == reply
+    assert result.stderr == ""

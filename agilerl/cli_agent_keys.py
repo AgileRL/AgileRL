@@ -164,12 +164,10 @@ def show_created_key(created: dict) -> None:
     error_console.print(
         f"Made agent key {created['label']} (ending {created['secretLastFour']}, id {created['id']}).",
         markup=False,
-        soft_wrap=True,
     )
     error_console.print(
         f"Set it with: export {AGENT_KEY_ENV}=<the key above>",
         markup=False,
-        soft_wrap=True,
     )
 
 

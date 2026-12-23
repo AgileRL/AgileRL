@@ -18,6 +18,7 @@ from click.testing import CliRunner
 
 from agilerl.cli import main
 from tests.arena_views import JUDGE_OPTIONS
+from tests.test_cli_eval_output import RESOLVED_SUITE
 
 AGENT = "01JF8Z5R2M3N4P5Q6R7S8T9V0W"
 USER_REF = {
@@ -63,6 +64,8 @@ def answer(method: str, path: str) -> tuple[int, Any]:
         return 200, [FILE_VIEW]
     if method == "GET" and rest[1:] == ["versions"]:
         return 200, [VERSION_VIEW]
+    if rest[1:] == ["resolved"]:
+        return 200, RESOLVED_SUITE
     if method in ("PUT", "PATCH"):
         return 200, FILE_VIEW
     if method == "POST" and rest[1:] == ["archive"]:

@@ -45,6 +45,7 @@ from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import ClusterOutputs, TerraformRunner
 from agilerl.cli import main
 from agilerl.exceptions import ArenaConflictError
+from tests.arena_views import AGENT, DATASET, DATASET_VIEW, ESCAPED, RAW
 
 from .nebius_world import World
 from .test_aws_cilium_agents import NEW, OLD
@@ -2713,3 +2714,231 @@ def test_providers_prints_every_cloud_the_api_lists(arena: FakeArena) -> None:
 
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == listed
+
+
+# Control characters in what the commands say (docs/design/af14-760-cli-output.md, "MR 3 in detail").
+
+RAW_CLUSTER = {**CLUSTER_VIEW, "name": RAW}
+RECONNECTED = {**RAW_CLUSTER, "tokens": [{"id": "tok-3", "supersededBy": "tok-4"}]}
+
+
+def serve_connect(arena: FakeArena, view: dict[str, Any]) -> None:
+    """Arena registers or reinstalls the cluster, which then reads ``view``."""
+    arena.routes |= {
+        ("POST", "clusters"): {**registered(), "cluster": view},
+        ("POST", f"clusters/{CLUSTER}/reinstall"): reinstalled("tok-3.secret"),
+        ("POST", f"clusters/{CLUSTER}/install-package"): package(
+            {"secrets/cluster-token": "tok-3.secret"}
+        ),
+        ("GET", f"clusters/{CLUSTER}"): view,
+        ("GET", f"clusters/{CLUSTER}/resource-classes/suggested"): {"suggestions": []},
+    }
+
+
+@pytest.fixture
+def passing_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every check of the Kubernetes cluster passes."""
+    monkeypatch.setattr(
+        cli_cluster,
+        "run_preflight",
+        lambda *_: [PreflightCheck("version", CheckStatus.PASS, "1.33")],
+    )
+
+
+@pytest.mark.usefixtures("kubernetes", "passing_preflight")
+@pytest.mark.parametrize("command", ["connect", "reconnect"])
+def test_control_characters_in_a_connected_clusters_name_print_as_escapes(
+    arena: FakeArena, tmp_path: Path, command: str
+) -> None:
+    serve_connect(arena, RECONNECTED)
+    file = write(tmp_path, {"name": "acme-gpu"})
+    args = ["-f", file] if command == "connect" else [CLUSTER]
+
+    result = run(command, *args, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert ESCAPED in result.stdout
+    assert "\x07" not in result.output
+
+
+@pytest.mark.usefixtures("kubernetes", "passing_preflight")
+def test_control_characters_in_a_class_connect_suggests_print_as_escapes(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    serve_connect(arena, RECONNECTED | {"name": "acme-gpu"})
+    arena.routes |= {
+        ("GET", f"clusters/{CLUSTER}/resource-classes/suggested"): {
+            "suggestions": [{"name": RAW, "description": RAW, "shape": "h100x8"}]
+        },
+        ("POST", f"clusters/{CLUSTER}/resource-classes"): CLASS_VIEW,
+    }
+
+    result = run("connect", "-f", write(tmp_path, {"name": "acme-gpu"}), "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.count(ESCAPED) == 2
+    assert "\x07" not in result.output
+
+
+@pytest.mark.usefixtures("kubernetes")
+def test_control_characters_in_why_arena_refused_a_cluster_print_as_escapes(
+    arena: FakeArena,
+) -> None:
+    serve_connect(arena, {**RECONNECTED, "status": "Unsupported", "lastError": RAW})
+
+    result = run("reconnect", CLUSTER, "--yes")
+
+    assert result.exit_code == 1
+    assert ESCAPED in result.stderr
+    assert "\x07" not in result.output
+
+
+@pytest.mark.usefixtures("kubernetes", "passing_preflight")
+def test_control_characters_in_the_last_error_of_a_cluster_that_never_connects_print_as_escapes(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    serve_connect(arena, {**CLUSTER_VIEW, "status": "Disconnected", "lastError": RAW})
+    file = write(tmp_path, {"name": "acme-gpu"})
+
+    result = run("connect", "-f", file, "--wait-timeout", "0", "--yes")
+
+    assert result.exit_code == 1
+    assert "did not connect within 0s" in " ".join(result.stderr.split())
+    assert ESCAPED in result.stderr
+    assert "\x07" not in result.output
+
+
+def test_control_characters_in_a_renewed_clusters_name_print_as_escapes(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("POST", f"clusters/{CLUSTER}/credential/renewal")] = RAW_CLUSTER
+
+    result = run("credential", "renew", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert ESCAPED in result.stdout
+    assert "\x07" not in result.output
+
+
+def test_control_characters_in_an_upgrades_chart_and_roles_print_as_escapes(
+    arena: FakeArena,
+) -> None:
+    upgrade = {
+        **OPERATOR_UPGRADE,
+        "reported": {"chart_version": RAW},
+        "target": {"chart_version": RAW},
+        "needsClusterAdmin": True,
+        "rbacDiff": [
+            {"clusterRole": RAW, "kind": "Role", "added": [GRANT], "removed": []}
+        ],
+    }
+    arena.routes |= {
+        ("GET", f"clusters/{CLUSTER}"): CLUSTER_VIEW,
+        ("GET", f"clusters/{CLUSTER}/operator-upgrade"): upgrade,
+        ("POST", f"clusters/{CLUSTER}/operator-upgrade"): upgrade,
+    }
+
+    result = run("upgrade", CLUSTER, "--yes", "--rbac-applied")
+
+    assert result.exit_code == 0, result.output
+    lines = result.stdout.splitlines()
+    assert f"Operator chart {ESCAPED} -> {ESCAPED}" in lines
+    assert f"RBAC {ESCAPED} Role: +1 -0 grants" in lines
+    assert ESCAPED in lines[-1]
+
+
+@pytest.mark.parametrize(
+    ("reported", "step"),
+    [("1.1.2" + RAW, "already runs"), ("1.0.0", "a cluster admin upgrades it")],
+    ids=["already there", "can't upgrade"],
+)
+def test_control_characters_in_a_chart_not_upgraded_to_print_as_escapes(
+    arena: FakeArena, reported: str, step: str
+) -> None:
+    arena.routes |= {
+        ("GET", f"clusters/{CLUSTER}"): CLUSTER_VIEW,
+        ("GET", f"clusters/{CLUSTER}/operator-upgrade"): {
+            **OPERATOR_UPGRADE,
+            "reported": {"chart_version": reported},
+            "target": {"chart_version": "1.1.2" + RAW},
+            "upgradeAvailable": False,
+        },
+    }
+
+    result = run("upgrade", CLUSTER, "--yes")
+
+    assert step in " ".join(result.output.split())
+    assert ESCAPED in result.output
+    assert "\x07" not in result.output
+
+
+# Compact doesn't wrap a note (docs/design/af14-760-cli-output.md, "Rules for every command", 7).
+
+UNINSTALL = (
+    "helm uninstall arena-byoc-agent --namespace arena, or, for a cluster Arena "
+    f"created, arena clusters destroy {CLUSTER}"
+)
+
+
+@pytest.mark.usefixtures("kubernetes", "passing_preflight")
+@pytest.mark.parametrize(
+    ("args", "routes", "stream", "note"),
+    [
+        pytest.param(
+            ("clusters", "connect", "-f", "BODY", "--yes"),
+            {("POST", "clusters"): registered()},
+            "stderr",
+            (
+                f"Cluster {CLUSTER} is registered. Fix the error, then run "
+                f"'arena clusters reconnect {CLUSTER}'."
+            ),
+            id="connect, once registered",
+        ),
+        pytest.param(
+            ("clusters", "remove", CLUSTER, "--yes"),
+            {("DELETE", f"clusters/{CLUSTER}"): {"outcome": "deregistering"}},
+            "stdout",
+            (
+                "The operator is removing its job namespaces; then the cluster leaves "
+                f"Arena. After that, uninstall the operator: {UNINSTALL}"
+            ),
+            id="remove",
+        ),
+        pytest.param(
+            ("clusters", "remove", CLUSTER, "--yes"),
+            {("DELETE", f"clusters/{CLUSTER}"): {"outcome": "archived"}},
+            "stdout",
+            (
+                "Removed. The operator could not clean up, so uninstall it yourself: "
+                f"{UNINSTALL}"
+            ),
+            id="remove, operator gone",
+        ),
+        pytest.param(
+            ("agent", "datasets", "stats", DATASET, "--agent", AGENT),
+            {("GET", f"agents/{AGENT}/datasets/{DATASET}"): DATASET_VIEW},
+            "stdout",
+            (
+                "No column stats: its rows are not checked yet, or it is made of "
+                "traces Arena saved."
+            ),
+            id="datasets stats",
+        ),
+    ],
+)
+def test_a_long_note_is_one_compact_line(
+    arena: FakeArena,
+    tmp_path: Path,
+    args: tuple[str, ...],
+    routes: dict[tuple[str, str], Any],
+    stream: str,
+    note: str,
+) -> None:
+    arena.routes |= routes
+    file = write(tmp_path, {"name": "acme-gpu"})
+
+    result = CliRunner().invoke(
+        main, [file if arg == "BODY" else arg for arg in args], env={"COLUMNS": "80"}
+    )
+
+    assert note in getattr(result, stream).splitlines()

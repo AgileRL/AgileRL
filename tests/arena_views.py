@@ -1,7 +1,7 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
-"""Arena's replies about one agent and its data, with every field Arena sends (``platform/frontend/src/api-types``)."""
+"""Arena's replies about one agent, its data, its runs and its deployments, with every field Arena sends (``platform/frontend/src/api-types``)."""
 
 from __future__ import annotations
 
@@ -230,6 +230,399 @@ SESSION_VIEW: dict[str, Any] = {
     "last_turn_at": UPDATED_AT,
     "turns": 1200,
 }
+RUN = "01JR0000000000000000000001"
+CHECKPOINT = "01JC0000000000000000000002"
+SUITE_RUN = "01JY0000000000000000000001"
+EVAL_RUN = "01JX0000000000000000000001"
+OTHER_VERSION = "01JV0000000000000000000002"
+BASE_MODEL = "Qwen/Qwen3.6-35B-A3B"
+ADA = {
+    "id": "01JU0000000000000000000001",
+    "email": "ada@example.com",
+    "name": "Ada Lovelace",
+}
+# A CheckpointView of a run's best and last checkpoint.
+CHECKPOINT_VIEW: dict[str, Any] = {
+    "id": CHECKPOINT,
+    "step": 2,
+    "isBest": True,
+    "isLast": True,
+    "evalLoss": 0.4,
+    "modelVersionId": MODEL_VERSION,
+    "createdAt": UPDATED_AT,
+}
+# A TrainingRunQuoteEval that scores every eval of the suite.
+RUN_QUOTE_EVAL: dict[str, Any] = {
+    "hours": 1.0,
+    "usd": 15.02,
+    "skipped": [],
+    "allSkipped": False,
+    "noEvalReason": None,
+}
+# A TrainingRunQuote: 1.27 h at $27.53, then $15.02 of eval.
+RUN_QUOTE: dict[str, Any] = {
+    "compute": "hosted",
+    "resourceClass": "l40sx4",
+    "gpuType": "l40s",
+    "gpusPerNode": 4,
+    "numNodes": 1,
+    "hourlyUsd": 27.53,
+    "steps": 12,
+    "stepSeconds": 380.0,
+    "fullLengthRows": False,
+    "contextLength": 8192,
+    "hours": 1.27,
+    "estimateUsd": 49.98,
+    "teacher": None,
+    "eval": RUN_QUOTE_EVAL,
+    "judge": None,
+    "classes": [],
+    "baseModel": BASE_MODEL,
+}
+# A TrainingRunView of a reinforcement run under way on an environment.
+RUN_VIEW: dict[str, Any] = {
+    "id": RUN,
+    "agentId": AGENT,
+    "name": "support-cispo",
+    "description": None,
+    "trainingType": "reinforcement",
+    "compute": "hosted",
+    "phase": "Running",
+    "waitingReason": None,
+    "waitingMessage": None,
+    "failureReason": None,
+    "failureCode": None,
+    "stopRequested": False,
+    "estimateUsd": 49.98,
+    "costUsd": 27.53,
+    "refundUsd": 0.0,
+    "createdAt": CREATED_AT,
+    "updatedAt": UPDATED_AT,
+    "promptVersionId": None,
+    "promptReference": None,
+    "harness": None,
+    "harnessConfig": None,
+    "baseModel": BASE_MODEL,
+    "datasetId": None,
+    "datasetVersionId": None,
+    "datasetReference": None,
+    "datasetSessionCount": None,
+    "progress": {"step": 3, "steps": 12, "elapsedSeconds": 800, "secondsLeft": 2400},
+    "result": None,
+}
+# A TrainingRunDetailView of RUN_VIEW.
+RUN_DETAIL: dict[str, Any] = {
+    **RUN_VIEW,
+    "manifest": {
+        "training_type": "reinforcement",
+        "environment": "gsm:v1",
+        "compute": "hosted",
+    },
+    "quote": RUN_QUOTE,
+    "checkpoints": [],
+    "bestCheckpoint": None,
+    "trainedSeconds": None,
+    "bestEvalLoss": None,
+    "afterRunEval": None,
+    "warnings": [],
+}
+SCORE = {"point": "0.8200", "lower": "0.7900", "upper": "0.8500"}
+# An EvalResult with no comparison.
+EVAL_RESULT: dict[str, Any] = {
+    "score": SCORE,
+    "evaluatedAt": UPDATED_AT,
+    "evalRunId": EVAL_RUN,
+    "judged": 248,
+    "warning": None,
+}
+# A VersionComparison with the version live when the eval was planned.
+COMPARISON: dict[str, Any] = {
+    "comparisonId": "01JM0000000000000000000001",
+    "versusModelVersionId": OTHER_VERSION,
+    "versusIsLive": True,
+    "versusManagedBase": False,
+    "winOrTieRate": "0.6200",
+    "outcomes": {"wins": 100, "ties": 54, "losses": 94},
+    "notJudged": None,
+    "scoreChange": {"point": "0.0500", "lower": "0.0100", "upper": "0.0900"},
+    "outcome": "improved",
+    "scoredPairs": 248,
+    "judgedPairs": 248,
+    "rubricVersionId": "01JB0000000000000000000001",
+    "comparedAt": UPDATED_AT,
+}
+# An EvalReport with no scored row to show.
+EVAL_REPORT: dict[str, Any] = {
+    "summary": {
+        "version": 2,
+        "evalRunId": EVAL_RUN,
+        "scoredAt": UPDATED_AT,
+        "modelVersionId": MODEL_VERSION,
+        "datasetVersionId": "01JW0000000000000000000002",
+        "environmentVersionId": None,
+        "episodes": None,
+        "rubricVersionId": "01JB0000000000000000000001",
+        "judgeModel": "zai-org/GLM-5.3-Flash",
+        "score": SCORE,
+        "conversations": 248,
+        "errored": 0,
+        "heldOut": 248,
+        "leakGuardDropped": 0,
+        "sessionsWithTools": 0,
+        "multiTurnSessions": 12,
+        "latencyP50Ms": 900,
+        "latencyP95Ms": 2100,
+        "ttftP50Ms": 336,
+        "ttftP95Ms": 480,
+        "meanOutputTokens": 210.5,
+        "costUsd": "1.2345",
+        "tokens": {
+            "model": {"input": 100000, "output": 52000},
+            "judge": {"input": 300000, "output": 25000},
+        },
+        "endReasons": {},
+    },
+    "distribution": [],
+    "areas": [],
+}
+# An EvalRunView of a dataset eval that succeeded.
+EVAL_RUN_VIEW: dict[str, Any] = {
+    "id": EVAL_RUN,
+    "trigger": "user",
+    "trainingRunId": None,
+    "candidateModelVersionId": MODEL_VERSION,
+    "baselineModelVersionId": OTHER_VERSION,
+    "harness": None,
+    "harnessConfig": None,
+    "prompt": "support:v4",
+    "takesPrompt": True,
+    "createdAt": CREATED_AT,
+    "report": EVAL_REPORT,
+    "phase": "Succeeded",
+    "message": None,
+    "result": EVAL_RESULT,
+}
+# A SuiteRunModel.
+SCORED_MODEL: dict[str, Any] = {
+    "id": MODEL_VERSION,
+    "displayName": "support-cispo, best",
+    "label": None,
+    "baseModel": BASE_MODEL,
+}
+LIVE_MODEL: dict[str, Any] = {
+    "id": OTHER_VERSION,
+    "displayName": "v2",
+    "label": "v2",
+    "baseModel": BASE_MODEL,
+}
+# A SuiteRunEvalView that succeeded.
+SUITE_EVAL: dict[str, Any] = {
+    "name": "triage-gold",
+    "evalVersionId": "01JT0000000000000000000001",
+    "evalRunId": EVAL_RUN,
+    "reused": False,
+    "passIf": None,
+    "phase": "Succeeded",
+    "message": None,
+    "skipped": None,
+    "window": None,
+    "prompt": "support:v4",
+    "takesPrompt": True,
+    "comparison": None,
+    "notCompared": None,
+    "result": {
+        "score": SCORE,
+        "conversations": 248,
+        "costUsd": "1.2345",
+        "latencyP50Ms": 900,
+        "ttftP50Ms": 336,
+    },
+}
+# An EvalSuiteRunView that compares with no version.
+SUITE_RUN_VIEW: dict[str, Any] = {
+    "id": SUITE_RUN,
+    "model": SCORED_MODEL,
+    "suite": {
+        "name": "release",
+        "versionId": "01JT0000000000000000000009",
+        "version": 1,
+        "reference": "release:v1",
+    },
+    "compareWith": None,
+    "forComparisonOf": None,
+    "trigger": "user",
+    "trainingRunId": None,
+    "state": "succeeded",
+    "createdAt": CREATED_AT,
+    "evals": [SUITE_EVAL],
+}
+# An EvalSuiteRunQuoteJudge.
+EVAL_QUOTE_JUDGE: dict[str, Any] = {
+    "model": "zai-org/GLM-5.3-Flash",
+    "inputUsdPerMtok": 0.1,
+    "outputUsdPerMtok": 0.4,
+}
+# An EvalSuiteRunQuoteEval of a new eval of prompt-and-answer rows on GPUs.
+EVAL_QUOTE_LINE: dict[str, Any] = {
+    "name": "triage-gold",
+    "modelVersionId": MODEL_VERSION,
+    "forComparison": False,
+    "reusedEvalRunId": None,
+    "skipped": None,
+    "window": None,
+    "heldOutRows": 248,
+    "heldOutRowsEstimated": False,
+    "gpuHours": 0.5,
+    "gpuUsd": 1.5,
+    "cpuHours": 0.0,
+    "cpuUsd": 0.0,
+    "judge": EVAL_QUOTE_JUDGE,
+    "judgeUsd": 0.42,
+    "callsUsd": 0.0,
+    "estimateUsd": 1.92,
+    "prompt": "support:v4",
+    "takesPrompt": True,
+    "sourceKind": "promptAndAnswer",
+}
+# An EvalSuiteRunQuoteGpu.
+EVAL_QUOTE_GPU: dict[str, Any] = {
+    "modelVersionId": MODEL_VERSION,
+    "baseModel": BASE_MODEL,
+    "shape": "l40sx1",
+    "hourlyUsd": 3.0,
+    "reason": None,
+}
+EVAL_QUOTE: dict[str, Any] = {
+    "compute": "hosted",
+    "gpus": [EVAL_QUOTE_GPU],
+    "cpuNode": None,
+    "judge": EVAL_QUOTE_JUDGE,
+    "evals": [
+        EVAL_QUOTE_LINE,
+        {
+            **EVAL_QUOTE_LINE,
+            "name": "triage-traffic",
+            "heldOutRows": 81,
+            "heldOutRowsEstimated": True,
+            "gpuHours": 0.4,
+            "gpuUsd": 1.2,
+            "judgeUsd": 0.19,
+            "estimateUsd": 1.39,
+            "prompt": None,
+            "takesPrompt": False,
+            "sourceKind": "traces",
+        },
+    ],
+    "totalUsd": 3.31,
+    "complete": True,
+}
+# A ModelVersionListItem of a run's best checkpoint.
+VERSION_ITEM: dict[str, Any] = {
+    "id": MODEL_VERSION,
+    "displayName": "support-cispo, best",
+    "label": None,
+    "createdAt": CREATED_AT,
+    "createdBy": ADA,
+    "kind": "checkpoint",
+    "baseModel": BASE_MODEL,
+    "checkpoint": {
+        "trainingRunId": RUN,
+        "trainingRunName": "support-cispo",
+        "step": 2,
+        "savedAt": CREATED_AT,
+    },
+    "trainedOn": None,
+    "contextTokens": 262144,
+    "live": False,
+    "liveCompute": None,
+    "inRegistry": True,
+    "registryReason": "best",
+    "latestEval": None,
+}
+# A ModelVersionView of VERSION_ITEM.
+VERSION_VIEW: dict[str, Any] = {
+    "id": MODEL_VERSION,
+    "displayName": "support-cispo, best",
+    "agentId": AGENT,
+    "checkpointId": CHECKPOINT,
+    "baseModel": BASE_MODEL,
+    "inRegistry": True,
+    "registryReason": "best",
+    "createdAt": CREATED_AT,
+}
+# A ComparedVersion Arena knows nothing more of.
+COMPARED_VERSION: dict[str, Any] = {
+    "version": VERSION_ITEM,
+    "latestEvalDetails": None,
+    "featureCheck": None,
+    "featureCheckUnavailable": None,
+    "servingHistory": [],
+    "recentCalls": None,
+    "latestEnvironmentEval": None,
+}
+# A FeatureCheck of a candidate that reads no images.
+LOSES_IMAGES: dict[str, Any] = {
+    "ok": False,
+    "checkedAt": UPDATED_AT,
+    "candidateModelVersionId": MODEL_VERSION,
+    "current": {"readsImages": True, "contextTokens": 262144},
+    "candidate": {"readsImages": False, "contextTokens": 262144},
+    "warnings": ["images"],
+}
+# A DeploymentRevisionView of a first deploy on GPUs.
+REVISION_VIEW: dict[str, Any] = {
+    **DEPLOYMENT_VIEW,
+    "servingMode": "dedicated",
+    "managedModel": None,
+    "billedFrom": CREATED_AT,
+    "replicas": {"desired": 2, "ready": 1},
+    "createdAt": CREATED_AT,
+    "modelVersionLabel": "v3",
+    "change": None,
+}
+# A DeploymentChangeView of a deploy with no eval.
+CHANGE_VIEW: dict[str, Any] = {
+    "action": "deploy",
+    "by": ADA,
+    "createdAt": CREATED_AT,
+    "fromModelVersionId": OTHER_VERSION,
+    "fromModelVersionLabel": "v2",
+    "evalRunId": None,
+    "eval": None,
+    "featureCheck": None,
+}
+# A DeployedView of a first deploy on GPUs.
+DEPLOYED_VIEW: dict[str, Any] = {
+    "orgFirstDeployment": False,
+    "id": DEPLOYMENT,
+    "revision": 3,
+    "modelVersionId": MODEL_VERSION,
+    "modelVersionLabel": "v3",
+    "servingMode": "dedicated",
+    "phase": "Pending",
+    "scaleToZero": None,
+    "idleSince": None,
+    "wakingSince": None,
+    "wakeError": None,
+    "suspendedBy": None,
+    "live": True,
+    "compute": "hosted",
+    "replacesDeploymentId": None,
+    "targetClusterId": None,
+    "resourceClassName": "l4x1",
+    "pricePerHourUsd": 3.6,
+    "conditions": [],
+    "createdAt": CREATED_AT,
+    "startedAt": None,
+    "stoppedAt": None,
+    "promptVersionId": None,
+    "promptReference": None,
+    "billedFrom": None,
+    "replicas": None,
+    "change": None,
+    "reachable": True,
+    "unreachableReason": None,
+}
 # What a fake answers to a write whose reply the test doesn't look at: the fields of every view above.
 ANY_WRITE = {
     **AGENT_VIEW,
@@ -240,4 +633,10 @@ ANY_WRITE = {
     **FILE_VIEW,
     **FILE_DETAIL,
     **DATASET_VERSION_VIEW,
+    **VERSION_VIEW,
+    **EVAL_RUN_VIEW,
+    **SUITE_RUN_VIEW,
+    **RUN_DETAIL,
+    **DEPLOYED_VIEW,
+    "name": "support",
 }

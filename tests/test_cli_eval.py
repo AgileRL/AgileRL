@@ -42,6 +42,7 @@ QUOTE = {
             "reason": None,
         }
     ],
+    "cpuNode": None,
     "judge": {
         "model": "openai/gpt-4.1",
         "inputUsdPerMtok": 2.0,
@@ -59,8 +60,17 @@ QUOTE = {
             "sourceKind": "promptAndAnswer",
             "heldOutRows": 10,
             "heldOutRowsEstimated": True,
+            "window": None,
+            "cpuHours": 0.0,
+            "cpuUsd": 0.0,
+            "callsUsd": 0.0,
             "gpuHours": 1.0,
             "gpuUsd": 1.0,
+            "judge": {
+                "model": "openai/gpt-4.1",
+                "inputUsdPerMtok": 2.0,
+                "outputUsdPerMtok": 8.0,
+            },
             "judgeUsd": 3.65,
             "estimateUsd": 4.65,
         },
@@ -70,12 +80,18 @@ QUOTE = {
             "forComparison": False,
             "reusedEvalRunId": None,
             "skipped": {"reason": "DatasetMissing", "message": "No dataset nowhere."},
+            "window": None,
             "prompt": None,
             "takesPrompt": False,
             "sourceKind": None,
             "heldOutRows": None,
+            "heldOutRowsEstimated": False,
+            "cpuHours": 0.0,
+            "cpuUsd": 0.0,
+            "callsUsd": 0.0,
             "gpuHours": 0.0,
             "gpuUsd": 0.0,
+            "judge": None,
             "judgeUsd": 0.0,
             "estimateUsd": 0.0,
         },
@@ -86,7 +102,12 @@ QUOTE = {
 # An EvalSuiteRunView of suite release v1: refunds pending, faq skipped.
 SUITE_RUN = {
     "id": RUN,
-    "model": {"id": MODEL, "label": None, "baseModel": "Qwen/Qwen3-8B"},
+    "model": {
+        "id": MODEL,
+        "displayName": "support, best",
+        "label": None,
+        "baseModel": "Qwen/Qwen3-8B",
+    },
     "suite": {
         "name": "release",
         "versionId": "01JF8Z5R2M3N4P5Q6R7S8T9V0S",
@@ -106,11 +127,15 @@ SUITE_RUN = {
             "evalRunId": "01JF8Z5R2M3N4P5Q6R7S8T9V2B",
             "reused": False,
             "passIf": None,
+            "message": None,
+            "window": None,
             "phase": "Pending",
             "skipped": None,
             "prompt": "support:v4",
             "takesPrompt": True,
             "result": None,
+            "comparison": None,
+            "notCompared": None,
         },
         {
             "name": "faq",
@@ -118,11 +143,15 @@ SUITE_RUN = {
             "evalRunId": None,
             "reused": False,
             "passIf": None,
+            "message": None,
+            "window": None,
             "phase": None,
             "skipped": {"reason": "DatasetMissing", "message": "No dataset nowhere."},
             "prompt": None,
             "takesPrompt": False,
             "result": None,
+            "comparison": None,
+            "notCompared": None,
         },
     ],
 }
@@ -755,8 +784,8 @@ def test_quote_shows_an_estimated_held_out_count_as_about_that_many(
     )
 
     assert table.exit_code == 0, table.output
-    assert '"heldOutRows": "about 10"' in table.output
-    assert "heldOutRowsEstimated" not in table.output
+    [row] = [line for line in table.stdout.splitlines() if line.startswith("refunds\t")]
+    assert row.split("\t")[1] == "about 10"
     assert json.loads(raw.output)["evals"][0]["heldOutRowsEstimated"] is True
 
 
@@ -770,50 +799,71 @@ def quoting_judges(judges: list[dict[str, Any] | None]) -> dict[str, Any]:
     return {**QUOTE, "evals": lines}
 
 
-@pytest.mark.parametrize("json_flag", [(), ("--json",)], ids=["default", "json"])
-def test_quote_prints_each_lines_judge(
-    fake_arena: FakeArena, json_flag: tuple[str, ...]
-) -> None:
-    """``arena agent eval --quote`` prints each eval line's judge as Arena returns it."""
-    judges = [
-        {
-            "model": "moonshotai/Kimi-K3.1-Pro",
-            "inputUsdPerMtok": 2.4,
-            "outputUsdPerMtok": 12.0,
-        },
-        {"model": "gpt-5-mini", "inputUsdPerMtok": 0.0, "outputUsdPerMtok": 0.0},
-        None,
-    ]
-    fake_arena.quote = quoting_judges(judges)
+JUDGES = [
+    {
+        "model": "moonshotai/Kimi-K3.1-Pro",
+        "inputUsdPerMtok": 2.4,
+        "outputUsdPerMtok": 12.0,
+    },
+    {"model": "gpt-5-mini", "inputUsdPerMtok": 0.0, "outputUsdPerMtok": 0.0},
+    None,
+]
 
+
+def columns(lines: list[str], *headings: str) -> list[tuple[str, ...]]:
+    """The cells of a compact list's rows under ``headings``."""
+    heads, *rows = [line.split("\t") for line in lines]
+    return [tuple(row[heads.index(heading)] for heading in headings) for row in rows]
+
+
+def test_quote_names_each_lines_judge(fake_arena: FakeArena) -> None:
+    fake_arena.quote = quoting_judges(JUDGES)
+
+    result = run(fake_arena, "eval", "--version", MODEL, "--quote")
+
+    assert result.exit_code == 0, result.output
+    assert columns(result.stdout.splitlines(), "Eval", "Judge") == [
+        ("eval-0", "moonshotai/Kimi-K3.1-Pro"),
+        ("eval-1", "gpt-5-mini"),
+        ("eval-2", ""),
+        ("Total", ""),
+    ]
+
+
+def quoted_json(arena: FakeArena) -> list[dict[str, Any]]:
+    """The eval lines ``arena --json agent eval --quote`` prints."""
     result = CliRunner().invoke(
         main,
-        [
-            *json_flag,
-            *("agent", "eval", "--suite", "release", "--version", MODEL),
-            *("--quote", "--agent", AGENT),
-        ],
-        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": fake_arena.url},
+        ["--json", "agent", "eval", "--version", MODEL, "--quote", "--agent", AGENT],
+        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": arena.url},
     )
 
     assert result.exit_code == 0, result.output
-    for judge in judges:
-        assert f'"judge": {json.dumps(judge)}' in result.output
+    return json.loads(result.stdout)["evals"]
 
 
-def test_quote_from_an_arena_that_sends_no_judge_per_line_still_prints(
+def test_json_quote_has_each_lines_judge_and_its_prices(fake_arena: FakeArena) -> None:
+    fake_arena.quote = quoting_judges(JUDGES)
+
+    assert [line["judge"] for line in quoted_json(fake_arena)] == JUDGES
+
+
+def test_eval_with_an_arena_that_sends_no_prompt_or_judge_per_line_still_starts(
     fake_arena: FakeArena,
 ) -> None:
-    """``arena agent eval --quote`` still prints a quote whose eval lines carry no ``judge`` field."""
-    assert all("judge" not in line for line in fake_arena.quote["evals"])
+    newer = ("prompt", "takesPrompt", "sourceKind", "judge")
+    fake_arena.quote = {
+        **QUOTE,
+        "evals": [
+            {name: value for name, value in line.items() if name not in newer}
+            for line in QUOTE["evals"]
+        ],
+    }
 
-    result = run(
-        fake_arena, "eval", "--suite", "release", "--version", MODEL, "--quote"
-    )
+    result = run(fake_arena, "eval", "--version", MODEL, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "refunds" in result.output
-    assert "4.65" in result.output
+    assert f"Started eval run {RUN} (about $4.65)." in result.stdout.splitlines()
 
 
 def test_eval_runs_list_with_no_flags_prints_the_runs(fake_arena: FakeArena) -> None:
@@ -978,7 +1028,8 @@ def test_eval_prints_the_system_prompt_each_eval_sends(
     result = run(fake_arena, "eval", "--version", MODEL, *yes)
 
     line = "refunds: system prompt support:v4"
-    assert line in result.output
+    assert line in result.stderr.splitlines()
+    assert "system prompt" not in result.stdout
     if not yes:
         assert result.output.index(line) < result.output.index("--yes")
 
@@ -1010,7 +1061,7 @@ def test_eval_says_what_each_kind_of_eval_sends_and_marks_the_live_side(
 
     result = run(fake_arena, "eval", "--version", MODEL, "--yes")
 
-    lines = [line for line in result.output.splitlines() if line.startswith("checkout")]
+    lines = [line for line in result.stderr.splitlines() if line.startswith("checkout")]
     assert lines == [f"checkout: {said} (live)" if live else f"checkout: {said}"]
 
 
@@ -1020,24 +1071,34 @@ def test_eval_prints_only_the_skip_line_of_a_skipped_eval(
     """Promise 22."""
     result = run(fake_arena, "eval", "--version", MODEL, "--yes")
 
-    lines = result.output.splitlines()
+    lines = result.stderr.splitlines()
     assert "refunds: system prompt support:v4" in lines
     assert [line for line in lines if line.startswith("faq")] == [
         "faq is skipped: No dataset nowhere."
     ]
 
 
-def test_quote_shows_the_prompt_fields_of_each_line(fake_arena: FakeArena) -> None:
+def test_quote_names_each_lines_system_prompt(fake_arena: FakeArena) -> None:
     """Promise 22."""
     result = run(fake_arena, "eval", "--version", MODEL, "--quote")
 
     assert result.exit_code == 0, result.output
-    for shown in (
-        '"prompt": "support:v4"',
-        '"takesPrompt": true',
-        '"sourceKind": "promptAndAnswer"',
-    ):
-        assert shown in result.output
+    assert columns(result.stdout.splitlines(), "Eval", "System prompt") == [
+        ("refunds", "support:v4"),
+        ("faq", ""),
+        ("Total", ""),
+    ]
+
+
+def test_json_quote_has_the_prompt_fields_of_each_line(fake_arena: FakeArena) -> None:
+    """Promise 22."""
+    lines = quoted_json(fake_arena)
+
+    names = ("prompt", "takesPrompt", "sourceKind")
+    assert [tuple(line[name] for name in names) for line in lines] == [
+        ("support:v4", True, "promptAndAnswer"),
+        (None, False, None),
+    ]
 
 
 def test_eval_with_json_prints_the_system_prompts_on_stderr(

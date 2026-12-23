@@ -26,7 +26,7 @@ from tests.arena_views import (
     RAW,
 )
 from tests.test_cli_account_output import FAULTS, Fault, printed
-from tests.test_cli_command_cleanup import ROOT, FakeArena, page, refused, serve
+from tests.test_cli_command_cleanup import ROOT, FakeArena, Stream, page, refused, serve
 from tests.test_cli_dataset_usage import STATS, USAGE
 
 DATASETS = f"{ROOT}/datasets"
@@ -202,18 +202,22 @@ def test_datasets_show_of_a_failed_dataset_says_every_problem(arena: FakeArena) 
     ]
 
 
-def test_datasets_show_has_no_problem_until_the_dataset_failed(
-    arena: FakeArena,
+@pytest.mark.parametrize("phase", ["Importing", "Validating"])
+def test_datasets_show_says_how_far_an_import_is_and_no_problem(
+    arena: FakeArena, phase: str
 ) -> None:
+    progress = "Replacing personal data with tags: 1,015 of 15,806 rows"
     arena.routes[("GET", ONE)] = {
         **DATASET_VIEW,
-        "phase": "Validating",
-        "conditions": [condition("False", "Still checking.")],
+        "phase": phase,
+        "conditions": [
+            {**condition("False", progress), "type": "Ready", "reason": "Redacting"}
+        ],
     }
 
     lines = datasets(arena, "show", "faq")
 
-    assert lines[2:4] == ["status: Validating", "rows: 12,000"]
+    assert lines[2:4] == [f"status: {phase}: {progress}", "rows: 12,000"]
 
 
 @pytest.mark.parametrize(
@@ -264,6 +268,17 @@ def share_faq(arena: FakeArena, *agent_ids: str) -> None:
             for each in agent_ids
         ],
     }
+
+
+def test_skipped_rows_written_to_a_pipe_are_arenas_bytes(arena: FakeArena) -> None:
+    # Not valid UTF-8, with a line break of each kind and none at the end.
+    body = b'{"row": 1, "text": "\xff\xfe\x07 \xc3\xa9"}\r\n{"row": 2}\n\n{"row": 3}'
+    arena.routes[("GET", f"{ONE}/skipped-rows")] = Stream(events=[body], path="")
+
+    result = arena.agent("datasets", "skipped", "faq")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout_bytes == body
 
 
 def test_datasets_show_names_the_agents_it_is_shared_with(arena: FakeArena) -> None:

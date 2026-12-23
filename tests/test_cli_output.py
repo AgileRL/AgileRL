@@ -5,25 +5,36 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 
+import click
 import pytest
 from click.testing import CliRunner
+from rich.console import Console
 
+from agilerl import console
 from agilerl.cli import main
 from agilerl.config import mark_welcomed
+from agilerl.manifest_flags import bundled_schema
+from agilerl.upgrade import offer_upgrade
+from tests.arena_views import AGENT_DETAIL, ESCAPED, RAW, RUN_QUOTE, RUN_VIEW
 from tests.test_cli_command_cleanup import (
+    AGENT,
     CLUSTER,
+    DATASET,
     ROOT,
     RUN,
-    VERSION,
     FakeArena,
-    page,
+    Stream,
     serve,
 )
 
@@ -119,11 +130,15 @@ def terminal(arena: FakeArena) -> Terminal:
                 CliRunner().isolation(env=settings, color=True) as (_, stderr, _),
                 redirect_stdout(stdout),
             ):
+                # The shared console picks its colours when it is made: here, before there was a terminal.
+                made = console.__dict__
+                console.__dict__ = Console(soft_wrap=True).__dict__
                 try:
                     main.main(args, prog_name="arena")
                 except SystemExit as exited:
                     code = exited.code
                 finally:
+                    console.__dict__ = made
                     stdout.flush()
                     os.write(theirs, END)
             text = drawn.result().decode()
@@ -342,6 +357,110 @@ def test_a_long_compact_value_is_not_wrapped_on_a_terminal(
     assert drawn.splitlines() == ["Name\tDescription", f"aider\t{LONG}"]
 
 
+def test_a_long_refusal_and_its_field_error_are_a_compact_line_each(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", "harnesses")] = lambda _query: (
+        422,
+        {
+            "error": "invalid",
+            "description": f"Nothing was saved. {LONG}",
+            "errors": [{"path": "metadata.judge.provider", "message": LONG}],
+        },
+    )
+
+    result = arena.cli("harnesses", "list", env={"COLUMNS": "80"})
+
+    assert result.exit_code == 1
+    assert result.stderr.splitlines() == [
+        f"Error: Invalid request (422): Nothing was saved. {LONG}",
+        f"  metadata.judge.provider: {LONG}",
+    ]
+
+
+@pytest.mark.slow  # A fresh process imports the whole CLI, over 1 s on a busy machine.
+def test_a_logged_warning_is_one_line_with_its_text_as_it_is() -> None:
+    """Rule 7. A child process, as conftest takes the CLI's log handler off in this one."""
+    markup = "[bold]x[/bold]"
+    script = (
+        "import logging, sys, agilerl.cli\n"
+        "for text in sys.argv[1:]: logging.getLogger('agilerl').warning('%s', text)"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script, LONG, markup],
+        env={**os.environ, "COLUMNS": "80"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert result.stdout == ""
+    long_line, markup_line = result.stderr.splitlines()
+    assert long_line.endswith(LONG)
+    assert markup_line.endswith(markup)
+
+
+METHODS = {
+    "input": {"kind": "sft", "id": DATASET, "name": "faq"},
+    "methods": [
+        {"trainingType": "supervised", "offered": True, "reason": None},
+        {
+            "trainingType": "distillation",
+            "offered": False,
+            "reason": "Arena has turned it off.",
+        },
+    ],
+}
+
+
+ON_AGENT = ("--agent", AGENT)
+
+
+@pytest.mark.parametrize(
+    ("args", "said"),
+    [
+        ((), "org: AgileRL"),
+        (("agent", "runs", "stop", RUN, *ON_AGENT), "Stopping support-cispo."),
+        (
+            ("agent", "train", "-f", "MANIFEST", "--quote", *ON_AGENT),
+            "ok: the manifest",
+        ),
+        (("agent", "train", "methods", "--dataset", "faq", *ON_AGENT), "supervised"),
+    ],
+    ids=["bare arena", "runs stop", "train --quote", "train methods"],
+)
+def test_compact_on_a_terminal_has_no_colour_codes(
+    arena: FakeArena,
+    terminal: Terminal,
+    tmp_path: Path,
+    args: tuple[str, ...],
+    said: str,
+) -> None:
+    manifest = tmp_path / "run.yaml"
+    manifest.write_text(
+        "training_type: reinforcement\nenvironment: gsm\ncompute: hosted\n",
+        encoding="utf-8",
+    )
+    runs = f"{ROOT}/training-runs"
+    arena.routes |= {
+        ("GET", "schemas/training"): bundled_schema("training"),
+        ("POST", f"{runs}/validate"): {"ok": True, "errors": [], "warnings": []},
+        ("POST", "compute/fit"): [],
+        ("POST", f"{runs}/quote"): RUN_QUOTE,
+        ("POST", f"{runs}/{RUN}/stop"): RUN_VIEW,
+        ("GET", f"{runs}/methods"): METHODS,
+    }
+
+    drawn = terminal(
+        *(str(manifest) if arg == "MANIFEST" else arg for arg in args),
+        env={"ARENA_OUTPUT": "compact"},
+    )
+
+    assert said in drawn
+    assert "\x1b" not in drawn
+
+
 def test_a_long_table_value_wraps_to_the_terminal(
     arena: FakeArena, terminal: Terminal
 ) -> None:
@@ -410,57 +529,6 @@ def test_an_empty_list_prints_no_results(arena: FakeArena) -> None:
     assert result.stdout == "No results.\n"
 
 
-# Commands the new layout hasn't reached.
-
-
-def test_a_list_not_yet_moved_keeps_its_field_names_in_the_compact_drawing(
-    arena: FakeArena,
-) -> None:
-    arena.routes[("GET", f"{ROOT}/model-versions")] = page(
-        {
-            "id": VERSION,
-            "displayName": "sft, best",
-            "kind": "checkpoint",
-            "baseModel": "Qwen/Qwen3.6-35B-A3B",
-            "live": True,
-        }
-    )
-
-    result = arena.agent("model-versions", "list")
-
-    assert result.exit_code == 0, result.output
-    [header, row] = result.stdout.splitlines()
-    assert header == (
-        "displayName\tid\tkind\tbaseModel\tcheckpoint\ttrainedOn\tlive\tlatestEval"
-    )
-    assert row.split("\t")[:4] == [
-        "sft, best",
-        VERSION,
-        "checkpoint",
-        "Qwen/Qwen3.6-35B-A3B",
-    ]
-    assert row.count("\t") == header.count("\t")
-
-
-def test_an_object_not_yet_moved_keeps_its_field_names_in_the_compact_drawing(
-    arena: FakeArena,
-) -> None:
-    arena.routes[("GET", f"{ROOT}/model-versions/{VERSION}")] = {
-        "displayName": "sft, best",
-        "baseModel": "Qwen/Qwen3.6-35B-A3B",
-        "inRegistry": True,
-    }
-
-    result = arena.agent("model-versions", "show", VERSION)
-
-    assert result.exit_code == 0, result.output
-    assert result.stdout.splitlines() == [
-        "displayName: sft, best",
-        "baseModel: Qwen/Qwen3.6-35B-A3B",
-        "inRegistry: True",
-    ]
-
-
 def test_runs_logs_in_a_pipe_prints_each_log_line_on_its_own(
     arena: FakeArena,
 ) -> None:
@@ -503,3 +571,62 @@ def test_bare_arena_on_a_terminal_keeps_its_box(terminal: Terminal) -> None:
 
     assert BOX.search(drawn)
     assert "Next: create an agent, or pick one" in drawn
+
+
+# Control characters in what a terminal shows of a file or a reply.
+
+
+def test_a_chat_reply_on_a_terminal_prints_control_characters_as_escapes(
+    arena: FakeArena, terminal: Terminal
+) -> None:
+    arena.routes[("GET", ROOT)] = {**AGENT_DETAIL, "url": arena.url}
+    arena.routes[("POST", "/v1/chat/completions")] = {
+        "choices": [{"message": {"role": "assistant", "content": f"{RAW}\n\tbye"}}]
+    }
+
+    drawn = terminal(
+        *("agent", "chat", "hello", "--key", "ar_agent_test", "--agent", AGENT)
+    )
+
+    assert ESCAPED in drawn
+    assert RAW not in drawn
+    assert "bye" in drawn.splitlines()[1]
+
+
+def test_skipped_rows_on_a_terminal_print_control_characters_as_escapes(
+    arena: FakeArena, terminal: Terminal
+) -> None:
+    arena.routes[("GET", f"{ROOT}/datasets/{DATASET}/skipped-rows")] = Stream(
+        events=[f'{{"row": 1, "reason": "{RAW}"}}\n'.encode()], path=""
+    )
+
+    drawn = terminal("agent", "datasets", "skipped", DATASET, "--agent", AGENT)
+
+    assert ESCAPED in drawn
+    assert RAW not in drawn
+
+
+def test_the_upgrade_notice_on_a_terminal_prints_control_characters_as_escapes() -> (
+    None
+):
+    ours, theirs = os.openpty()
+    with (
+        ThreadPoolExecutor(1) as pool,
+        open(theirs, "r+b", buffering=0) as raw,
+        CliRunner().isolation(input="n\n"),
+    ):
+        drawn = pool.submit(read_to_end, ours)
+        tty = io.TextIOWrapper(raw, write_through=True)
+        sys.stdin = tty
+        with (
+            redirect_stdout(tty),
+            redirect_stderr(tty),
+            pytest.raises(click.exceptions.Exit),
+        ):
+            offer_upgrade(f"agilerl 0.9.0 is no longer supported. {RAW}")
+        os.write(theirs, END)
+        text = drawn.result().decode()
+    os.close(ours)
+
+    assert ESCAPED in text
+    assert RAW not in text

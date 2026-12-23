@@ -6,16 +6,15 @@
 from __future__ import annotations
 
 import functools
+import re
 import uuid
+from collections.abc import Iterable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
 import click
-from rich.console import Console
-from rich.markup import escape
 
-from agilerl import console, error_console
 from agilerl.choices import TraceWindow
 from agilerl.cli_common import (
     F,
@@ -26,24 +25,44 @@ from agilerl.cli_common import (
     arena,
     choose_target,
     confirm,
-    emit_page,
+    emit_page_rows,
     manifest_file_option,
     page_options,
     paged_id,
     read_manifest,
+    suggested,
     window_options,
     yes_option,
     yes_unneeded_option,
 )
-from agilerl.client import ArenaClient
+from agilerl.cli_run_views import (
+    CHECKPOINT_COLUMNS,
+    METRIC_COLUMNS,
+    RUN_COLUMNS,
+    fit_columns,
+    metric_rows,
+    run_lines,
+    step_rows,
+)
+from agilerl.client import ArenaClient, JsonValue
 from agilerl.exceptions import ArenaResumeNotConfirmedError
+from agilerl.formatting import money, printable
 from agilerl.manifest_flags import merge
 from agilerl.output import (
+    emit_change,
     emit_done,
+    emit_lines,
     emit_result,
+    emit_rows,
     emit_validation,
     json_output_enabled,
+    output_mode,
+    print_json,
+    print_text,
 )
+
+ENDED_PHASES = ("Succeeded", "Stopped", "Failed")
+COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def training_manifest(
@@ -73,7 +92,7 @@ quote_option = click.option(
 idempotency_key_option = click.option(
     "--idempotency-key",
     default=None,
-    help="Starts at most one run for this key; default: a new key, printed.",
+    help="Starts at most one run for this key; default: a new key, printed when the start fails.",
 )
 replaces_option = click.option(
     "--replaces",
@@ -136,9 +155,20 @@ def train(
             dry_run_report(client, agent, manifest)
             return
         quote_and_confirm(client, agent, manifest, yes)
-        emit_result(
-            start_run(client, agent, manifest, idempotency_key, replaces=replaces)
-        )
+        run = start_run(client, agent, manifest, idempotency_key, replaces=replaces)
+    emit_started(run)
+
+
+def emit_started(run: dict) -> None:
+    """Print the run a command started and how to follow it; ``--json`` prints the run.
+
+    :param run: Arena's ``CreatedTrainingRunView``.
+    """
+    quote = run["quote"]
+    on = f" on {quote['resourceClass']}" if quote else ""
+    cost = "" if run["estimateUsd"] is None else f": about {money(run['estimateUsd'])}"
+    follow = suggested("runs", "show", run["name"])
+    emit_change(run, f"Started run {run['name']}{on}{cost}.\nFollow it: {follow}")
 
 
 def one_input(func: F) -> F:
@@ -182,9 +212,10 @@ def train_methods(
         return
     methods = reply["methods"]
     for method in [m for m in methods if m["offered"]]:
-        console.print(method["trainingType"])
+        print_text(method["trainingType"])
     for method in [m for m in methods if not m["offered"]]:
-        console.print(f"{method['trainingType']}  {method['reason']}", style="dim")
+        said = printable(f"{method['trainingType']}  {method['reason']}")
+        click.echo(click.style(said, dim=True) if output_mode() == "table" else said)
 
 
 def quote_and_confirm(
@@ -223,16 +254,19 @@ def start_run(
     :return: The run Arena started.
     """
     key = idempotency_key or str(uuid.uuid4())
-    # stderr, so --json output stays one document and a retry can reuse the key.
-    error_console.print(f"Idempotency key: {key}")
-    return client.request(
-        "POST",
-        agent_path(agent, "training-runs"),
-        json=manifest,
-        params={"replaces": replaces},
-        headers={"Idempotency-Key": key},
-        bearer=bearer,
-    )
+    try:
+        return client.request(
+            "POST",
+            agent_path(agent, "training-runs"),
+            json=manifest,
+            params={"replaces": replaces},
+            headers={"Idempotency-Key": key},
+            bearer=bearer,
+        )
+    except BaseException:
+        # Arena may have started the run; a retry with this key finds it.
+        print_text(f"Idempotency key: {key}", err=True)
+        raise
 
 
 def dry_run_report(client: ArenaClient, agent: str, manifest: dict) -> None:
@@ -261,7 +295,8 @@ def dry_run_report(client: ArenaClient, agent: str, manifest: dict) -> None:
             "compute": manifest.get("compute"),
         },
     )
-    if not json_output_enabled():
+    refused = not fitting_classes(cls for entry in fit for cls in entry["classes"])
+    if refused and not json_output_enabled():
         emit_validation(validation)
         print_fit(fit)
     quote = client.request(
@@ -270,6 +305,9 @@ def dry_run_report(client: ArenaClient, agent: str, manifest: dict) -> None:
     if json_output_enabled():
         emit_result({"validation": validation, "quote": quote, "fit": fit})
         return
+    if not refused:
+        emit_validation(validation)
+        print_fit(fit)
     print_quote(quote)
 
 
@@ -282,15 +320,13 @@ def dollars(amount: float | str) -> str:
     return f"~${Decimal(str(amount)):.2f}"
 
 
-def print_warnings(out: Console, reply: dict) -> None:
-    """Print each warning a quote or a run carries.
+def print_warnings(reply: dict) -> None:
+    """Print each warning a quote or a run carries, on stderr.
 
-    :param out: The console the reply prints to.
     :param reply: ``POST …/training-runs/quote``'s reply, or a run.
     """
     for warning in reply.get("warnings", []):
-        # Arena's warning text, never Rich markup.
-        out.print(f"  [yellow]Warning[/yellow]: {escape(warning)}", soft_wrap=True)
+        print_text(f"Warning: {warning}", err=True)
 
 
 def print_quote(quote: dict) -> None:
@@ -299,20 +335,20 @@ def print_quote(quote: dict) -> None:
     :param quote: ``POST …/training-runs/quote``'s reply.
     """
     # Under --json the quote goes to stderr, so it is still seen before the question.
-    out = error_console if json_output_enabled() else console
+    say = functools.partial(print_text, err=json_output_enabled())
     gpus = f"{quote['numNodes']} x {quote['gpusPerNode']} x {quote['gpuType']}"
-    out.print(
+    say(
         f"Quote: {quote['compute']}, {quote['resourceClass']} ({gpus}), "
-        f"${quote['hourlyUsd']}/h"
+        f"{money(quote['hourlyUsd'])}/h"
     )
     if quote.get("contextLength") is not None:
-        out.print(f"  context {quote['contextLength']:,} tokens")
+        say(f"  context {quote['contextLength']:,} tokens")
     if quote.get("steps") is not None:
         step_seconds = quote.get("stepSeconds")
         timing = "" if step_seconds is None else f", about {step_seconds:.1f} s/step"
-        out.print(f"  steps {quote['steps']}{timing}")
+        say(f"  steps {quote['steps']}{timing}")
     if quote.get("hours") is not None:
-        out.print(f"  about {quote['hours']:.1f} h")
+        say(f"  about {quote['hours']:.1f} h")
     judge = quote.get("judge")
     evaluation = quote.get("eval")
     no_eval = evaluation is not None and evaluation["allSkipped"]
@@ -326,54 +362,59 @@ def print_quote(quote: dict) -> None:
         )
         usd = judge["usd"]
         amount = "as used" if usd is None else dollars(usd)
-        out.print(f"  Judge: {detail}: {amount}")
+        say(f"  Judge: {detail}: {amount}")
         if usd is not None:
             total_label = "Train and judge" if no_eval else "Train, evaluate and judge"
-    out.print(f"  {total_label}: {dollars(quote['estimateUsd'])}")
+    say(f"  {total_label}: {dollars(quote['estimateUsd'])}")
     if no_eval:
-        out.print(f"  No eval will run. {evaluation['noEvalReason']}")
+        say(f"  No eval will run. {evaluation['noEvalReason']}")
     if evaluation is not None and evaluation["skipped"]:
         for skipped in evaluation["skipped"]:
-            # Eval names and messages are the user's own text, never Rich markup.
-            said = f"  Eval {escape(skipped['eval'])} skipped: {escape(skipped['message'])}"
-            out.print(f"{said.removesuffix('.')}.")
-        out.print("  Arena resolves the suite again when the run ends.")
-    out.print("  Step time, hours and cost are estimates.")
+            said = f"  Eval {skipped['eval']} skipped: {skipped['message']}"
+            say(f"{said.removesuffix('.')}.")
+        say("  Arena resolves the suite again when the run ends.")
+    say("  Step time, hours and cost are estimates.")
     if judge is not None:
-        out.print(
+        say(
             "  Judge tokens bill as used."
             if no_eval
             else "  Judge tokens bill as used, the eval's too."
         )
-    print_warnings(out, quote)
+    print_warnings(quote)
     if quote.get("fullLengthRows"):
-        out.print(
+        say(
             "  The estimate assumes full-length rows: the dataset's row lengths "
             "are not measured yet."
         )
 
 
+def fitting_classes(classes: Iterable[dict]) -> list[dict]:
+    """The classes the run fits.
+
+    :param classes: ``ClassView`` rows of ``POST compute/fit``'s reply.
+    :return: Those rows.
+    """
+    return [cls for cls in classes if (cls["fit"] or {}).get("fits")]
+
+
 def print_fit(compute: list[dict]) -> None:
-    """Print each compute's classes: whether the run fits and at how many nodes, its capacity, why not, and the price.
+    """Print the classes the run fits, and how many it doesn't; when it fits none, why not.
 
     :param compute: ``POST compute/fit``'s reply.
     """
-    rows = [
-        {
-            "compute": entry["name"],
-            "class": cls["shape"],
-            "hardware": cls["displayName"],
-            "fits": (cls.get("fit") or {}).get("fits"),
-            "cheapest": (cls.get("fit") or {}).get("cheapest"),
-            "nodes": (cls.get("fit") or {}).get("numNodes"),
-            "capacity": (cls.get("capacity") or {}).get("room"),
-            "reason": (cls.get("fit") or {}).get("reason"),
-            "pricePerHour": cls.get("pricePerHour"),
-        }
+    classes = [
+        {**cls, "compute": entry["name"]}
         for entry in compute
-        for cls in entry.get("classes", [])
+        for cls in entry["classes"]
     ]
-    emit_result(rows)
+    fitting = fitting_classes(classes)
+    emit_rows(
+        compute, fitting or classes, fit_columns(len(compute), fitting=bool(fitting))
+    )
+    others = len(classes) - len(fitting)
+    if fitting and others:
+        said = "class doesn't" if others == 1 else "classes don't"
+        print_text(f"{others} other {said} fit this run.")
 
 
 @click.group("runs")
@@ -410,7 +451,7 @@ def runs_list(
     }
     with arena(settings) as client:
         page = client.request("GET", agent_path(agent, "training-runs"), params=params)
-    emit_page(page, "items")
+    emit_page_rows(page, RUN_COLUMNS)
 
 
 def run_path(client: ArenaClient, agent: str, run: str, *parts: str) -> str:
@@ -431,8 +472,8 @@ def run_path(client: ArenaClient, agent: str, run: str, *parts: str) -> str:
 
 def call_run(
     settings: Settings, method: str, agent: str, run: str, *parts: str, **kwargs: Any
-) -> None:
-    """Send one request to run ``run``'s route *parts* and print its result.
+) -> JsonValue:
+    """Send one request to run ``run``'s route *parts*.
 
     :param settings: The root options.
     :param method: HTTP method.
@@ -440,10 +481,11 @@ def call_run(
     :param run: The run's id or name.
     :param parts: The route's segments under the run, if any.
     :param kwargs: ``json`` or ``params`` for :meth:`ArenaClient.request`.
+    :return: Arena's reply.
     """
     with arena(settings) as client:
         path = run_path(client, agent, run, *parts)
-        emit_result(client.request(method, path, **kwargs))
+        return client.request(method, path, **kwargs)
 
 
 @runs_group.command("show")
@@ -451,15 +493,12 @@ def call_run(
 @agent_command
 @click.pass_obj
 def runs_show(settings: Settings, agent: str, run: str) -> None:
-    """Show RUN: its manifest as sent, status, cost and refunds, checkpoints, and any warnings."""
+    """Show RUN: its status, what it trains on, progress, cost and refunds, the model version it made, its eval, and any warnings."""
     with arena(settings) as client:
         shown = client.request("GET", run_path(client, agent, run))
-    if json_output_enabled():
-        emit_result(shown)
-        return
-    warnings = shown.pop("warnings", [])
-    emit_result(shown)
-    print_warnings(console, {"warnings": warnings})
+    emit_lines(shown, lambda: run_lines(shown))
+    if not json_output_enabled():
+        print_warnings(shown)
 
 
 class ListByDefault(click.Group):
@@ -500,16 +539,8 @@ def runs_checkpoints(settings: Settings, agent: str, run: str) -> None:
     with arena(settings) as client:
         shown = client.request("GET", run_path(client, agent, run))
     checkpoints = shown["checkpoints"]
-    best_eval_loss = shown.get("bestEvalLoss")
-    if json_output_enabled():
-        emit_result({"bestEvalLoss": best_eval_loss, "checkpoints": checkpoints})
-        return
-    columns = ["step", "evalLoss", "isBest", "isLast", "modelVersionId", "createdAt"]
-    emit_result(checkpoints, columns=columns)
-    console.print(
-        "Best eval loss: "
-        + ("not measured" if best_eval_loss is None else f"{best_eval_loss:.4g}")
-    )
+    reply = {"bestEvalLoss": shown.get("bestEvalLoss"), "checkpoints": checkpoints}
+    emit_rows(reply, checkpoints, CHECKPOINT_COLUMNS)
 
 
 @checkpoints_group.command("delete")
@@ -544,16 +575,60 @@ def checkpoints_delete(
 @click.pass_obj
 def runs_logs(settings: Settings, agent: str, run: str, tail: int | None) -> None:
     """Print RUN's logs."""
-    call_run(settings, "GET", agent, run, "logs", params={"tail": tail})
+    reply = call_run(settings, "GET", agent, run, "logs", params={"tail": tail})
+    if json_output_enabled():
+        print_json(reply)
+        return
+    if reply["truncated"]:
+        print_text("Only the end of the log is shown.", err=True)
+    if reply["logs"]:
+        print_text(COLOUR.sub("", reply["logs"]).removesuffix("\n"))
+    else:
+        print_text("No logs yet.", err=True)
 
 
 @runs_group.command("metrics")
 @click.argument("run")
+@click.option(
+    "--metric",
+    "names",
+    multiple=True,
+    help="Print this metric's value at each step instead; repeat it for more.",
+)
 @agent_command
 @click.pass_obj
-def runs_metrics(settings: Settings, agent: str, run: str) -> None:
-    """Print RUN's metrics."""
-    call_run(settings, "GET", agent, run, "metrics")
+def runs_metrics(
+    settings: Settings, agent: str, run: str, names: tuple[str, ...]
+) -> None:
+    """Print each of RUN's metrics: its first, last, lowest and highest value; with --metric, its value at each step."""
+    metrics = call_run(settings, "GET", agent, run, "metrics")
+    if names:
+        metrics = named_metrics(metrics, names, run)
+    if json_output_enabled():
+        print_json(metrics)
+    elif names:
+        emit_rows(metrics, *step_rows(metrics))
+    else:
+        emit_rows(metrics, metric_rows(metrics), METRIC_COLUMNS)
+
+
+def named_metrics(metrics: list[dict], names: tuple[str, ...], run: str) -> list[dict]:
+    """The metrics ``--metric`` names, in that order, each once.
+
+    :param metrics: The run's metrics.
+    :param names: Each a series, or a metric, which names all of its series.
+    :param run: The run as typed.
+    :return: The metrics.
+    :raises click.UsageError: The run reports no metric of a name.
+    """
+    found = {}
+    for name in names:
+        matches = [m for m in metrics if name in (m["series"], m["name"])]
+        if not matches:
+            msg = f"{run} reports no metric {name}. '{suggested('runs', 'metrics', run)}' lists them."
+            raise click.UsageError(msg)
+        found |= {metric["series"]: metric for metric in matches}
+    return list(found.values())
 
 
 @runs_group.command("stop")
@@ -563,7 +638,11 @@ def runs_metrics(settings: Settings, agent: str, run: str) -> None:
 @click.pass_obj
 def runs_stop(settings: Settings, agent: str, run: str) -> None:
     """Stop RUN. It saves a final checkpoint, which is evaluated. Stopping an ended run withdraws its pending resume."""
-    call_run(settings, "POST", agent, run, "stop")
+    stopped = call_run(settings, "POST", agent, run, "stop")
+    # Arena takes the stop of an ended run only to withdraw its pending resume.
+    ended = stopped["phase"] in ENDED_PHASES
+    said = "Withdrew the resume of" if ended else "Stopping"
+    emit_change(stopped, f"{said} {stopped['name']}.")
 
 
 @runs_group.command("archive")
@@ -576,7 +655,8 @@ def runs_archive(settings: Settings, agent: str, run: str, yes: bool) -> None:
     with arena(settings) as client:
         path = run_path(client, agent, run, "archive")
         confirm(f"Archive run {run}?", yes)
-        emit_result(client.request("POST", path))
+        archived = client.request("POST", path)
+    emit_change(archived, f"Archived {archived['name']}.")
 
 
 @runs_group.command("rename")
@@ -586,7 +666,8 @@ def runs_archive(settings: Settings, agent: str, run: str, yes: bool) -> None:
 @click.pass_obj
 def runs_rename(settings: Settings, agent: str, run: str, name: str) -> None:
     """Rename RUN to NAME."""
-    call_run(settings, "PATCH", agent, run, json={"name": name})
+    renamed = call_run(settings, "PATCH", agent, run, json={"name": name})
+    emit_change(renamed, f"Renamed to {renamed['name']}.")
 
 
 def print_resume(unconfirmed: dict) -> None:
@@ -594,19 +675,16 @@ def print_resume(unconfirmed: dict) -> None:
 
     :param unconfirmed: A 409 ``resume_not_confirmed``'s body.
     """
-    # Under --json the warning goes to stderr, keeping stdout the result.
-    out = error_console if json_output_enabled() else console
     start = unconfirmed.get("fromCheckpoint")
-    out.print(
-        f"Resuming from step {start['step']}." if start else "Restarting from scratch."
-    )
+    say = functools.partial(print_text, err=True)
+    say(f"Resuming from step {start['step']}." if start else "Restarting from scratch.")
     for checkpoint in unconfirmed["deletedCheckpoints"]:
         archived = " (archived)" if checkpoint["archived"] else ""
-        out.print(f"Deletes the checkpoint at step {checkpoint['step']}{archived}.")
-    out.print(
+        say(f"Deletes the checkpoint at step {checkpoint['step']}{archived}.")
+    say(
         "Any unfinished checkpoint files after it are deleted too. You can't undo this."
     )
-    out.print(f"This run is estimated at ${unconfirmed['estimateUsd']:.2f}.")
+    say(f"This run is estimated at {money(unconfirmed['estimateUsd'])}.")
 
 
 @runs_group.command("resume")
@@ -648,12 +726,10 @@ def runs_resume(
                 confirm("Resume this run?", yes)
                 # The list can change between answers; each confirm echoes the one just shown.
                 body["confirmDeletedSteps"] = exc.deleted_steps
-    if json_output_enabled():
-        emit_result(reply)
-        return
-    console.print(
+    emit_change(
+        reply,
         f"Resuming {reply['run']['name']} from step {reply['fromCheckpoint']['step']} "
-        f"(attempt {reply['attempt']})."
+        f"(attempt {reply['attempt']}).",
     )
 
 

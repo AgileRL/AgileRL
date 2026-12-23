@@ -16,6 +16,12 @@ from typing import Any
 
 import pytest
 
+from tests.arena_views import (
+    EVAL_REPORT,
+    EVAL_RUN_VIEW,
+    SUITE_EVAL,
+    SUITE_RUN_VIEW,
+)
 from tests.test_cli_command_cleanup import (
     AGENT,
     ENV,
@@ -162,11 +168,11 @@ def test_deploy_target_is_no_such_option(arena: FakeArena) -> None:
 def serve_suite_run(arena: FakeArena) -> None:
     """A finished suite run of two evals, refunds and tone, each with its eval run."""
     arena.routes[("GET", f"{ROOT}/eval-suite-runs/{SUITE_RUN}")] = {
+        **SUITE_RUN_VIEW,
         "id": SUITE_RUN,
-        "state": "succeeded",
         "evals": [
-            {"name": "refunds", "evalRunId": REFUNDS_RUN, "phase": "Succeeded"},
-            {"name": "tone", "evalRunId": TONE_RUN, "phase": "Succeeded"},
+            {**SUITE_EVAL, "name": "refunds", "evalRunId": REFUNDS_RUN},
+            {**SUITE_EVAL, "name": "tone", "evalRunId": TONE_RUN},
         ],
     }
     arena.routes[("GET", f"{ROOT}/eval-runs/{REFUNDS_RUN}")] = eval_run(
@@ -180,12 +186,12 @@ def serve_suite_run(arena: FakeArena) -> None:
 def eval_run(run_id: str, note: str) -> dict[str, Any]:
     """An EvalRunView that has succeeded, its report holding ``note``."""
     return {
+        **EVAL_RUN_VIEW,
         "id": run_id,
-        "phase": "Succeeded",
-        "candidateModelVersionId": VERSION,
-        "result": {"score": 0.8},
-        "report": {"summary": {"note": note}},
-        "message": None,
+        "report": {
+            **EVAL_REPORT,
+            "summary": {**EVAL_REPORT["summary"], "note": note},
+        },
     }
 
 

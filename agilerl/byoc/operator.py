@@ -42,6 +42,8 @@ from agilerl.byoc.provisioning.kubectl import (
     kubeconfig_env,
 )
 from agilerl.client import ArenaClient, segment
+from agilerl.formatting import printable
+from agilerl.output import print_text
 
 PACKAGE_DIR = "arena-byoc-install"
 VALUES_FILE = "agent-helm-values.yaml"
@@ -593,14 +595,14 @@ def wait_until_connected(
             raise click.ClickException(msg)
         if status == "Unsupported":
             msg = f"Arena refused the cluster: {cluster['lastError']}"
-            raise click.ClickException(msg)
+            raise click.ClickException(printable(msg))
         if now >= deadline:
             msg = (
                 f"The cluster did not connect within {timeout:.0f}s. Check that the "
                 f"operator runs (kubectl get pods --namespace {AGENT_NAMESPACE}) and can "
                 f"reach Arena over HTTPS. Last error: {cluster.get('lastError') or 'none'}."
             )
-            raise click.ClickException(msg)
+            raise click.ClickException(printable(msg))
         time.sleep(POLL_SECONDS)
 
 
@@ -627,7 +629,7 @@ def offer_suggested_classes(
         return
     click.echo("Arena suggests these resource classes:")
     for suggestion in suggestions:
-        click.echo(f"  {suggestion['name']}: {suggestion.get('description') or ''}")
+        print_text(f"  {suggestion['name']}: {suggestion.get('description') or ''}")
     if not yes and not (
         interactive and click.confirm("Create these classes?", default=True)
     ):

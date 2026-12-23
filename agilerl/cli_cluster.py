@@ -67,7 +67,7 @@ from agilerl.cli_common import (
 from agilerl.cli_views import CLUSTER_CLASS_COLUMNS, cluster_lines
 from agilerl.client import segment
 from agilerl.exceptions import ArenaError
-from agilerl.formatting import moment, yes
+from agilerl.formatting import moment, printable, yes
 from agilerl.manifest_flags import merge
 from agilerl.output import (
     emit_change,
@@ -76,6 +76,7 @@ from agilerl.output import (
     emit_result,
     emit_rows,
     json_output_enabled,
+    print_text,
 )
 
 CLUSTER_SECTIONS = (
@@ -346,7 +347,6 @@ def cluster_update(
         error_console.print(
             f"Run 'arena clusters upgrade {cluster_id}' to apply the change to ownLlm.",
             markup=False,
-            soft_wrap=True,
         )
 
 
@@ -472,7 +472,7 @@ def credential_renew(settings: Settings, cluster_id: str, yes: bool) -> None:
     if json_output_enabled():
         emit_result(cluster)
         return
-    console.print(
+    print_text(
         f"Cluster {cluster['name']}'s operator renews its credential on its next poll."
     )
 
@@ -518,7 +518,7 @@ def classes_suggested(settings: Settings, cluster_id: str) -> None:
         return
     unmatched = ", ".join(cls["name"] for cls in suggested["classesWithoutNodes"])
     if unmatched:
-        click.echo(f"No node matches: {unmatched}.")
+        print_text(f"No node matches: {unmatched}.")
     if suggested["needsOperatorUpgrade"]:
         click.echo(
             "Upgrade the operator first, so it reports its nodes: "
@@ -756,7 +756,7 @@ def cluster_connect(
                     f"'arena clusters reconnect {cluster_id}'."
                 )
                 raise
-            console.print(f"Cluster {cluster['name']} is {cluster['status']}.")
+            print_text(f"Cluster {cluster['name']} is {cluster['status']}.")
             echo_storage_notice(cluster)
             offer_suggested_classes(client, cluster_id, yes, is_interactive())
 
@@ -802,7 +802,7 @@ def cluster_upgrade(
             emit_result(view)
             return
         if step == "current" and reported == target:
-            console.print(f"The operator already runs chart {target}.")
+            print_text(f"The operator already runs chart {target}.")
             return
         if step == "current":
             msg = (
@@ -811,13 +811,13 @@ def cluster_upgrade(
                 "yet, a GitOps tool owns upgrades, or the chart predates the Job or "
                 "relabels RBAC): a cluster admin upgrades it with Helm."
             )
-            raise click.ClickException(msg)
+            raise click.ClickException(printable(msg))
         if not json_output_enabled():
-            console.print(f"Operator chart {reported} -> {target}")
+            print_text(f"Operator chart {reported} -> {target}")
             for role in view.get("rbacDiff", []):
                 # Arena releases from before role kinds send ClusterRoles only.
                 kind = role.get("kind", "ClusterRole")
-                console.print(
+                print_text(
                     f"RBAC {role['clusterRole']} {kind}: "
                     f"+{len(role['added'])} -{len(role['removed'])} grants"
                 )
@@ -890,7 +890,7 @@ def cluster_reconnect(
             wait_timeout,
             token_id=reinstalled["enrollmentToken"]["id"],
         )
-    console.print(f"Cluster {cluster['name']} is {cluster['status']}.")
+    print_text(f"Cluster {cluster['name']} is {cluster['status']}.")
 
 
 @clusters_group.command("bootstrap-aws-provisioner")

@@ -5,30 +5,50 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import click
 
-from agilerl import console, error_console
 from agilerl.choices import TraceWindow
-from agilerl.cli_agent_evals import emit_eval_view, ttft_shown
 from agilerl.cli_common import (
     Settings,
     agent_command,
     agent_path,
     arena,
-    call,
     confirm,
-    emit_page,
+    emit_page_rows,
     model_version_id,
     page_options,
+    suggested,
     window_options,
     yes_option,
     yes_unneeded_option,
 )
 from agilerl.cli_data import versioned_file_group
+from agilerl.cli_eval_views import (
+    EVAL_COLUMNS,
+    EVAL_RUN_COLUMNS,
+    QUOTE_COLUMNS,
+    RESOLVED_EVAL_COLUMNS,
+    eval_lines,
+    eval_run_lines,
+    quote_rows,
+    suite_lines,
+    with_pass_if,
+)
 from agilerl.exceptions import ArenaConfigError
-from agilerl.output import emit_result, held_out_shown, json_output_enabled
+from agilerl.formatting import money
+from agilerl.output import (
+    Columns,
+    Lines,
+    emit_change,
+    emit_lines,
+    emit_rows,
+    json_output_enabled,
+    print_json,
+    print_text,
+)
 from agilerl.sdk import EvalSuiteRuns
 
 eval_group = versioned_file_group("evals", "eval", archive_whole=True)
@@ -44,7 +64,9 @@ def eval_suite_resolve(settings: Settings, agent: str, reference: str) -> None:
     name, _, number = reference.partition(":v")
     params = {"version": number} if number else None
     path = agent_path(agent, "eval-suites", name, "resolved")
-    call(settings, "GET", path, params=params)
+    with arena(settings) as client:
+        suite = client.request("GET", path, params=params)
+    emit_with_evals(suite, suite_lines, RESOLVED_EVAL_COLUMNS)
 
 
 def prompt_line(line: dict[str, Any]) -> str | None:
@@ -137,16 +159,15 @@ def eval_start(
         suite_runs = EvalSuiteRuns(client)
         run = (version, suite, compute, rerun, window, harness, harness_config, prompt)
         quote = suite_runs.quote(agent, *run)
-        if quote_only:
-            if not json_output_enabled():
-                quote = {
-                    **quote,
-                    "evals": [held_out_shown(line) for line in quote["evals"]],
-                }
-            emit_result(quote)
-            return
         lines = [*quote["gpus"], *filter(None, [quote.get("cpuNode")])]
         reasons = [line["reason"] for line in lines if line.get("reason")]
+        if quote_only:
+            if json_output_enabled():
+                print_json(quote)
+                return
+            emit_rows(quote, quote_rows(quote), QUOTE_COLUMNS)
+            print_reasons(reasons)
+            return
         priced = all(line["hourlyUsd"] is not None for line in lines) and all(
             eval_line["estimateUsd"] is not None for eval_line in quote["evals"]
         )
@@ -158,29 +179,57 @@ def eval_start(
                 "an eval's rows aren't counted yet, or its GPUs have no price."
             )
             raise click.ClickException(message)
-        out = error_console if json_output_enabled() else console
-        for reason in reasons:
-            out.print(reason, markup=False, soft_wrap=True)
+        print_reasons(reasons)
         for eval_line in quote["evals"]:
             if skip := eval_line["skipped"]:
                 said = f"{eval_line['name']} is skipped: {skip['message']}"
-                error_console.print(
-                    said if said.endswith(".") else f"{said}.",
-                    markup=False,
-                    soft_wrap=True,
-                )
+                print_text(said if said.endswith(".") else f"{said}.", err=True)
             elif said := prompt_line(eval_line):
-                out.print(said, markup=False, soft_wrap=True)
-        total = f"~${quote['totalUsd']:.2f}"
+                print_text(said, err=True)
+        total = money(quote["totalUsd"])
         confirm(
-            f"Run {suite or 'the default suite'} on {version}: {total}. New evals run on GPUs and are billed. Start it?",
+            f"Run {suite or 'the default suite'} on {version}: ~{total}. New evals run on GPUs and are billed. Start it?",
             yes,
         )
         created = suite_runs.create(agent, *run)
-    if json_output_enabled():
-        emit_result(created)
-    else:
-        console.print(f"Started eval run {created['id']} ({total}).")
+    follow = suggested("eval-runs", "show", created["id"])
+    emit_change(
+        created,
+        f"Started eval run {created['id']} (about {total}).\nFollow it: {follow}",
+    )
+
+
+def print_reasons(reasons: list[str]) -> None:
+    """Print what Arena says of the machines a quote prices, on stderr.
+
+    :param reasons: Arena's words, one for each machine it says something of.
+    """
+    for reason in reasons:
+        print_text(reason, err=True)
+
+
+def emit_with_evals(
+    reply: dict, lines: Callable[[dict], Lines], columns: Columns
+) -> None:
+    """Print an eval run or a suite: its *lines*, then a row for each eval; ``--json`` prints the reply.
+
+    :param reply: Arena's reply, its evals under ``evals``.
+    :param lines: The labels and values, from the reply; not called for ``--json``.
+    :param columns: The evals' columns; "Pass if" is left out when no eval has one.
+    """
+    emit_lines(reply, lambda: lines(reply))
+    if not json_output_enabled():
+        click.echo()
+        evals = reply["evals"]
+        emit_rows(reply, evals, with_pass_if(columns, evals))
+
+
+def emit_eval_run(run: dict) -> None:
+    """Print an eval run and its evals.
+
+    :param run: Arena's ``EvalSuiteRunView``.
+    """
+    emit_with_evals(run, eval_run_lines, EVAL_COLUMNS)
 
 
 @click.group("eval-runs")
@@ -238,7 +287,7 @@ def eval_runs_list(
         page = client.request(
             "GET", agent_path(agent, "eval-suite-runs"), params=params
         )
-    emit_page(page, "items", row=ttft_shown)
+    emit_page_rows(page, EVAL_RUN_COLUMNS)
 
 
 @eval_runs_group.command("latest")
@@ -254,8 +303,11 @@ def eval_runs_latest(settings: Settings, agent: str, model_version: str | None) 
         }
         path = agent_path(agent, "eval-suite-runs", "latest")
         latest = client.request("GET", path, params=params)
-        if latest is not None or json_output_enabled():
-            emit_eval_view(latest)
+        if latest is not None:
+            emit_eval_run(latest)
+            return
+        if json_output_enabled():
+            print_json(latest)
             return
         # Like latest, count comparison runs only once a version is named.
         runs = EvalSuiteRuns(client).list(
@@ -275,7 +327,7 @@ def eval_runs_latest(settings: Settings, agent: str, model_version: str | None) 
             f" Still going: {going['id']} ({going['suite']['reference']})."
             f" See it with 'arena agent eval-runs show {going['id']}'."
         )
-    console.print(message, markup=False, soft_wrap=True)
+    print_text(message)
 
 
 @eval_runs_group.command("show")
@@ -295,7 +347,7 @@ def eval_runs_show(
     with arena(settings) as client:
         run = client.request("GET", agent_path(agent, "eval-suite-runs", eval_run_id))
         if eval_name is None:
-            emit_eval_view(run)
+            emit_eval_run(run)
             return
         named = [line for line in run["evals"] if line["name"] == eval_name]
         if not named:
@@ -307,9 +359,12 @@ def eval_runs_show(
         if named[0]["evalRunId"] is None:
             msg = f"Eval {eval_name!r} of eval run {eval_run_id} has no result: it was skipped or hasn't started."
             raise ArenaConfigError(msg)
-        emit_eval_view(
-            client.request("GET", agent_path(agent, "eval-runs", named[0]["evalRunId"]))
-        )
+        path = agent_path(agent, "eval-runs", named[0]["evalRunId"])
+        shown = client.request("GET", path)
+    emit_lines(shown, lambda: eval_lines(shown, named[0]))
+    warning = (shown["result"] or {}).get("warning")
+    if warning and not json_output_enabled():
+        print_text(warning, err=True)
 
 
 @eval_runs_group.command("stop")
@@ -319,4 +374,7 @@ def eval_runs_show(
 @click.pass_obj
 def eval_runs_stop(settings: Settings, agent: str, eval_run_id: str) -> None:
     """Stop an eval run: each of its evals still going that no other run shares."""
-    call(settings, "POST", agent_path(agent, "eval-suite-runs", eval_run_id, "stop"))
+    with arena(settings) as client:
+        path = agent_path(agent, "eval-suite-runs", eval_run_id, "stop")
+        stopped = client.request("POST", path)
+    emit_change(stopped, f"Stopping eval run {stopped['id']}.")

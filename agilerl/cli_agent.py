@@ -25,7 +25,6 @@ from agilerl.choices import (
     rfc3339,
     settings_patch_from_cli,
 )
-from agilerl.cli_agent_evals import emit_eval_view
 from agilerl.cli_agent_keys import (
     check_agent_key,
     create_agent_key,
@@ -54,12 +53,10 @@ from agilerl.cli_common import (
     agent_option,
     agent_path,
     arena,
-    call,
     chosen_agent,
     confirm,
     confirmed,
     emit_deployment,
-    emit_page,
     emit_page_rows,
     file_option,
     follow_deployment,
@@ -67,6 +64,7 @@ from agilerl.cli_common import (
     page_options,
     post_confirming_price,
     read_manifest,
+    suggested,
     yes_option,
 )
 from agilerl.cli_data import (
@@ -83,9 +81,17 @@ from agilerl.cli_eval import (
     eval_start,
     eval_suite_group,
 )
+from agilerl.cli_serving_views import (
+    DEPLOYMENT_COLUMNS,
+    MODEL_VERSION_COLUMNS,
+    compared_rows,
+    deployment_lines,
+    idle_time,
+    model_version_lines,
+)
 from agilerl.cli_train import runs_group, train
 from agilerl.client import ArenaClient, http_timeout, response_error
-from agilerl.config import current_agent, save_agent, write_private_text
+from agilerl.config import AGENT_ENV, current_agent, save_agent, write_private_text
 from agilerl.exceptions import (
     ArenaAPIError,
     ArenaAuthError,
@@ -93,6 +99,7 @@ from agilerl.exceptions import (
     ArenaError,
     ArenaRouteMissingError,
 )
+from agilerl.formatting import money
 from agilerl.harness_connect import (
     AGENT_KEY_ENV,
     HARNESSES,
@@ -108,6 +115,8 @@ from agilerl.output import (
     emit_rows,
     json_output_enabled,
     print_json,
+    print_rows,
+    print_sent,
     print_text,
 )
 
@@ -205,11 +214,19 @@ def agent_create(
             body["clusterId"] = cluster["clusterId"]
         created = post_confirming_price(client, "agents", body, yes)
     save_agent(created["id"])
-    lines = [f"Created {created['name']}. It is now the current agent."]
+    # ARENA_AGENT wins over the agent just saved.
+    acting = os.environ.get(AGENT_ENV)
+    now = (
+        f"Commands still act on {acting}, because {AGENT_ENV} is set."
+        if acting
+        else "It is now the current agent."
+    )
+    lines = [f"Created {created['name']}. {now}"]
     if created["url"]:
         lines.append(f"URL: {created['url']}")
     if created["firstDeployment"]:
-        lines.append("Next: arena agent keys create")
+        other = created["name"] if acting else None
+        lines.append(f"Next: {suggested('keys', 'create', agent=other)}")
     emit_change(created, "\n".join(lines))
 
 
@@ -542,7 +559,7 @@ def agent_chat(settings: Settings, agent: str, message: str, key: str | None) ->
             raise ArenaAuthError(msg)
         if response.is_error:
             raise response_error(response.status_code, response.text)
-    console.print(response.json()["choices"][0]["message"]["content"], markup=False)
+    print_sent(f"{response.json()['choices'][0]['message']['content']}\n")
 
 
 @agent_group.command("connect")
@@ -626,7 +643,7 @@ def agent_connect(
             click.echo(f"\n# {folder / name}")
             click.echo(text.rstrip("\n"))
     for note in connect_notes(harness, view, key):
-        error_console.print(note, markup=False, soft_wrap=True)
+        error_console.print(note, markup=False)
 
 
 def connect_notes(harness: str, view: dict, key: str | None) -> list[str]:
@@ -861,12 +878,12 @@ def billed(quote: dict) -> str:
     """A deploy's price as a sentence ends with it.
 
     :param quote: ``POST deployments/quote``.
-    :return: Such as ``$3.6 an hour on l4x1``.
+    :return: Such as ``$3.60 an hour on l4x1``.
     """
     price = quote["pricePerHourUsd"]
     if price is None:
         return "no hourly price"
-    return f"${price:g} an hour on {quote['resourceClassName']}"
+    return f"{money(price)} an hour on {quote['resourceClassName']}"
 
 
 def confirm_deploy(client: ArenaClient, path: str, body: dict, deploy: str) -> dict:
@@ -926,73 +943,6 @@ def deployments_group() -> None:
     """The agent's deployment revisions."""
 
 
-DEPLOYMENT_COLUMNS = [
-    "revision",
-    "phase",
-    "version",
-    "servingMode",
-    "compute",
-    "served",
-    "started",
-    "by",
-    "replaced",
-    "evalRun",
-    "featureCheck",
-    "id",
-]
-
-
-def change_fields(deployment: dict) -> dict:
-    """How a deployment revision started, as its row shows it: first deploy, deploy, rollback or prompt change, who, what it replaced, its eval and feature check.
-
-    :param deployment: The revision; its ``change`` is ``None`` for a first deploy.
-    :return: ``started``, and for a change ``by``, ``replaced``, ``evalRun`` and ``featureCheck``.
-    """
-    change = deployment["change"]
-    if change is None:
-        return {"started": "first deploy"}
-    check = change["featureCheck"]
-    started = change["action"]
-    if started == "prompt":
-        started = f"prompt {deployment['promptReference'] or 'removed'}"
-    return {
-        "started": started,
-        "by": (change["by"] or {}).get("email"),
-        "replaced": change["fromModelVersionLabel"] or change["fromModelVersionId"],
-        "evalRun": change["evalRunId"],
-        "featureCheck": None if check is None else feature_check_text(check),
-    }
-
-
-def feature_check_text(check: dict) -> str:
-    """A deployment change's feature check as one cell: ok, or what callers lost.
-
-    :param check: The change's ``featureCheck``.
-    :return: ``ok``, or the features callers lose, such as ``loses images``.
-    """
-    if check["ok"]:
-        return "ok"
-    return f"loses {', '.join(check['warnings'])}"
-
-
-def deployment_row(deployment: dict) -> dict:
-    """One revision of ``deployments list``: what it serves, where, and the change that started it.
-
-    :param deployment: A ``DeploymentRevisionView``.
-    :return: The row.
-    """
-    return {
-        "revision": deployment["revision"],
-        "phase": deployment["phase"],
-        "version": deployment["managedModel"] or deployment["modelVersionId"],
-        "servingMode": deployment["servingMode"],
-        "compute": deployment["compute"],
-        "served": deployment["served"],
-        "id": deployment["id"],
-        **change_fields(deployment),
-    }
-
-
 @deployments_group.command("list")
 @page_options
 @agent_command
@@ -1000,14 +950,14 @@ def deployment_row(deployment: dict) -> dict:
 def deployments_list(
     settings: Settings, agent: str, cursor: str | None, page_size: int | None
 ) -> None:
-    """List the agent's deployment revisions, newest first: what each serves, and how it started, who started it, the version it replaced, its eval and feature check."""
+    """List the agent's deployment revisions, newest first: what each serves, how it started and who started it."""
     with arena(settings) as client:
         page = client.request(
             "GET",
             agent_path(agent, "deployments"),
             params={"cursor": cursor, "pageSize": page_size},
         )
-    emit_page(page, "items", deployment_row, DEPLOYMENT_COLUMNS)
+    emit_page_rows(page, DEPLOYMENT_COLUMNS)
 
 
 @deployments_group.command("show")
@@ -1020,11 +970,7 @@ def deployments_show(settings: Settings, agent: str, deployment_id: str) -> None
         deployment = client.request(
             "GET", agent_path(agent, "deployments", deployment_id)
         )
-    if json_output_enabled():
-        emit_result(deployment)
-        return
-    shown = {key: value for key, value in deployment.items() if key != "change"}
-    emit_result({**shown, **change_fields(deployment)})
+    emit_lines(deployment, lambda: deployment_lines(deployment))
 
 
 def scale_to_zero_setting(
@@ -1059,12 +1005,13 @@ def deployments_update(
     settings: Settings, agent: str, deployment_id: str, scale_to_zero: dict | None
 ) -> None:
     """Change a live deployment's settings without a new revision."""
-    call(
-        settings,
-        "PATCH",
-        agent_path(agent, "deployments", deployment_id),
-        json={"scaleToZero": scale_to_zero},
-    )
+    with arena(settings) as client:
+        path = agent_path(agent, "deployments", deployment_id)
+        updated = client.request("PATCH", path, json={"scaleToZero": scale_to_zero})
+    said = "Scale to zero is off."
+    if scale_to_zero:
+        said = f"Scales to zero after {idle_time(scale_to_zero['idleMinutes'])}."
+    emit_change(updated, said)
 
 
 @agent_group.command("metrics")
@@ -1208,19 +1155,6 @@ def emit_traces(page: dict) -> None:
     emit_page_rows(page, TRACE_COLUMNS)
 
 
-# displayName first: the name the web app gives each version too.
-MODEL_VERSION_COLUMNS = [
-    "displayName",
-    "id",
-    "kind",
-    "baseModel",
-    "checkpoint",
-    "trainedOn",
-    "live",
-    "latestEval",
-]
-
-
 @agent_group.group("model-versions")
 def model_versions_group() -> None:
     """The agent's model registry: its base model and each run's best and last checkpoints."""
@@ -1251,7 +1185,7 @@ def model_versions_list(
     }
     with arena(settings) as client:
         page = client.request("GET", agent_path(agent, "model-versions"), params=params)
-    emit_page(page, "items", columns=MODEL_VERSION_COLUMNS)
+    emit_page_rows(page, MODEL_VERSION_COLUMNS)
 
 
 @model_versions_group.command("add")
@@ -1265,7 +1199,10 @@ def model_versions_list(
 @click.pass_obj
 def model_versions_add(settings: Settings, agent: str, checkpoint_id: str) -> None:
     """Add a run's checkpoint to the agent's model registry as a model version."""
-    call(settings, "POST", agent_path(agent, "checkpoints", checkpoint_id, "registry"))
+    with arena(settings) as client:
+        path = agent_path(agent, "checkpoints", checkpoint_id, "registry")
+        added = client.request("POST", path)
+    emit_change(added, f"Added {added['displayName']} ({added['id']}).")
 
 
 @model_versions_group.command("show")
@@ -1276,7 +1213,8 @@ def model_versions_show(settings: Settings, agent: str, model_version: str) -> N
     """Show MODEL_VERSION (a label or id), in or out of the registry."""
     with arena(settings) as client:
         version = model_version_id(client, agent, model_version)
-        emit_result(client.request("GET", agent_path(agent, "model-versions", version)))
+        shown = client.request("GET", agent_path(agent, "model-versions", version))
+    emit_lines(shown, lambda: model_version_lines(shown))
 
 
 @model_versions_group.command("label")
@@ -1299,7 +1237,11 @@ def model_versions_label(
     with arena(settings) as client:
         version = model_version_id(client, agent, model_version)
         path = agent_path(agent, "model-versions", version)
-        emit_result(client.request("PATCH", path, json={"label": label}))
+        labelled = client.request("PATCH", path, json={"label": label})
+    said = f"Labelled {labelled['id']} as {label}."
+    if clear:
+        said = f"Removed the label of {labelled['id']}."
+    emit_change(labelled, said)
 
 
 @model_versions_group.command("remove")
@@ -1315,7 +1257,8 @@ def model_versions_remove(
         version = model_version_id(client, agent, model_version)
         confirm(f"Remove model version {model_version} from the registry?", yes)
         path = agent_path(agent, "model-versions", version)
-        emit_result(client.request("PATCH", path, json={"inRegistry": False}))
+        removed = client.request("PATCH", path, json={"inRegistry": False})
+    emit_change(removed, f"Removed {model_version} from the registry.")
 
 
 @model_versions_group.command("compare")
@@ -1329,7 +1272,13 @@ def model_versions_compare(
     with arena(settings) as client:
         ids = [model_version_id(client, agent, version) for version in model_versions]
         path = agent_path(agent, "model-versions", "compare")
-        emit_eval_view(client.request("GET", path, params={"ids": ",".join(ids)}))
+        compared = client.request("GET", path, params={"ids": ",".join(ids)})
+    if json_output_enabled():
+        print_json(compared)
+        return
+    versions = compared["versions"]
+    names = [version["version"]["displayName"] for version in versions]
+    print_rows(["Fact", *names], compared_rows(versions))
 
 
 for command in (

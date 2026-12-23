@@ -62,20 +62,6 @@ def json_output_enabled() -> bool:
     return output_mode() == "json"
 
 
-def held_out_shown(view: dict[str, Any]) -> dict[str, Any]:
-    """``view`` with its held-out rows as a table shows them: "about N" when Arena estimated them.
-
-    :param view: A dataset version or an eval quote line, with ``heldOutRows``
-        and ``heldOutRowsEstimated``.
-    :return: The view without ``heldOutRowsEstimated``.
-    """
-    shown = dict(view)
-    estimated = shown.pop("heldOutRowsEstimated", False)
-    if estimated and shown.get("heldOutRows") is not None:
-        shown["heldOutRows"] = f"about {shown['heldOutRows']}"
-    return shown
-
-
 def cell(value: object) -> str:
     """One value as printable text: JSON for structures, empty for ``None``, else ``str``.
 
@@ -134,6 +120,8 @@ def print_table(rows: list[list[str]], headings: list[str] | None = None) -> Non
     :param headings: The headings, for a list; its columns of numbers go to the right.
     """
     columns = [list(cells) for cells in zip(*rows, strict=True)]
+    if headings and not rows:
+        columns = [[] for _ in headings]
     gap = 2
     available = console.width if sys.stdout.isatty() else PIPED_TABLE_WIDTH
     widths = column_widths(
@@ -166,7 +154,7 @@ def print_rows(headings: list[str], rows: Iterable[Iterable[object]]) -> None:
     """Print a list's rows under its headings.
 
     :param headings: The headings.
-    :param rows: Each row's values, at least one row.
+    :param rows: Each row's values.
     """
     texts = [[cell(value) for value in row] for row in rows]
     headings = [cell(heading) for heading in headings]
@@ -238,6 +226,17 @@ def print_text(text: str, err: bool = False) -> None:
     click.echo(printable(text), err=err)
 
 
+def print_sent(sent: str | bytes) -> None:
+    """Print text as Arena or a model sent it; on a terminal, its control characters as escapes.
+
+    :param sent: The text, with the line break it ends on, if any; bytes reach a file unchanged.
+    """
+    if sys.stdout.isatty():
+        text = sent if isinstance(sent, str) else sent.decode(errors="replace")
+        sent = printable(text)
+    click.echo(sent, nl=False)
+
+
 def emit_change(reply: object, message: str) -> None:
     """Print what a command changed: *reply* as JSON, otherwise *message*.
 
@@ -292,17 +291,17 @@ def emit_validation(view: dict[str, Any]) -> None:
     if json_output_enabled():
         click.echo(json.dumps(view))
     elif view["ok"]:
-        console.print("[green]ok[/green]: the manifest makes a run.")
+        verdict = "ok"
+        if output_mode() == "table":
+            verdict = click.style(verdict, fg="green")
+        click.echo(f"{verdict}: the manifest makes a run.")
     else:
         error_console.print("[red bold]The manifest is invalid.[/red bold]")
         for error in view["errors"]:
-            error_console.print(f"  {escape(field_error_line(error))}", soft_wrap=True)
+            print_text(f"  {field_error_line(error)}", err=True)
     if not json_output_enabled():
         for warning in view.get("warnings", []):
-            error_console.print(
-                f"[yellow]warning[/yellow]: {escape(field_error_line(warning))}",
-                soft_wrap=True,
-            )
+            print_text(f"warning: {field_error_line(warning)}", err=True)
     if not view["ok"]:
         raise click.exceptions.Exit(1)
 

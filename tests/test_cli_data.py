@@ -2092,10 +2092,11 @@ def run_live(
 def left_out_lines(
     monkeypatch: pytest.MonkeyPatch, route: str, page: dict, left_out: dict[str, int]
 ) -> list[str]:
-    """The output lines, stripped, of a live ``route`` whose page left out ``left_out``."""
+    """The stderr lines of a live ``route`` whose page left out ``left_out``, once stdout has no such line."""
     result = run_live(monkeypatch, route, {**page, "skippedByReason": left_out})
     assert result.exit_code == 0, result.output
-    return [line.strip() for line in result.output.splitlines()]
+    assert "Left out:" not in result.stdout
+    return [line.strip() for line in result.stderr.splitlines()]
 
 
 @LIVE_PAGES

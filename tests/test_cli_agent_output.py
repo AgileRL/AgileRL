@@ -237,6 +237,65 @@ def test_agent_create_says_the_agent_is_current_its_url_and_the_next_command(
     assert lines == ["Created support. It is now the current agent.", *after]
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "changes", "lines"),
+    [
+        (
+            "support",
+            "triage",
+            {},
+            [
+                "Created support. Commands still act on triage, because ARENA_AGENT is set.",
+                "URL: https://support.agents.test",
+                "Next: arena agent keys create --agent support",
+            ],
+        ),
+        (
+            "support bot",
+            "triage",
+            {"url": None},
+            [
+                "Created support bot. Commands still act on triage, because ARENA_AGENT is set.",
+                "Next: arena agent keys create --agent 'support bot'",
+            ],
+        ),
+        (
+            "support",
+            "tri\x1b[2Jage",
+            {"firstDeployment": None, "url": None},
+            [
+                r"Created support. Commands still act on tri\x1b[2Jage, because ARENA_AGENT is set."
+            ],
+        ),
+    ],
+    ids=["served", "a name to quote", "draft, with control characters"],
+)
+def test_agent_create_says_commands_still_act_on_arena_agent_while_it_is_set(
+    arena: FakeArena,
+    tmp_path: Path,
+    name: str,
+    value: str,
+    changes: dict[str, Any],
+    lines: list[str],
+) -> None:
+    arena.routes[("POST", "agents")] = {
+        **AGENT_VIEW,
+        "name": name,
+        "firstDeployment": {**DEPLOYMENT_VIEW, "phase": "Pending"},
+        "orgFirstDeployment": False,
+        **changes,
+    }
+    manifest = tmp_path / "agent.yaml"
+    manifest.write_text(f"name: {name}\n", encoding="utf-8")
+
+    result = arena.cli(
+        *("agent", "create", "-f", str(manifest), "--yes"), env={"ARENA_AGENT": value}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == lines
+
+
 @pytest.mark.parametrize("output", ["compact", "table", "json"])
 def test_control_characters_in_a_warning_of_agent_create_print_as_escapes(
     arena: FakeArena, tmp_path: Path, output: str
@@ -255,7 +314,7 @@ def test_control_characters_in_a_warning_of_agent_create_print_as_escapes(
     )
 
     assert result.exit_code == 0, result.output
-    assert ESCAPED in result.output
+    assert ESCAPED in result.stderr
 
 
 @pytest.mark.parametrize(

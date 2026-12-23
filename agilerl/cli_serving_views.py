@@ -1,0 +1,241 @@
+# Copyright 2026 AgileRL
+# SPDX-License-Identifier: Apache-2.0
+
+"""The lines and rows the model version and deployment commands print, from Arena's replies."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from agilerl.cli_agent_views import with_reach
+from agilerl.formatting import (
+    count,
+    first_token,
+    interval,
+    moment,
+    small_money,
+    status,
+    yes,
+)
+from agilerl.output import Columns, Lines
+
+SERVING = {
+    "managed": "managed",
+    "dedicated": "dedicated",
+    "byoc": "on your cluster",
+}
+
+
+def score_text(result: dict | None) -> str:
+    """The score of an eval's result.
+
+    :param result: Arena's ``EvalResult``, or ``None`` without one.
+    :return: ``0.82 (0.79 to 0.85)``, or empty.
+    """
+    return interval(result and result["score"])
+
+
+MODEL_VERSION_COLUMNS: Columns = {
+    "Version": lambda version: version["displayName"],
+    "Kind": lambda version: version["kind"],
+    "Base model": lambda version: version["baseModel"],
+    "Live": lambda version: yes(version["live"]),
+    "Latest eval": lambda version: score_text(version["latestEval"]),
+    "ID": lambda version: "" if version["label"] else version["id"],
+}
+
+
+def model_version_lines(version: dict) -> Lines:
+    """What ``arena agent model-versions show`` shows.
+
+    :param version: Arena's ``ModelVersionView``.
+    :return: The lines.
+    """
+    return [
+        ("Version", version["displayName"]),
+        ("Base model", version["baseModel"]),
+        ("Kept as", version["registryReason"]),
+        ("Created", moment(version["createdAt"])),
+        ("ID", version["id"]),
+    ]
+
+
+def feature_check_text(check: dict) -> str:
+    """A feature check: ok, or what callers lose.
+
+    :param check: Arena's ``FeatureCheck``.
+    :return: ``ok``, or such as ``loses images``.
+    """
+    return "ok" if check["ok"] else f"loses {', '.join(check['warnings'])}"
+
+
+def compared_check(compared: dict) -> str | None:
+    """What callers would lose if a version were deployed now, or why Arena can't say.
+
+    :param compared: Arena's ``ComparedVersion``.
+    :return: The words.
+    """
+    check = compared["featureCheck"]
+    if check is None:
+        return compared["featureCheckUnavailable"]
+    return feature_check_text(check)
+
+
+def last_served(compared: dict) -> str:
+    """Whether a version serves now, the state of a deployment that hasn't stopped, or when it last served.
+
+    :param compared: Arena's ``ComparedVersion``.
+    :return: ``now``, a phase such as ``Idle``, a time, or empty when it never served.
+    """
+    history = compared["servingHistory"]
+    if any(span["live"] for span in history):
+        return "now"
+    for span in history:
+        if span["stoppedAt"] is None:
+            return status(span["phase"])
+    return moment(max((span["stoppedAt"] for span in history), default=None))
+
+
+def suite_text(result: dict | None) -> str:
+    """The suite whose run made a result.
+
+    :param result: Arena's ``EvalResult``, or ``None`` without one.
+    :return: ``support:v2``, or empty.
+    """
+    suite = (result or {}).get("suite")
+    return f"{suite['name']}:v{suite['version']}" if suite else ""
+
+
+def of_eval(show: Callable[[dict], str]) -> Callable[[dict], str]:
+    """A fact of a version's latest eval, empty without one.
+
+    :param show: The fact, of Arena's ``EvalDetails``.
+    :return: The same fact of a ``ComparedVersion``.
+    """
+
+    def fact(compared: dict) -> str:
+        details = compared["latestEvalDetails"]
+        return show(details) if details else ""
+
+    return fact
+
+
+def call_cost(details: dict) -> str:
+    """What one call of a version cost in its eval.
+
+    :param details: Arena's ``EvalDetails``.
+    :return: The cost, or empty for a model with no token price.
+    """
+    cost = details["costPerCallUsd"]
+    return "" if cost is None else small_money(cost)
+
+
+COMPARED_FACTS: dict[str, Callable[[dict], str | None]] = {
+    "Latest eval": lambda compared: score_text(compared["version"]["latestEval"]),
+    "From suite": lambda compared: suite_text(compared["version"]["latestEval"]),
+    "Rows scored": of_eval(lambda details: count(details["conversations"])),
+    "Judge": of_eval(lambda details: details["judgeModel"]),
+    "Time to first token": of_eval(
+        lambda details: first_token(details["ttftP50Ms"], details["ttftP95Ms"])
+    ),
+    "Cost per call": of_eval(call_cost),
+    "Environment eval": lambda compared: score_text(compared["latestEnvironmentEval"]),
+    "Feature check": compared_check,
+    "Serving": last_served,
+    "Calls in 24 h": lambda compared: count(
+        (compared["recentCalls"] or {}).get("calls")
+    ),
+}
+
+
+def compared_rows(versions: list[dict]) -> list[list[str | None]]:
+    """The rows of ``arena agent model-versions compare``: a fact each, for every version.
+
+    :param versions: Arena's ``ComparedVersion`` list.
+    :return: Each fact that some version has: its name, then its value for each version.
+    """
+    rows = ([fact, *map(show, versions)] for fact, show in COMPARED_FACTS.items())
+    return [row for row in rows if any(row[1:])]
+
+
+def deployed_model(deployment: dict) -> str:
+    """The name of what a deployment serves.
+
+    :param deployment: Arena's ``DeploymentRevisionView``, or the reply for one
+        deployment, which doesn't name its managed model.
+    :return: The managed model, else the version's label or id.
+    """
+    return (
+        deployment.get("managedModel")
+        or deployment["modelVersionLabel"]
+        or deployment["modelVersionId"]
+    )
+
+
+def started_by(deployment: dict) -> str:
+    """How a deployment started, and who started it.
+
+    :param deployment: Arena's ``DeploymentRevisionView``.
+    :return: ``first deploy``, or such as ``rollback, by ada@example.com``.
+    """
+    change = deployment["change"]
+    if change is None:
+        return "first deploy"
+    started = change["action"]
+    if started == "prompt":
+        started = f"prompt {deployment['promptReference'] or 'removed'}"
+    return f"{started}, by {change['by']['email']}" if change["by"] else started
+
+
+DEPLOYMENT_COLUMNS: Columns = {
+    "Revision": lambda deployment: deployment["revision"],
+    "Model": deployed_model,
+    "Status": lambda deployment: status(deployment["phase"]),
+    "Compute": lambda deployment: deployment["compute"],
+    "Started by": started_by,
+    "Created": lambda deployment: moment(deployment["createdAt"]),
+    "ID": lambda deployment: deployment["id"],
+}
+
+
+def deployment_lines(deployment: dict) -> Lines:
+    """What ``arena agent deployments show`` shows.
+
+    :param deployment: Arena's reply for one deployment.
+    :return: The lines.
+    """
+    replicas, idle = deployment["replicas"], deployment["scaleToZero"]
+    change = deployment["change"] or {}
+    check = change.get("featureCheck")
+    return [
+        ("Revision", deployment["revision"]),
+        ("Model", deployed_model(deployment)),
+        ("Status", with_reach(status(deployment["phase"]), deployment)),
+        ("Serving", SERVING[deployment["servingMode"]]),
+        ("Compute", deployment["compute"]),
+        ("System prompt", deployment["promptReference"]),
+        (
+            "Replicas",
+            replicas and f"{replicas['ready']} of {replicas['desired']} ready",
+        ),
+        ("Scales to zero", idle and f"after {idle_time(idle['idleMinutes'])}"),
+        ("Wake error", deployment["wakeError"]),
+        ("Started by", started_by(deployment)),
+        (
+            "Replaced",
+            change.get("fromModelVersionLabel") or change.get("fromModelVersionId"),
+        ),
+        ("Eval run", change.get("evalRunId")),
+        ("Feature check", check and feature_check_text(check)),
+        ("Created", moment(deployment["createdAt"])),
+        ("ID", deployment["id"]),
+    ]
+
+
+def idle_time(minutes: int) -> str:
+    """How long a deployment is idle before it scales to zero.
+
+    :param minutes: The minutes.
+    :return: ``10 idle minutes``.
+    """
+    return "1 idle minute" if minutes == 1 else f"{minutes} idle minutes"

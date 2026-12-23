@@ -25,6 +25,17 @@ def money(amount: float) -> str:
     return f"{'-' if amount < 0 else ''}${abs(amount):,.2f}"
 
 
+def small_money(amount: float) -> str:
+    """Dollars with two significant digits under a cent, so small costs can be compared.
+
+    :param amount: US dollars.
+    :return: ``$0.00042``, or :func:`money`'s text for a cent or more.
+    """
+    if 0 < amount < CENT:
+        return f"${Decimal(f'{amount:.2g}'):f}"
+    return money(amount)
+
+
 def hourly(price: float | None) -> str:
     """A price per hour under a ``$/h`` heading.
 
@@ -171,3 +182,66 @@ def window(start: str, end: str) -> str:
     :return: ``2026-12-01 00:00 to 2026-12-02 00:00``.
     """
     return f"{moment(start)} to {moment(end)}"
+
+
+def two_decimals(number: str) -> str:
+    """A score or a change of one, to two decimals.
+
+    :param number: The number as Arena sends it, a decimal string.
+    :return: ``0.82``, never ``-0.00``.
+    """
+    return f"{Decimal(number):.2f}".replace("-0.00", "0.00")
+
+
+def interval(estimate: dict | None) -> str:
+    """An estimate and its 95% interval.
+
+    :param estimate: Arena's ``EvalInterval``, or ``None`` when there is none.
+    :return: ``0.82 (0.79 to 0.85)``, or empty.
+    """
+    if estimate is None:
+        return ""
+    point, lower, upper = (
+        two_decimals(estimate[end]) for end in ("point", "lower", "upper")
+    )
+    return f"{point} ({lower} to {upper})"
+
+
+def measured(value: float | None) -> str:
+    """A metric's value: at most four significant digits, and whole from 1,000 up.
+
+    :param value: The value, or ``None`` when it isn't a finite number.
+    :return: ``0.006771``, ``12,400``, or empty.
+    """
+    if value is None:
+        return ""
+    # Rounded first, so 999.96 is 1,000.
+    whole_number = abs(float(f"{value:.4g}")) >= 1_000
+    return f"{value:,.0f}" if whole_number else f"{value:.4g}"
+
+
+def time_left(seconds: float) -> str:
+    """Roughly how long is left.
+
+    :param seconds: The seconds.
+    :return: ``40 minutes`` or ``2.5 hours``.
+    """
+    if seconds < 90:
+        return "1 minute"
+    if seconds < 90 * 60:
+        return f"{seconds / 60:.0f} minutes"
+    return f"{one_decimal(seconds / 3600)} hours"
+
+
+def first_token(p50: float | None, p95: float | None) -> str:
+    """A time to first token: its median and 95th percentile, those that were measured.
+
+    :param p50: The median in milliseconds.
+    :param p95: The 95th percentile in milliseconds.
+    :return: ``p50 336 ms, p95 480 ms``, or empty.
+    """
+    return ", ".join(
+        f"{name} {whole(taken)} ms"
+        for name, taken in (("p50", p50), ("p95", p95))
+        if taken is not None
+    )

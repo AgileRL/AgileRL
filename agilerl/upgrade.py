@@ -14,6 +14,7 @@ from importlib import metadata
 import click
 from packaging.requirements import Requirement
 
+from agilerl.formatting import printable
 from agilerl.install_commands import DISTRIBUTION, command_text, upgrade_command
 
 CLI_MODULE = "agilerl.cli"
@@ -40,7 +41,7 @@ def offer_upgrade(description: str) -> None:
     interactive = sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
     if not auto and not interactive:
         return
-    click.echo(description, err=True)
+    click.echo(printable(description), err=True)
     if not auto and not click.confirm("Upgrade agilerl now?", default=True, err=True):
         raise click.exceptions.Exit(1)
     requirement = upgrade_requirement(description)

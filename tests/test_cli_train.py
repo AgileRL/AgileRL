@@ -17,20 +17,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-import click
 import pytest
 from click.testing import CliRunner, Result
 
 from agilerl.cli import main
 from agilerl.cli_train import (
     dry_run_report,
-    print_fit,
     print_quote,
     start_run,
     training_manifest,
 )
 from agilerl.manifest_flags import bundled_schema
-from agilerl.output import JSON_OUTPUT_META_KEY
+from tests.arena_views import RUN_DETAIL
 
 AGENT = "01JA0000000000000000000001"
 
@@ -423,14 +421,15 @@ def checkpoints(url: str, *flags: str) -> Result:
     )
 
 
-def test_checkpoints_list_each_eval_loss_and_the_runs_best(run_server: str) -> None:
+def test_checkpoints_without_a_verb_lists_them(run_server: str) -> None:
     result = checkpoints(run_server)
 
     assert result.exit_code == 0, result.output
-    rows = [line for line in result.output.splitlines() if line.strip()]
-    assert "evalLoss" in result.output
-    assert any("20" in row and "0.4" in row for row in rows)
-    assert "Best eval loss: 0.4" in result.output
+    assert result.stdout.splitlines() == [
+        "Step\tEval loss\tBest\tLast\tModel version\tID",
+        "20\t0.4\tyes\tyes\t\tc2",
+        "10\t\t\t\t\tc1",
+    ]
 
 
 def test_checkpoints_as_json_carry_the_best_eval_loss(run_server: str) -> None:
@@ -666,43 +665,6 @@ def test_train_options_before_methods_are_a_usage_error_not_dropped(
     assert not [call for call in arena.calls if call[1] == ROUTE]
 
 
-NO_CAPACITY = (
-    "No capacity in uk-south2 (2 searches found no machines in the last 6 h), "
-    "eu-south1 (Nebius reports none free). Classes on hosted with capacity now: rtx6000x4."
-)
-RTX6000X8 = {
-    "shape": "rtx6000x8",
-    "displayName": "8x RTX 6000",
-    "gpuType": "rtx6000",
-    "gpusPerNode": 8,
-    "pricePerHour": 12.0,
-    "available": False,
-    "capacity": {"room": "none", "reason": NO_CAPACITY},
-    "fit": {"fits": False, "reason": NO_CAPACITY, "cheapest": False, "numNodes": 3},
-}
-
-
-def test_fit_shows_a_class_without_capacity_and_why(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    print_fit([{"name": "hosted", "classes": [RTX6000X8]}])
-
-    out = capsys.readouterr().out
-    assert "none" in out
-    assert NO_CAPACITY in out
-
-
-def test_fit_shows_the_nodes_each_class_is_sized_at(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    with click.Context(click.Command("fit")) as ctx:
-        ctx.meta[JSON_OUTPUT_META_KEY] = True
-        print_fit([{"name": "hosted", "classes": [RTX6000X8]}])
-
-    [row] = json.loads(capsys.readouterr().out)
-    assert row["nodes"] == 3
-
-
 class KeywordClient:
     """Records each request's method, path and keyword arguments."""
 
@@ -773,7 +735,7 @@ def train_arena() -> Iterator[TrainArena]:
                 self.reply([])
             elif path == f"agents/{AGENT}/training-runs":
                 fake.started.append(body)
-                self.reply({"id": RUN, "name": "run"}, 201)
+                self.reply({**RUN_DETAIL, "id": RUN, "name": "run"}, 201)
             else:
                 self.reply({"error": "not_found", "description": path}, 404)
 

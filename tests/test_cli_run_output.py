@@ -1,0 +1,1060 @@
+# Copyright 2026 AgileRL
+# SPDX-License-Identifier: Apache-2.0
+
+"""What ``agent train`` and ``agent runs`` print (docs/design/af14-760-cli-output.md, "MR 3 in detail", Training)."""
+
+from __future__ import annotations
+
+import json
+import re
+import signal
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agilerl.manifest_flags import bundled_schema
+from tests.arena_views import (
+    AGENT,
+    AGENT_DETAIL,
+    BASE_MODEL,
+    CHECKPOINT,
+    CHECKPOINT_VIEW,
+    CREATED_AT,
+    EVAL_RESULT,
+    EVAL_RUN,
+    MODEL_VERSION,
+    RUN,
+    RUN_DETAIL,
+    RUN_QUOTE,
+    RUN_VIEW,
+)
+from tests.test_cli_account_output import FAULTS, Fault, printed
+from tests.test_cli_command_cleanup import ROOT, FakeArena, ctrl_c, page, serve
+
+ON_AGENT = ("--agent", AGENT)
+RUNS = f"{ROOT}/training-runs"
+RUN_ROUTE = f"{RUNS}/{RUN}"
+METRICS = f"{RUN_ROUTE}/metrics"
+LOGS = f"{RUN_ROUTE}/logs"
+# What RUN_QUOTE prints, before and after a run starts.
+QUOTE_LINES = [
+    "Quote: hosted, l40sx4 (1 x 4 x l40s), $27.53/h",
+    "  context 8,192 tokens",
+    "  steps 12, about 380.0 s/step",
+    "  about 1.3 h",
+    "  Train and evaluate: ~$49.98",
+    "  Step time, hours and cost are estimates.",
+]
+MANIFEST_OK = "ok: the manifest makes a run."
+
+
+def gpu_class(shape: str, hardware: str, price: float, **fit: Any) -> dict[str, Any]:
+    """A ClassView the run fits on one node, unless ``fit`` says otherwise."""
+    return {
+        "shape": shape,
+        "displayName": hardware,
+        "gpuType": shape.rsplit("x", 1)[0],
+        "gpusPerNode": int(shape.rsplit("x", 1)[1]),
+        "pricePerHour": price,
+        "available": True,
+        "capacity": {"room": "unknown", "reason": None},
+        "fit": {
+            "fits": True,
+            "reason": None,
+            "cheapest": False,
+            "numNodes": 1,
+            **fit,
+        },
+    }
+
+
+def compute(name: str, *classes: dict[str, Any]) -> dict[str, Any]:
+    """A TargetView of compute ``name``."""
+    return {
+        "id": name,
+        "name": name,
+        "kind": "hosted" if name == "hosted" else "cluster",
+        "availability": {"status": "online", "reason": None},
+        "workloads": ["training", "deploy"],
+        "trainingDefault": name == "hosted",
+        "platformFees": None,
+        "classes": list(classes),
+    }
+
+
+L40S = gpu_class("l40sx4", "4\u00d7 L40S", 26.24, cheapest=True)
+B200 = {
+    **gpu_class("b200x8", "8\u00d7 B200", 136.0),
+    "capacity": {"room": "low", "reason": "The cloud reports few."},
+}
+TOO_SMALL = gpu_class(
+    "l4x1", "1\u00d7 L4", 1.2, fits=False, reason="The model needs 80 GB."
+)
+NO_ROOM = gpu_class(
+    "a100-80x8", "8\u00d7 A100", 40.0, fits=False, reason="None are free."
+)
+
+
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    fake = FakeArena()
+    fake.routes |= {
+        ("GET", ROOT): AGENT_DETAIL,
+        ("GET", "schemas/training"): bundled_schema("training"),
+        ("POST", f"{RUNS}/validate"): {"ok": True, "errors": []},
+        ("POST", "compute/fit"): [compute("hosted", L40S)],
+        ("POST", f"{RUNS}/quote"): RUN_QUOTE,
+        ("POST", RUNS): {**RUN_DETAIL, "orgFirstTrainingRun": False},
+        ("GET", RUNS): page(RUN_VIEW),
+        ("GET", RUN_ROUTE): RUN_DETAIL,
+        ("PATCH", RUN_ROUTE): {**RUN_VIEW, "name": "baseline v2"},
+        ("POST", f"{RUN_ROUTE}/stop"): {**RUN_VIEW, "stopRequested": True},
+        ("POST", f"{RUN_ROUTE}/archive"): RUN_VIEW,
+        ("GET", METRICS): [],
+        ("GET", LOGS): {"logs": "step 1", "truncated": False},
+    }
+    yield from serve(fake)
+
+
+@pytest.fixture
+def manifest(tmp_path: Path) -> str:
+    path = tmp_path / "run.yaml"
+    path.write_text(
+        "training_type: reinforcement\nenvironment: gsm\ncompute: hosted\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+# train
+
+
+def test_train_says_what_it_started_and_how_to_follow_it_after_the_quote(
+    arena: FakeArena, manifest: str
+) -> None:
+    result = arena.agent("train", "-f", manifest, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        *QUOTE_LINES,
+        "Started run support-cispo on l40sx4: about $49.98.",
+        f"Follow it: arena agent runs show support-cispo --agent {AGENT}",
+    ]
+    assert "Idempotency key" not in result.stderr
+
+
+def test_train_follows_the_run_without_an_agent_nobody_passed(
+    arena: FakeArena, manifest: str
+) -> None:
+    result = arena.cli(
+        *("agent", "train", "-f", manifest, "--yes"), env={"ARENA_AGENT": AGENT}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (
+        result.stdout.splitlines()[-1]
+        == "Follow it: arena agent runs show support-cispo"
+    )
+
+
+def test_train_as_json_is_arenas_reply_without_an_idempotency_key(
+    arena: FakeArena, manifest: str
+) -> None:
+    result = arena.agent("train", "-f", manifest, "--yes", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {**RUN_DETAIL, "orgFirstTrainingRun": False}
+    assert "Idempotency key" not in result.stderr
+
+
+@FAULTS
+def test_a_run_that_does_not_start_prints_the_error_and_its_idempotency_key(
+    arena: FakeArena, manifest: str, fault: Fault
+) -> None:
+    arena.routes[("POST", RUNS)] = fault
+
+    result = arena.agent(
+        "train", "-f", manifest, "--yes", "--idempotency-key", "retry-7"
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Error: " in result.stderr
+    assert "Idempotency key: retry-7" in result.stderr.splitlines()
+    assert "Idempotency key" not in result.stdout
+
+
+def test_a_run_that_does_not_start_prints_the_key_the_cli_made(
+    arena: FakeArena, manifest: str
+) -> None:
+    arena.routes[("POST", RUNS)] = lambda _query: (
+        500,
+        {"error": "internal", "description": "Try again."},
+    )
+
+    result = arena.agent("train", "-f", manifest, "--yes")
+
+    assert result.exit_code == 1, result.output
+    assert re.search(r"^Idempotency key: \S+$", result.stderr, re.MULTILINE)
+
+
+@pytest.mark.usefixtures(ctrl_c.__name__)
+def test_ctrl_c_while_a_run_starts_prints_the_key_it_sent(
+    arena: FakeArena, manifest: str
+) -> None:
+    ended = threading.Event()
+
+    def interrupt(_query: dict[str, str]) -> tuple[int, Any]:
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        ended.wait(timeout=5)
+        return 500, None
+
+    arena.routes[("POST", RUNS)] = interrupt
+
+    result = arena.agent("train", "-f", manifest, "--yes")
+    ended.set()
+
+    assert result.exit_code != 0
+    [sent] = arena.keys
+    assert f"Idempotency key: {sent}" in result.stderr.splitlines()
+    assert sent not in result.stdout
+
+
+# train --quote
+
+
+def quoted(arena: FakeArena, manifest: str, *computes: dict[str, Any]) -> list[str]:
+    """The lines ``train --quote`` prints between the manifest's verdict and the quote."""
+    arena.routes[("POST", "compute/fit")] = list(computes)
+    lines = printed(arena, "agent", "train", "-f", manifest, "--quote", *ON_AGENT)
+    assert lines[0] == MANIFEST_OK
+    assert lines[-len(QUOTE_LINES) :] == QUOTE_LINES
+    return lines[1 : -len(QUOTE_LINES)]
+
+
+def test_train_quote_lists_the_classes_that_fit_and_counts_the_rest(
+    arena: FakeArena, manifest: str
+) -> None:
+    lines = quoted(arena, manifest, compute("hosted", L40S, TOO_SMALL, B200, NO_ROOM))
+
+    assert lines == [
+        "Class\tHardware\t$/h\tCapacity\tNote",
+        "l40sx4\t4\u00d7 L40S\t26.24\tunknown\tcheapest that fits",
+        "b200x8\t8\u00d7 B200\t136.00\tlow\t",
+        "2 other classes don't fit this run.",
+    ]
+
+
+def test_train_quote_counts_one_class_that_does_not_fit(
+    arena: FakeArena, manifest: str
+) -> None:
+    lines = quoted(arena, manifest, compute("hosted", L40S, TOO_SMALL))
+
+    assert lines[-1] == "1 other class doesn't fit this run."
+
+
+def test_train_quote_counts_nothing_when_every_class_fits(
+    arena: FakeArena, manifest: str
+) -> None:
+    lines = quoted(arena, manifest, compute("hosted", L40S))
+
+    assert lines == [
+        "Class\tHardware\t$/h\tCapacity\tNote",
+        "l40sx4\t4\u00d7 L40S\t26.24\tunknown\tcheapest that fits",
+    ]
+
+
+def test_train_quote_notes_the_nodes_of_a_class_that_needs_more_than_one(
+    arena: FakeArena, manifest: str
+) -> None:
+    lines = quoted(
+        arena,
+        manifest,
+        compute(
+            "hosted",
+            gpu_class("l40sx4", "4\u00d7 L40S", 26.24, cheapest=True, numNodes=2),
+            gpu_class("b200x8", "8\u00d7 B200", 136.0, numNodes=3),
+        ),
+    )
+
+    assert [line.split("\t")[-1] for line in lines[1:]] == [
+        "cheapest that fits, 2 nodes",
+        "3 nodes",
+    ]
+
+
+def test_train_quote_names_the_compute_when_there_are_several(
+    arena: FakeArena, manifest: str
+) -> None:
+    lines = quoted(
+        arena, manifest, compute("hosted", L40S, TOO_SMALL), compute("lab", B200)
+    )
+
+    assert lines == [
+        "Compute\tClass\tHardware\t$/h\tCapacity\tNote",
+        "hosted\tl40sx4\t4\u00d7 L40S\t26.24\tunknown\tcheapest that fits",
+        "lab\tb200x8\t8\u00d7 B200\t136.00\tlow\t",
+        "1 other class doesn't fit this run.",
+    ]
+
+
+def test_train_quote_says_why_when_no_class_fits(
+    arena: FakeArena, manifest: str
+) -> None:
+    lines = quoted(arena, manifest, compute("hosted", TOO_SMALL, NO_ROOM))
+
+    assert lines == [
+        "Class\tHardware\tWhy",
+        "l4x1\t1\u00d7 L4\tThe model needs 80 GB.",
+        "a100-80x8\t8\u00d7 A100\tNone are free.",
+    ]
+
+
+def test_train_quote_says_why_no_class_fits_before_arena_refuses_the_quote(
+    arena: FakeArena, manifest: str
+) -> None:
+    arena.routes[("POST", "compute/fit")] = [compute("hosted", TOO_SMALL)]
+    arena.routes[("POST", f"{RUNS}/quote")] = lambda _query: (
+        422,
+        {"error": "invalid", "description": "No class fits this run."},
+    )
+
+    result = arena.agent("train", "-f", manifest, "--quote")
+
+    assert result.exit_code == 1, result.output
+    assert result.stdout.splitlines() == [
+        MANIFEST_OK,
+        "Class\tHardware\tWhy",
+        "l4x1\t1\u00d7 L4\tThe model needs 80 GB.",
+    ]
+    assert "No class fits this run." in result.stderr
+
+
+def test_train_quote_names_each_compute_when_no_class_fits_on_several(
+    arena: FakeArena, manifest: str
+) -> None:
+    lines = quoted(
+        arena, manifest, compute("hosted", TOO_SMALL), compute("lab", NO_ROOM)
+    )
+
+    assert lines == [
+        "Compute\tClass\tHardware\tWhy",
+        "hosted\tl4x1\t1\u00d7 L4\tThe model needs 80 GB.",
+        "lab\ta100-80x8\t8\u00d7 A100\tNone are free.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("hourly", "shown"), [(3.6, "$3.60/h"), (1234.5, "$1,234.50/h")]
+)
+def test_the_quotes_price_an_hour_is_money(
+    arena: FakeArena, manifest: str, hourly: float, shown: str
+) -> None:
+    arena.routes[("POST", f"{RUNS}/quote")] = {**RUN_QUOTE, "hourlyUsd": hourly}
+
+    lines = printed(arena, "agent", "train", "-f", manifest, "--quote", *ON_AGENT)
+
+    assert f"Quote: hosted, l40sx4 (1 x 4 x l40s), {shown}" in lines
+
+
+def test_train_quote_draws_the_classes_as_a_table(
+    arena: FakeArena, manifest: str
+) -> None:
+    arena.routes[("POST", "compute/fit")] = [compute("hosted", L40S, B200)]
+
+    result = arena.cli(
+        *("--output", "table", "agent", "train", "-f", manifest, "--quote"),
+        *ON_AGENT,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [line.rstrip() for line in result.stdout.splitlines()[1:4]] == [
+        "Class   Hardware     $/h  Capacity  Note",
+        "l40sx4  4\u00d7 L40S    26.24  unknown   cheapest that fits",
+        "b200x8  8\u00d7 B200   136.00  low",
+    ]
+
+
+def test_warnings_of_the_quote_and_the_manifest_go_to_stderr(
+    arena: FakeArena, manifest: str
+) -> None:
+    arena.routes[("POST", f"{RUNS}/validate")] = {
+        "ok": True,
+        "errors": [],
+        "warnings": [{"path": "training.batch_size", "message": "It is large."}],
+    }
+    arena.routes[("POST", f"{RUNS}/quote")] = {
+        **RUN_QUOTE,
+        "warnings": ["Too many Pods."],
+    }
+
+    result = arena.agent("train", "-f", manifest, "--quote")
+
+    assert result.exit_code == 0, result.output
+    assert "It is large." in result.stderr
+    assert "Too many Pods." in result.stderr
+    assert result.stdout.splitlines()[-len(QUOTE_LINES) :] == QUOTE_LINES
+    assert "It is large." not in result.stdout
+    assert "Too many Pods." not in result.stdout
+
+
+# runs list
+
+
+def test_runs_list_prints_the_six_columns(arena: FakeArena) -> None:
+    waiting = {
+        **RUN_VIEW,
+        "name": "faq-sft",
+        "trainingType": "supervised",
+        "compute": "lab",
+        "phase": "Pending",
+        "waitingMessage": "Waiting for machines.",
+        "costUsd": None,
+    }
+    arena.routes[("GET", RUNS)] = page(RUN_VIEW, waiting)
+
+    assert printed(arena, "agent", "runs", "list", *ON_AGENT) == [
+        "Name\tKind\tStatus\tCompute\tCost\tCreated",
+        "support-cispo\treinforcement\tRunning\thosted\t$27.53\t2026-12-17 07:19",
+        "faq-sft\tsupervised\tPending\tlab\t\t2026-12-17 07:19",
+    ]
+
+
+def test_runs_list_on_a_terminal_aligns_its_columns(arena: FakeArena) -> None:
+    lines = printed(arena, "--output", "table", "agent", "runs", "list", *ON_AGENT)
+
+    assert [line.rstrip() for line in lines] == [
+        "Name           Kind           Status   Compute    Cost  Created",
+        "support-cispo  reinforcement  Running  hosted   $27.53  2026-12-17 07:19",
+    ]
+
+
+# runs show
+
+
+def show(arena: FakeArena, **changes: Any) -> dict[str, str]:
+    """The lines ``runs show`` prints once the run has ``changes``, by label."""
+    arena.routes[("GET", RUN_ROUTE)] = {**RUN_DETAIL, **changes}
+    lines = printed(arena, "agent", "runs", "show", RUN, *ON_AGENT)
+    return dict(line.partition(": ")[::2] for line in lines)
+
+
+def test_runs_show_prints_a_run_under_way_with_its_id_last(arena: FakeArena) -> None:
+    assert printed(arena, "agent", "runs", "show", RUN, *ON_AGENT) == [
+        "name: support-cispo",
+        "status: Running",
+        "kind: reinforcement",
+        f"model: {BASE_MODEL}",
+        "environment: gsm:v1",
+        "progress: 3 of 12 steps, about 40 minutes left",
+        "compute: hosted, l40sx4",
+        "cost: $27.53 of about $49.98",
+        "created: 2026-12-17 07:19",
+        f"id: {RUN}",
+    ]
+
+
+def test_runs_show_prints_every_line_of_a_run_that_has_them_all(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", RUN_ROUTE)] = {
+        **RUN_DETAIL,
+        "phase": "Succeeded",
+        "datasetId": "01JD0000000000000000000001",
+        "datasetVersionId": "01JW0000000000000000000002",
+        "datasetReference": "faq:v2",
+        "promptVersionId": "01JQ0000000000000000000002",
+        "promptReference": "support:v2",
+        "harness": "codex@0.177.4",
+        "harnessConfig": {"name": "codex", "version": 2},
+        "progress": {
+            "step": 12,
+            "steps": 12,
+            "elapsedSeconds": 4600,
+            "secondsLeft": None,
+        },
+        "result": {
+            "modelVersionId": MODEL_VERSION,
+            "label": "v3",
+            "step": 2,
+            "afterRunEval": {"phase": "Succeeded", **EVAL_RESULT},
+        },
+        "afterRunEval": {
+            "evalRunId": EVAL_RUN,
+            "heldOut": {"source": "trainingDataset", "dataset": "faq:v2"},
+            "phase": "Succeeded",
+            "message": None,
+            "result": EVAL_RESULT,
+        },
+    }
+
+    assert printed(arena, "agent", "runs", "show", RUN, *ON_AGENT) == [
+        "name: support-cispo",
+        "status: Succeeded",
+        "kind: reinforcement",
+        f"model: {BASE_MODEL}",
+        "dataset: faq:v2",
+        "environment: gsm:v1",
+        "system prompt: support:v2",
+        "harness: codex@0.177.4, codex:v2",
+        "progress: 12 of 12 steps",
+        "compute: hosted, l40sx4",
+        "cost: $27.53 of about $49.98",
+        "model version: v3, from step 2",
+        "eval: Succeeded: 0.82 (0.79 to 0.85)",
+        "created: 2026-12-17 07:19",
+        f"id: {RUN}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "status"),
+    [
+        ({"phase": "Failed", "failureReason": "Out of memory."}, "Out of memory."),
+        (
+            {
+                "phase": "Pending",
+                "waitingReason": "WaitingForCapacity",
+                "waitingMessage": "No h100 is free.",
+            },
+            "No h100 is free.",
+        ),
+        (
+            {"phase": "Pending", "waitingReason": "WaitingForDataset"},
+            "waiting for dataset",
+        ),
+        (
+            {"phase": "Starting", "waitingMessage": "It can't pull its image."},
+            "It can't pull its image.",
+        ),
+        (
+            {"phase": "Stopping", "waitingMessage": "Saving a checkpoint."},
+            "Saving a checkpoint.",
+        ),
+    ],
+    ids=["failed", "message", "reason", "starting", "stopping"],
+)
+def test_runs_show_says_why_a_run_failed_or_waits(
+    arena: FakeArena, changes: dict[str, Any], status: str
+) -> None:
+    assert show(arena, **changes)["status"] == f"{changes['phase']}: {status}"
+
+
+@pytest.mark.parametrize("phase", ["Failed", "Pending"])
+def test_runs_show_status_is_the_phase_when_arena_gives_no_reason(
+    arena: FakeArena, phase: str
+) -> None:
+    assert show(arena, phase=phase)["status"] == phase
+
+
+@pytest.mark.parametrize("phase", ["Starting", "Pending"])
+def test_runs_show_leaves_out_a_reason_that_repeats_the_phase(
+    arena: FakeArena, phase: str
+) -> None:
+    assert show(arena, phase=phase, waitingReason=phase)["status"] == phase
+
+
+@pytest.mark.parametrize(
+    ("seconds", "left"),
+    [
+        (30, "1 minute"),
+        (89, "1 minute"),
+        (120, "2 minutes"),
+        (5340, "89 minutes"),
+        (5400, "1.5 hours"),
+        (9000, "2.5 hours"),
+    ],
+)
+def test_runs_show_says_how_long_is_left(
+    arena: FakeArena, seconds: int, left: str
+) -> None:
+    progress = {**RUN_DETAIL["progress"], "secondsLeft": seconds}
+
+    assert (
+        show(arena, progress=progress)["progress"]
+        == f"3 of 12 steps, about {left} left"
+    )
+
+
+def test_runs_show_names_the_step_alone_when_arena_has_no_total(
+    arena: FakeArena,
+) -> None:
+    progress = {"step": 3, "steps": None, "elapsedSeconds": 800, "secondsLeft": None}
+
+    assert show(arena, progress=progress)["progress"] == "step 3"
+
+
+@pytest.mark.parametrize(
+    ("changes", "cost"),
+    [
+        ({"costUsd": None, "refundUsd": None}, "about $49.98"),
+        ({"costUsd": 0.0}, "about $49.98"),
+        (
+            {"costUsd": 22.53, "refundUsd": 5.0},
+            "$22.53 of about $49.98, $5.00 refunded",
+        ),
+        (
+            {"costUsd": 0.0, "refundUsd": 27.53},
+            "about $49.98, $27.53 refunded",
+        ),
+        (
+            {"costUsd": None, "refundUsd": 27.53},
+            "about $49.98, $27.53 refunded",
+        ),
+        (
+            {"costUsd": 1111.63, "estimateUsd": 1333.88},
+            "$1,111.63 of about $1,333.88",
+        ),
+    ],
+    ids=[
+        "not billed",
+        "billed nothing yet",
+        "refunded",
+        "all refunded",
+        "all refunded, no cost",
+        "thousands",
+    ],
+)
+def test_runs_show_cost_is_what_was_billed_of_the_estimate(
+    arena: FakeArena, changes: dict[str, Any], cost: str
+) -> None:
+    assert show(arena, **changes)["cost"] == cost
+
+
+def test_runs_show_names_the_compute_alone_without_a_quote(arena: FakeArena) -> None:
+    assert show(arena, quote=None)["compute"] == "hosted"
+
+
+def test_runs_show_names_an_unlabelled_model_version_by_its_id(
+    arena: FakeArena,
+) -> None:
+    result = {
+        "modelVersionId": MODEL_VERSION,
+        "label": None,
+        "step": 2,
+        "afterRunEval": None,
+    }
+
+    assert (
+        show(arena, result=result)["model version"] == f"{MODEL_VERSION}, from step 2"
+    )
+
+
+@pytest.mark.parametrize(
+    ("phase", "message", "shown"),
+    [
+        ("Running", None, "Running"),
+        ("Pending", "Waiting for machines.", "Pending: Waiting for machines."),
+        ("Failed", "The judge refused.", "Failed: The judge refused."),
+        ("Skipped", "The agent has no suite.", "Skipped: The agent has no suite."),
+    ],
+)
+def test_runs_show_eval_is_its_phase_and_why(
+    arena: FakeArena, phase: str, message: str | None, shown: str
+) -> None:
+    after = {
+        "evalRunId": None if phase == "Skipped" else EVAL_RUN,
+        "heldOut": None,
+        "phase": phase,
+        "message": message,
+        "result": None,
+    }
+
+    assert show(arena, afterRunEval=after)["eval"] == shown
+
+
+def test_a_runs_warnings_go_to_stderr(arena: FakeArena) -> None:
+    warning = "95% of the latest answers were cut off."
+    arena.routes[("GET", RUN_ROUTE)] = {**RUN_DETAIL, "warnings": [warning]}
+
+    result = arena.agent("runs", "show", RUN)
+
+    assert result.exit_code == 0, result.output
+    assert warning in " ".join(result.stderr.split())
+    assert "cut off" not in result.stdout
+
+
+# runs metrics
+
+
+def metric(
+    series: str, category: str | None, points: dict[int, float | None]
+) -> dict[str, Any]:
+    """A RunMetricView of ``series`` with a value at each step of ``points``."""
+    return {
+        "name": series.split("/")[0],
+        "series": series,
+        "displayName": None,
+        "category": category,
+        "points": [
+            {
+                "step": step,
+                "value": value,
+                "recordedAt": CREATED_AT,
+                "elapsedSeconds": 60 * step,
+                "attempt": 0,
+            }
+            for step, value in points.items()
+        ],
+    }
+
+
+GPU = metric("gpu_memory", "resource", {1: 71.25, 2: 80.5})
+RATE = metric("learning_rate", "hyperparam", {1: 0.0001, 2: 0.0001})
+REWARD = metric("reward", "training", {1: 0.25, 2: None, 3: 0.75})
+LOSS_A = metric("loss/agent_0", "training", {1: 1.84213, 2: 0.0067714})
+LOSS_B = metric("loss/agent_1", "training", {2: 0.5, 4: 0.25})
+
+
+def metrics(arena: FakeArena, *args: str) -> list[str]:
+    return printed(arena, "agent", "runs", "metrics", RUN, *args, *ON_AGENT)
+
+
+def test_runs_metrics_prints_a_row_per_series_training_first_then_machines(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", METRICS)] = [GPU, RATE, REWARD, LOSS_A]
+
+    assert metrics(arena) == [
+        "Metric\tSteps\tFirst\tLast\tLowest\tHighest",
+        "reward\t2\t0.25\t0.75\t0.25\t0.75",
+        "loss/agent_0\t2\t1.842\t0.006771\t0.006771\t1.842",
+        "learning_rate\t2\t0.0001\t0.0001\t0.0001\t0.0001",
+        "gpu_memory\t2\t71.25\t80.5\t71.25\t80.5",
+    ]
+
+
+def test_a_metric_without_a_category_comes_after_training_before_machines(
+    arena: FakeArena,
+) -> None:
+    unnamed = metric("custom", None, {1: 0.5})
+    arena.routes[("GET", METRICS)] = [GPU, unnamed, REWARD]
+
+    assert [line.split("\t")[0] for line in metrics(arena)[1:]] == [
+        "reward",
+        "custom",
+        "gpu_memory",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        (0.0067714, "0.006771"),
+        (1.84213, "1.842"),
+        (123.456, "123.5"),
+        (-1.23456, "-1.235"),
+        (1000.0, "1,000"),
+        (12400.4, "12,400"),
+        (-12400.4, "-12,400"),
+        (0.0, "0"),
+        (3.0, "3"),
+    ],
+)
+def test_a_metrics_value_has_at_most_four_digits_and_is_whole_from_a_thousand(
+    arena: FakeArena, value: float, shown: str
+) -> None:
+    arena.routes[("GET", METRICS)] = [metric("loss", "training", {1: value})]
+
+    assert metrics(arena)[1] == "\t".join(["loss", "1", *[shown] * 4])
+
+
+def test_a_metric_with_no_values_has_blank_figures(arena: FakeArena) -> None:
+    arena.routes[("GET", METRICS)] = [metric("loss", "training", {1: None})]
+
+    assert metrics(arena)[1] == "loss\t0\t\t\t\t"
+
+
+def test_a_named_metric_prints_its_value_at_each_step(arena: FakeArena) -> None:
+    arena.routes[("GET", METRICS)] = [GPU, REWARD]
+
+    assert metrics(arena, "--metric", "reward") == [
+        "Step\treward",
+        "1\t0.25",
+        "2\t",
+        "3\t0.75",
+    ]
+
+
+def test_a_metrics_name_takes_all_of_its_series_and_every_step_one_of_them_has(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", METRICS)] = [REWARD, LOSS_A, LOSS_B]
+
+    assert metrics(arena, "--metric", "loss") == [
+        "Step\tloss/agent_0\tloss/agent_1",
+        "1\t1.842\t",
+        "2\t0.006771\t0.5",
+        "4\t\t0.25",
+    ]
+
+
+def test_metric_is_repeatable_and_takes_one_series_of_a_name(arena: FakeArena) -> None:
+    arena.routes[("GET", METRICS)] = [REWARD, LOSS_A, LOSS_B]
+
+    lines = metrics(arena, "--metric", "reward", "--metric", "loss/agent_1")
+
+    assert lines[0] == "Step\treward\tloss/agent_1"
+
+
+def test_named_metrics_print_in_the_order_named(arena: FakeArena) -> None:
+    arena.routes[("GET", METRICS)] = [REWARD, LOSS_A, LOSS_B]
+
+    lines = metrics(arena, "--metric", "loss/agent_1", "--metric", "reward")
+
+    assert lines == [
+        "Step\tloss/agent_1\treward",
+        "1\t\t0.25",
+        "2\t0.5\t",
+        "3\t\t0.75",
+        "4\t0.25\t",
+    ]
+
+
+def test_a_metric_the_run_does_not_report_exits_2_and_is_named(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", METRICS)] = [REWARD]
+
+    result = arena.agent(
+        "runs", "metrics", RUN, "--metric", "reward", "--metric", "entropy"
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "entropy" in result.stderr
+    assert "No such option" not in result.stderr
+    assert result.stdout == ""
+
+
+def test_named_metrics_as_json_keep_only_their_series(arena: FakeArena) -> None:
+    arena.routes[("GET", METRICS)] = [REWARD, LOSS_A, LOSS_B]
+
+    result = arena.agent("runs", "metrics", RUN, "--metric", "loss", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == [LOSS_A, LOSS_B]
+
+
+# runs logs
+
+
+def logs(arena: FakeArena, text: str, truncated: bool = False) -> Any:
+    """``runs logs`` of a run whose log is ``text``."""
+    arena.routes[("GET", LOGS)] = {"logs": text, "truncated": truncated}
+    result = arena.agent("runs", "logs", RUN)
+    assert result.exit_code == 0, result.output
+    return result
+
+
+def test_runs_logs_prints_the_log_line_by_line(arena: FakeArena) -> None:
+    result = logs(arena, "step 1\tloss 0.9\n\n  Error: out of memory")
+
+    assert result.stdout.splitlines() == [
+        "step 1\tloss 0.9",
+        "",
+        "  Error: out of memory",
+    ]
+    assert "log is shown" not in result.stderr
+
+
+@pytest.mark.parametrize("output", ["compact", "table"])
+def test_a_long_log_line_is_not_wrapped(arena: FakeArena, output: str) -> None:
+    line = " ".join(f"word{n}" for n in range(60))
+    arena.routes[("GET", LOGS)] = {"logs": line, "truncated": False}
+
+    result = arena.cli("--output", output, "agent", "runs", "logs", RUN, *ON_AGENT)
+
+    assert result.stdout.splitlines() == [line]
+
+
+def test_runs_logs_drops_colours_and_escapes_other_control_characters(
+    arena: FakeArena,
+) -> None:
+    result = logs(arena, "\x1b[1;31mred\x1b[0m\nclear \x1b[2J bell \x07")
+
+    assert result.stdout.splitlines() == ["red", r"clear \x1b[2J bell \x07"]
+
+
+def test_a_carriage_return_in_a_log_is_a_line_break(arena: FakeArena) -> None:
+    result = logs(arena, "10%\r100%\r\ndone")
+
+    assert result.stdout.splitlines() == ["10%", "100%", "done"]
+
+
+def test_runs_logs_says_on_stderr_when_only_the_end_is_shown(arena: FakeArena) -> None:
+    result = logs(arena, "step 9", truncated=True)
+
+    assert result.stdout.splitlines() == ["step 9"]
+    assert "Only the end of the log is shown." in result.stderr.splitlines()
+
+
+def test_runs_logs_says_on_stderr_when_there_is_no_log_yet(arena: FakeArena) -> None:
+    result = logs(arena, "")
+
+    assert result.stdout == ""
+    assert "No logs yet." in result.stderr.splitlines()
+
+
+# runs checkpoints list
+
+
+def test_checkpoints_list_prints_the_list_alone(arena: FakeArena) -> None:
+    earlier = {
+        **CHECKPOINT_VIEW,
+        "id": "01JC0000000000000000000001",
+        "step": 1,
+        "isBest": False,
+        "isLast": False,
+        "evalLoss": None,
+        "modelVersionId": None,
+    }
+    arena.routes[("GET", RUN_ROUTE)] = {
+        **RUN_DETAIL,
+        "bestEvalLoss": 0.4,
+        "checkpoints": [CHECKPOINT_VIEW, earlier],
+    }
+
+    assert printed(arena, "agent", "runs", "checkpoints", "list", RUN, *ON_AGENT) == [
+        "Step\tEval loss\tBest\tLast\tModel version\tID",
+        f"2\t0.4\tyes\tyes\t{MODEL_VERSION}\t{CHECKPOINT}",
+        "1\t\t\t\t\t01JC0000000000000000000001",
+    ]
+
+
+# runs stop, archive, rename and resume
+
+
+@pytest.mark.parametrize("phase", ["Running", "Stopping", "Pending"])
+def test_stopping_a_run_says_so(arena: FakeArena, phase: str) -> None:
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = {**RUN_VIEW, "phase": phase}
+
+    assert printed(arena, "agent", "runs", "stop", RUN, *ON_AGENT) == [
+        "Stopping support-cispo."
+    ]
+
+
+@pytest.mark.parametrize("phase", ["Succeeded", "Stopped", "Failed"])
+def test_stopping_an_ended_run_says_its_resume_is_withdrawn(
+    arena: FakeArena, phase: str
+) -> None:
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = {**RUN_VIEW, "phase": phase}
+
+    assert printed(arena, "agent", "runs", "stop", RUN, *ON_AGENT) == [
+        "Withdrew the resume of support-cispo."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "said"),
+    [
+        (("archive", RUN, "--yes"), "Archived support-cispo."),
+        (("rename", RUN, "baseline v2"), "Renamed to baseline v2."),
+    ],
+    ids=["archive", "rename"],
+)
+def test_archive_and_rename_print_one_line(
+    arena: FakeArena, args: tuple[str, ...], said: str
+) -> None:
+    assert printed(arena, "agent", "runs", *args, *ON_AGENT) == [said]
+
+
+def test_what_a_resume_deletes_goes_to_stderr_and_the_resume_to_stdout(
+    arena: FakeArena,
+) -> None:
+    replies = [
+        (
+            409,
+            {
+                "error": "resume_not_confirmed",
+                "description": "Resuming from step 2 deletes 1 later checkpoint.",
+                "fromCheckpoint": {"id": CHECKPOINT, "step": 2},
+                "deletedCheckpoints": [
+                    {
+                        "id": "01JC0000000000000000000003",
+                        "step": 3,
+                        "archived": False,
+                    }
+                ],
+                "deletedSteps": [3],
+                "estimateUsd": 41.2,
+            },
+        ),
+        (
+            200,
+            {
+                "run": RUN_VIEW,
+                "attempt": 1,
+                "fromCheckpoint": {"id": CHECKPOINT, "step": 2},
+                "deletedSteps": [3],
+                "changed": True,
+            },
+        ),
+    ]
+    arena.routes[("POST", f"{RUN_ROUTE}/resume")] = lambda _query: replies.pop(0)
+
+    result = arena.agent("runs", "resume", RUN, "--checkpoint", CHECKPOINT, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        "Resuming support-cispo from step 2 (attempt 1)."
+    ]
+    assert "Deletes the checkpoint at step 3." in result.stderr
+    assert "This run is estimated at $41.20." in result.stderr
+
+
+def test_checkpoints_delete_says_what_it_deleted(arena: FakeArena) -> None:
+    arena.routes[("DELETE", f"{RUN_ROUTE}/checkpoints/{CHECKPOINT}")] = 204
+
+    lines = printed(
+        *(arena, "agent", "runs", "checkpoints", "delete", RUN, CHECKPOINT),
+        *("--yes", *ON_AGENT),
+    )
+
+    assert lines == [f"Deleted {CHECKPOINT}."]
+
+
+# --json
+
+
+@pytest.mark.parametrize(
+    ("args", "route", "reply"),
+    [
+        (("list",), ("GET", RUNS), page(RUN_VIEW)),
+        (("show", RUN), ("GET", RUN_ROUTE), {**RUN_DETAIL, "warnings": ["Noisy."]}),
+        (("metrics", RUN), ("GET", METRICS), [GPU, REWARD]),
+        (("logs", RUN), ("GET", LOGS), {"logs": "\x1b[31mred", "truncated": True}),
+        (("stop", RUN), ("POST", f"{RUN_ROUTE}/stop"), RUN_VIEW),
+        (("archive", RUN, "--yes"), ("POST", f"{RUN_ROUTE}/archive"), RUN_VIEW),
+        (("rename", RUN, "b"), ("PATCH", RUN_ROUTE), RUN_VIEW),
+    ],
+    ids=lambda value: value[0] if isinstance(value, tuple) else "",
+)
+def test_json_is_arenas_reply_from_one_request(
+    arena: FakeArena, args: tuple[str, ...], route: tuple[str, str], reply: Any
+) -> None:
+    arena.routes[route] = reply
+
+    result = arena.agent("runs", *args, json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == reply
+    assert result.stderr == ""
+    assert arena.paths() == [route]
+
+
+def test_train_quote_as_json_is_arenas_replies_with_every_class(
+    arena: FakeArena, manifest: str
+) -> None:
+    computes = [compute("hosted", L40S, TOO_SMALL)]
+    arena.routes[("POST", "compute/fit")] = computes
+
+    result = arena.agent("train", "-f", manifest, "--quote", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "validation": {"ok": True, "errors": []},
+        "quote": RUN_QUOTE,
+        "fit": computes,
+    }

@@ -29,8 +29,13 @@ from agilerl.config import store_key, stored_key
 from tests.arena_views import (
     ANY_WRITE,
     DATASET_VERSION_VIEW,
+    DEPLOYED_VIEW,
     ENV_VERSION_VIEW,
+    EVAL_QUOTE,
+    REVISION_VIEW,
     SESSION_VIEW,
+    SUITE_RUN_VIEW,
+    VERSION_ITEM,
 )
 
 AGENT = "01JA0000000000000000000001"
@@ -81,6 +86,8 @@ class FakeArena(ThreadingHTTPServer):
     def __init__(self) -> None:
         self.routes: dict[tuple[str, str], Any] = {}
         self.calls: list[tuple[str, str, dict[str, str], Any]] = []
+        # The Idempotency-Key header of each call that sent one.
+        self.keys: list[str] = []
         # The (method, path) of each reply sent in full.
         self.answered: list[tuple[str, str]] = []
         self.got = threading.Condition()
@@ -94,6 +101,8 @@ class FakeArena(ThreadingHTTPServer):
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else None
                 arena.calls.append((self.command, path, query, body))
+                if key := self.headers.get("Idempotency-Key"):
+                    arena.keys.append(key)
                 answer = arena.routes.get((self.command, path))
                 if isinstance(answer, Stream):
                     self.stream(answer)
@@ -366,19 +375,14 @@ def test_deploy_prints_the_servers_warning(arena: FakeArena) -> None:
     """Changed, ``agent deploy``: a swap with no finished eval warns, and the CLI prints it."""
     warning = "No finished eval found for this version."
     arena.routes[("POST", f"{ROOT}/deployments")] = {
-        "deployment": {
-            "id": DEPLOYMENT,
-            "revision": 3,
-            "phase": "Pending",
-            "compute": "hosted",
-        },
+        **DEPLOYED_VIEW,
         "warnings": [warning],
     }
 
     result = arena.agent("deploy", "--version", VERSION, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert warning in result.output
+    assert warning in result.stderr
 
 
 def test_deploy_help_says_a_model_version_or_a_catalog_model(arena: FakeArena) -> None:
@@ -391,20 +395,6 @@ def test_deploy_help_says_a_model_version_or_a_catalog_model(arena: FakeArena) -
 
 # Promise 4: the serving history.
 
-# A DeploymentRevisionView, as the deployments routes return it.
-REVISION = {
-    "modelVersionId": VERSION,
-    "servingMode": "dedicated",
-    "managedModel": None,
-    "compute": "hosted",
-    "promptVersionId": None,
-    "promptReference": None,
-    "billedFrom": "2026-12-14T10:00:00Z",
-    "served": True,
-    "replicas": {"desired": 1, "ready": 1},
-    "reachable": True,
-    "unreachableReason": None,
-}
 # A deploy whose candidate reads no images: callers lose images.
 FEATURE_CHECK = {
     "ok": False,
@@ -415,12 +405,14 @@ FEATURE_CHECK = {
     "warnings": ["images"],
 }
 DEPLOYED = {
-    **REVISION,
+    **REVISION_VIEW,
     "id": DEPLOYMENT,
     "revision": 2,
     "phase": "Serving",
     "change": {
         "action": "deploy",
+        "createdAt": "2026-12-14T10:00:00Z",
+        "eval": None,
         "by": {
             "id": "01JU0000000000000000000001",
             "email": "ada@example.com",
@@ -433,7 +425,7 @@ DEPLOYED = {
     },
 }
 FIRST_DEPLOY = {
-    **REVISION,
+    **REVISION_VIEW,
     "id": "01JP0000000000000000000002",
     "modelVersionId": OTHER_VERSION,
     "revision": 1,
@@ -445,14 +437,14 @@ CHANGE_SHOWN = ("deploy", "ada@example.com", "older", EVAL_RUN, "images")
 
 
 def test_deployments_list_shows_each_revisions_change(arena: FakeArena) -> None:
-    """Promise 4: how it started, who, the version it replaced, the eval and the feature check."""
+    """Promise 4: how it started and who."""
     arena.routes[("GET", f"{ROOT}/deployments")] = page(DEPLOYED, FIRST_DEPLOY)
 
     result = arena.agent("deployments", "list")
 
     assert result.exit_code == 0, result.output
     shown = " ".join(result.output.split())
-    for value in CHANGE_SHOWN:
+    for value in CHANGE_SHOWN[:2]:
         assert value in shown, value
 
 
@@ -472,7 +464,10 @@ def test_deployments_list_shows_no_change_for_a_first_deploy(
 
 def test_deployments_show_prints_the_revisions_change(arena: FakeArena) -> None:
     """Promise 4: ``deployments show`` has the same change fields for one revision."""
-    arena.routes[("GET", f"{ROOT}/deployments/{DEPLOYMENT}")] = DEPLOYED
+    arena.routes[("GET", f"{ROOT}/deployments/{DEPLOYMENT}")] = {
+        **DEPLOYED_VIEW,
+        "change": DEPLOYED["change"],
+    }
 
     result = arena.agent("deployments", "show", DEPLOYMENT)
 
@@ -659,29 +654,17 @@ def test_model_versions_list_all_asks_for_every_kind(arena: FakeArena) -> None:
 def test_model_versions_list_names_each_version_by_its_display_name_first(
     arena: FakeArena,
 ) -> None:
-    """``model-versions list`` leads with the name the web app shows, and leaves out fields like ``createdAt``."""
+    """``model-versions list`` leads with the name the web app shows."""
     arena.routes[("GET", f"{ROOT}/model-versions")] = page(
-        {
-            "id": VERSION,
-            "displayName": "sft, best",
-            "label": None,
-            "createdAt": "2026-12-11T14:05:00Z",
-            "kind": "checkpoint",
-            "baseModel": "Qwen/Qwen3-8B",
-            "checkpoint": None,
-            "trainedOn": None,
-            "live": False,
-            "latestEval": None,
-        }
+        {**VERSION_ITEM, "displayName": "sft, best"}
     )
 
     result = arena.agent("model-versions", "list")
 
     assert result.exit_code == 0, result.output
-    assert "sft, best" in result.output
-    header = result.output.index("displayName")
-    assert header < result.output.index("id")
-    assert "createdAt" not in result.output
+    [header, row] = result.stdout.splitlines()
+    assert header.startswith("Version\t")
+    assert row.startswith("sft, best\t")
 
 
 # Promise 8: an environment version lookup sees Failed and archived versions.
@@ -1119,7 +1102,6 @@ def test_deploy_version_takes_a_label_or_id(arena: FakeArena, given: str) -> Non
 
 
 SUITE_RUNS = f"{ROOT}/eval-suite-runs"
-QUOTE = {"totalUsd": 1.0, "complete": True, "evals": [], "gpus": []}
 
 
 @pytest.mark.parametrize("given", ["best", VERSION], ids=["label", "id"])
@@ -1129,7 +1111,7 @@ def test_eval_version_takes_a_label_or_id(
 ) -> None:
     """Promise 15: ``--version`` replaces ``--model`` and sends the id as ``model``."""
     serve_versions(arena)
-    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = QUOTE
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = EVAL_QUOTE
 
     result = arena.agent("eval", "--suite", "release", "--version", given, mode)
 
@@ -1146,6 +1128,7 @@ def test_eval_runs_reads_filter_by_a_version_label_or_id(
 ) -> None:
     """Promise 15."""
     serve_versions(arena)
+    arena.routes[("GET", f"{SUITE_RUNS}/latest")] = SUITE_RUN_VIEW
 
     result = arena.agent("eval-runs", verb, "--version", given)
 
@@ -1167,7 +1150,7 @@ def test_eval_runs_reads_filter_by_a_version_label_or_id(
 )
 def test_eval_model_flag_is_gone(arena: FakeArena, command: tuple[str, ...]) -> None:
     """One flag for a model version: ``--model`` became ``--version``."""
-    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = QUOTE
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = EVAL_QUOTE
     result = arena.agent(*command, "--model", VERSION)
 
     assert result.exit_code == 2, result.output

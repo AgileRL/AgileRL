@@ -8,6 +8,7 @@ from __future__ import annotations
 from agilerl.cli_views import credit_state
 from agilerl.formatting import (
     count,
+    first_token,
     moment,
     money,
     one_decimal,
@@ -56,7 +57,7 @@ def agent_lines(agent: dict, version: str | None) -> Lines:
     deployment = agent["deployment"]
     state = agent_status(agent)
     if deployment and deployment["unreachableReason"]:
-        state = f"{state}, not reachable: {deployment['unreachableReason']}"
+        state = with_reach(state, deployment)
     elif agent["suspendedBy"] == "credits":
         state = f"{state}, out of credit"
     saves = "no"
@@ -72,6 +73,17 @@ def agent_lines(agent: dict, version: str | None) -> Lines:
         ("Created", moment(agent["createdAt"])),
         ("ID", agent["id"]),
     ]
+
+
+def with_reach(state: str, deployment: dict) -> str:
+    """A state, and why callers can't reach the deployment when they can't.
+
+    :param state: The state's words.
+    :param deployment: Arena's ``DeploymentView``.
+    :return: The words.
+    """
+    why = deployment["unreachableReason"]
+    return f"{state}, not reachable: {why}" if why else state
 
 
 def served_model(deployment: dict, version: str | None) -> str:
@@ -214,11 +226,7 @@ def metrics_lines(view: dict) -> Lines:
     :return: The lines.
     """
     totals = view["totals"]
-    ttft = ", ".join(
-        f"{name} {whole(totals[field])} ms"
-        for name, field in (("p50", "p50TtftMs"), ("p95", "p95TtftMs"))
-        if totals[field] is not None
-    )
+    ttft = first_token(totals["p50TtftMs"], totals["p95TtftMs"])
     silent = [d["deploymentId"] for d in view["deployments"] if not d["reporting"]]
     return [
         ("Window", window(view["from"], view["to"])),

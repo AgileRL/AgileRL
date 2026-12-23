@@ -1,0 +1,794 @@
+# Copyright 2026 AgileRL
+# SPDX-License-Identifier: Apache-2.0
+
+"""What ``agent eval``, ``eval-runs`` and ``eval-suites resolve`` print (docs/design/af14-760-cli-output.md, "MR 3 in detail", Evals)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from tests.arena_views import (
+    AGENT,
+    COMPARISON,
+    EVAL_QUOTE,
+    EVAL_QUOTE_GPU,
+    EVAL_QUOTE_LINE,
+    EVAL_REPORT,
+    EVAL_RESULT,
+    EVAL_RUN,
+    EVAL_RUN_VIEW,
+    LIVE_MODEL,
+    MODEL_VERSION,
+    OTHER_VERSION,
+    SUITE_EVAL,
+    SUITE_RUN,
+    SUITE_RUN_VIEW,
+)
+from tests.test_cli_account_output import printed
+from tests.test_cli_command_cleanup import ROOT, FakeArena, page, serve
+
+ON_AGENT = ("--agent", AGENT)
+SUITE_RUNS = f"{ROOT}/eval-suite-runs"
+SUITE_RUN_ROUTE = f"{SUITE_RUNS}/{SUITE_RUN}"
+EVAL_RUN_ROUTE = f"{ROOT}/eval-runs/{EVAL_RUN}"
+RESOLVED = f"{ROOT}/eval-suites/release/resolved"
+EVAL = ("eval", "--version", MODEL_VERSION)
+SKIP = {"reason": "DatasetMissing", "message": "No dataset is named faq."}
+SKIPPED_LINE = {
+    **EVAL_QUOTE_LINE,
+    "name": "faq",
+    "skipped": SKIP,
+    "heldOutRows": None,
+    "gpuHours": 0.0,
+    "gpuUsd": 0.0,
+    "judge": None,
+    "judgeUsd": 0.0,
+    "estimateUsd": 0.0,
+    "prompt": None,
+    "takesPrompt": False,
+    "sourceKind": None,
+}
+JUDGE = "zai-org/GLM-5.3-Flash"
+# What an Arena from before an eval had a system prompt and its own judge leaves out.
+NEW_FIELDS = ("prompt", "takesPrompt", "sourceKind", "judge")
+
+
+def rubric(name: str, judge: str | None) -> dict[str, Any]:
+    """A ResolvedRubricView of ``name``:v1."""
+    return {
+        "versionId": "01JB0000000000000000000001",
+        "reference": f"{name}:v1",
+        "judge": None if judge is None else {"kind": "managed", "model": judge},
+    }
+
+
+# A ResolvedEvalSuiteView of a dataset eval and an environment eval.
+RESOLVED_SUITE: dict[str, Any] = {
+    "name": "release",
+    "version": 1,
+    "reference": "release:v1",
+    "compareWith": "live",
+    "evals": [
+        {
+            "name": "triage-gold",
+            "versionId": "01JT0000000000000000000001",
+            "reference": "triage-gold:v1",
+            "passIf": "not-degraded",
+            "source": {
+                "kind": "datasetVersion",
+                "datasetVersionId": "01JW0000000000000000000002",
+                "reference": "faq:v2",
+                "heldOutFraction": 0.2,
+            },
+            "rubric": rubric("quality", "zai-org/GLM-5.3-Flash"),
+            "compareRubric": None,
+            "showReference": True,
+        },
+        {
+            "name": "gsm-play",
+            "versionId": "01JT0000000000000000000002",
+            "reference": "gsm-play:v1",
+            "passIf": None,
+            "source": {
+                "kind": "environmentVersion",
+                "environmentVersionId": "01JE0000000000000000000002",
+                "reference": "gsm:v1",
+                "episodes": 50,
+                "evalTasks": 200,
+            },
+            "rubric": rubric("exact", None),
+            "compareRubric": None,
+        },
+    ],
+}
+
+
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    fake = FakeArena()
+    fake.routes |= {
+        ("POST", f"{SUITE_RUNS}/quote"): EVAL_QUOTE,
+        ("POST", SUITE_RUNS): {**SUITE_RUN_VIEW, "state": "running"},
+        ("GET", SUITE_RUNS): page(SUITE_RUN_VIEW),
+        ("GET", SUITE_RUN_ROUTE): SUITE_RUN_VIEW,
+        ("GET", f"{SUITE_RUNS}/latest"): SUITE_RUN_VIEW,
+        ("POST", f"{SUITE_RUN_ROUTE}/stop"): SUITE_RUN_VIEW,
+        ("GET", EVAL_RUN_ROUTE): EVAL_RUN_VIEW,
+        ("GET", RESOLVED): RESOLVED_SUITE,
+    }
+    yield from serve(fake)
+
+
+# eval
+
+
+def test_eval_says_what_it_started_and_how_to_follow_it(arena: FakeArena) -> None:
+    assert printed(arena, "agent", *EVAL, "--yes", *ON_AGENT) == [
+        f"Started eval run {SUITE_RUN} (about $3.31).",
+        f"Follow it: arena agent eval-runs show {SUITE_RUN} --agent {AGENT}",
+    ]
+
+
+def test_eval_follows_the_run_without_an_agent_nobody_passed(arena: FakeArena) -> None:
+    result = arena.cli("agent", *EVAL, "--yes", env={"ARENA_AGENT": AGENT})
+
+    assert result.exit_code == 0, result.output
+    assert (
+        result.stdout.splitlines()[-1]
+        == f"Follow it: arena agent eval-runs show {SUITE_RUN}"
+    )
+
+
+def test_evals_notes_go_to_stderr(arena: FakeArena) -> None:
+    offline = "The cluster lab is offline."
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = {
+        **EVAL_QUOTE,
+        "complete": False,
+        "gpus": [{**EVAL_QUOTE_GPU, "reason": offline}],
+        "evals": [EVAL_QUOTE_LINE, SKIPPED_LINE],
+    }
+
+    result = arena.agent(*EVAL, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert offline in result.stderr
+    assert "faq is skipped: No dataset is named faq." in result.stderr
+    assert len(result.stdout.splitlines()) == 2
+
+
+# eval --quote
+
+
+def without(view: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
+    """``view`` less the fields ``names``."""
+    return {name: value for name, value in view.items() if name not in names}
+
+
+def quoted(arena: FakeArena, *lines: dict[str, Any], **changes: Any) -> list[str]:
+    """The rows ``eval --quote`` prints for ``lines``."""
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = {
+        **EVAL_QUOTE,
+        "evals": list(lines),
+        **changes,
+    }
+    return printed(arena, "agent", *EVAL, "--quote", *ON_AGENT)
+
+
+def test_eval_quote_prints_a_row_per_eval_then_the_total(arena: FakeArena) -> None:
+    assert printed(arena, "agent", *EVAL, "--quote", *ON_AGENT) == [
+        "Eval\tRows\tSystem prompt\tJudge\tEstimate\tNote",
+        f"triage-gold\t248\tsupport:v4\t{JUDGE}\t$1.92\t",
+        f"triage-traffic\tabout 81\t\t{JUDGE}\t$1.39\t",
+        "Total\t\t\t\t$3.31\t",
+    ]
+
+
+def test_eval_quote_says_none_for_an_eval_sent_with_no_system_prompt(
+    arena: FakeArena,
+) -> None:
+    row = quoted(arena, {**EVAL_QUOTE_LINE, "prompt": None})[1]
+
+    assert row == f"triage-gold\t248\tnone\t{JUDGE}\t$1.92\t"
+
+
+def test_eval_quote_names_no_judge_when_nothing_is_judged(arena: FakeArena) -> None:
+    row = quoted(arena, {**EVAL_QUOTE_LINE, "judge": None, "judgeUsd": 0.0})[1]
+
+    assert row == "triage-gold\t248\tsupport:v4\t\t$1.92\t"
+
+
+def test_eval_quote_of_an_older_arena_leaves_the_prompt_and_judge_blank(
+    arena: FakeArena,
+) -> None:
+    older = without(EVAL_QUOTE_LINE, NEW_FIELDS)
+
+    assert quoted(arena, older, totalUsd=1.92) == [
+        "Eval\tRows\tSystem prompt\tJudge\tEstimate\tNote",
+        "triage-gold\t248\t\t\t$1.92\t",
+        "Total\t\t\t\t$1.92\t",
+    ]
+
+
+def test_eval_quote_counts_thousands_of_rows(arena: FakeArena) -> None:
+    exact = {**EVAL_QUOTE_LINE, "heldOutRows": 12000}
+    estimated = {**exact, "heldOutRowsEstimated": True}
+
+    rows = quoted(arena, exact, estimated)
+
+    assert [row.split("\t")[1] for row in rows[1:3]] == ["12,000", "about 12,000"]
+
+
+def test_eval_quote_says_why_an_eval_is_skipped_and_gives_it_no_estimate(
+    arena: FakeArena,
+) -> None:
+    assert (
+        quoted(arena, EVAL_QUOTE_LINE, SKIPPED_LINE)[2]
+        == "faq\t\t\t\t\tskipped: No dataset is named faq."
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "estimate", "note"),
+    [
+        ({"forComparison": True}, "$1.92", "scores the compared version"),
+        (
+            {"reusedEvalRunId": EVAL_RUN, "estimateUsd": 0.0},
+            "$0.00",
+            "reuses an earlier run",
+        ),
+        ({"estimateUsd": None}, "", "no price yet"),
+        (
+            {"window": {"from": "2026-12-01T09:00:00Z", "to": "2026-12-08T00:00:00Z"}},
+            "$1.92",
+            "2026-12-01 09:00 to 2026-12-08 00:00",
+        ),
+        (
+            {
+                "forComparison": True,
+                "reusedEvalRunId": EVAL_RUN,
+                "estimateUsd": None,
+                "window": {
+                    "from": "2026-12-01T09:00:00Z",
+                    "to": "2026-12-08T00:00:00Z",
+                },
+            },
+            "",
+            (
+                "scores the compared version, reuses an earlier run, no price yet, "
+                "2026-12-01 09:00 to 2026-12-08 00:00"
+            ),
+        ),
+    ],
+    ids=["compared", "reused", "unpriced", "window", "all"],
+)
+def test_eval_quote_notes_what_an_eval_does(
+    arena: FakeArena, changes: dict[str, Any], estimate: str, note: str
+) -> None:
+    row = quoted(arena, {**EVAL_QUOTE_LINE, **changes})[1]
+
+    assert row == f"triage-gold\t248\tsupport:v4\t{JUDGE}\t{estimate}\t{note}"
+
+
+def test_an_incomplete_quotes_total_is_at_least_that(arena: FakeArena) -> None:
+    lines = quoted(
+        arena,
+        EVAL_QUOTE_LINE,
+        {**EVAL_QUOTE_LINE, "name": "faq", "estimateUsd": None},
+        totalUsd=1.92,
+        complete=False,
+    )
+
+    assert lines[-1] == "Total\t\t\t\tat least $1.92\t"
+
+
+@pytest.mark.parametrize(
+    "machines",
+    [
+        {"gpus": [{**EVAL_QUOTE_GPU, "hourlyUsd": None, "reason": "No class fits."}]},
+        {
+            "gpus": [],
+            "cpuNode": {"shape": None, "hourlyUsd": None, "reason": "No class fits."},
+        },
+    ],
+    ids=["gpu", "cpu node"],
+)
+def test_the_machines_reasons_go_to_stderr(
+    arena: FakeArena, machines: dict[str, Any]
+) -> None:
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = {
+        **EVAL_QUOTE,
+        "complete": False,
+        **machines,
+    }
+
+    result = arena.agent(*EVAL, "--quote")
+
+    assert result.exit_code == 0, result.output
+    assert "No class fits." in result.stderr
+    assert "No class fits." not in result.stdout
+
+
+def test_eval_quote_as_a_table_aligns_the_estimates(arena: FakeArena) -> None:
+    lines = printed(arena, "--output", "table", "agent", *EVAL, "--quote", *ON_AGENT)
+
+    assert lines[0].split() == [
+        "Eval",
+        "Rows",
+        "System",
+        "prompt",
+        "Judge",
+        "Estimate",
+        "Note",
+    ]
+    ends = {line.rstrip().index("$") + len("$1.92") for line in lines[1:]}
+    assert len(ends) == 1
+
+
+# eval-runs list
+
+
+def test_eval_runs_list_prints_the_five_columns(arena: FakeArena) -> None:
+    running = {**SUITE_RUN_VIEW, "model": LIVE_MODEL, "state": "running"}
+    arena.routes[("GET", SUITE_RUNS)] = page(SUITE_RUN_VIEW, running)
+
+    assert printed(arena, "agent", "eval-runs", "list", *ON_AGENT) == [
+        "ID\tModel\tSuite\tStatus\tCreated",
+        f"{SUITE_RUN}\tsupport-cispo, best\trelease:v1\tSucceeded\t2026-12-17 07:19",
+        f"{SUITE_RUN}\tv2\trelease:v1\tRunning\t2026-12-17 07:19",
+    ]
+
+
+# eval-runs show and latest
+
+
+def shown(arena: FakeArena, *command: str, **changes: Any) -> list[str]:
+    """The lines ``eval-runs show`` or ``latest`` prints once the run has ``changes``."""
+    view = {**SUITE_RUN_VIEW, **changes}
+    arena.routes[("GET", SUITE_RUN_ROUTE)] = view
+    arena.routes[("GET", f"{SUITE_RUNS}/latest")] = view
+    lines = printed(arena, "agent", "eval-runs", *command, *ON_AGENT)
+    return [line for line in lines if line]
+
+
+@pytest.mark.parametrize("command", [("show", SUITE_RUN), ("latest",)])
+def test_an_eval_run_prints_its_lines_then_its_evals(
+    arena: FakeArena, command: tuple[str, ...]
+) -> None:
+    assert shown(arena, *command) == [
+        "model: support-cispo, best",
+        "suite: release:v1",
+        "status: Succeeded",
+        "created: 2026-12-17 07:19",
+        f"id: {SUITE_RUN}",
+        "Eval\tStatus\tScore\tRows scored\tNote",
+        "triage-gold\tSucceeded\t0.82 (0.79 to 0.85)\t248\t",
+    ]
+
+
+def test_an_eval_run_names_the_model_it_compares_with(arena: FakeArena) -> None:
+    lines = shown(
+        arena,
+        *("show", SUITE_RUN),
+        compareWith={"model": LIVE_MODEL, "suiteRunId": None, "managedBase": False},
+    )
+
+    assert lines[2:5] == [
+        "status: Succeeded",
+        "compared with: v2",
+        "created: 2026-12-17 07:19",
+    ]
+
+
+def test_an_eval_run_says_what_each_eval_must_show_and_what_became_of_it(
+    arena: FakeArena,
+) -> None:
+    lines = shown(
+        arena,
+        *("show", SUITE_RUN),
+        state="partial",
+        evals=[
+            {**SUITE_EVAL, "passIf": "not-degraded", "reused": True},
+            {
+                **SUITE_EVAL,
+                "name": "gsm-play",
+                "passIf": "improved",
+                "phase": "Failed",
+                "message": "The judge refused.",
+                "result": None,
+            },
+            {
+                **SUITE_EVAL,
+                "name": "faq",
+                "evalVersionId": None,
+                "evalRunId": None,
+                "phase": None,
+                "skipped": SKIP,
+                "result": None,
+            },
+        ],
+    )
+
+    assert lines[5:] == [
+        "Eval\tStatus\tScore\tRows scored\tPass if\tNote",
+        "triage-gold\tSucceeded\t0.82 (0.79 to 0.85)\t248\tnot degraded\treused",
+        "gsm-play\tFailed\t\t\timproved\tThe judge refused.",
+        "faq\tSkipped\t\t\t\tNo dataset is named faq.",
+    ]
+
+
+# eval-runs show --eval
+
+SHOW_EVAL = ("eval-runs", "show", SUITE_RUN, "--eval", "triage-gold")
+
+
+def serve_line(arena: FakeArena, line: dict[str, Any]) -> None:
+    """The suite run compares with the live model, and its one eval reads ``line``."""
+    arena.routes[("GET", SUITE_RUN_ROUTE)] = {
+        **SUITE_RUN_VIEW,
+        "compareWith": {
+            "model": LIVE_MODEL,
+            "suiteRunId": None,
+            "managedBase": False,
+        },
+        "evals": [line],
+    }
+
+
+def show_eval(arena: FakeArena, **changes: Any) -> list[str]:
+    """The lines ``eval-runs show --eval`` prints once the eval run has ``changes``."""
+    arena.routes[("GET", EVAL_RUN_ROUTE)] = {**EVAL_RUN_VIEW, **changes}
+    return printed(arena, "agent", *SHOW_EVAL, *ON_AGENT)
+
+
+def test_an_eval_prints_its_score_judge_and_costs_with_its_run_id_last(
+    arena: FakeArena,
+) -> None:
+    assert show_eval(arena) == [
+        "status: Succeeded",
+        "score: 0.82 (0.79 to 0.85)",
+        "rows scored: 248",
+        "judge: zai-org/GLM-5.3-Flash",
+        "time to first token: p50 336 ms, p95 480 ms",
+        "model cost: $1.23",
+        "system prompt: support:v4",
+        "created: 2026-12-17 07:19",
+        f"id: {EVAL_RUN}",
+    ]
+
+
+def test_an_eval_leaves_out_a_time_and_a_cost_arena_did_not_measure(
+    arena: FakeArena,
+) -> None:
+    summary = {
+        **EVAL_REPORT["summary"],
+        "ttftP50Ms": None,
+        "ttftP95Ms": None,
+        "costUsd": None,
+    }
+
+    assert show_eval(arena, report={**EVAL_REPORT, "summary": summary}) == [
+        "status: Succeeded",
+        "score: 0.82 (0.79 to 0.85)",
+        "rows scored: 248",
+        "judge: zai-org/GLM-5.3-Flash",
+        "system prompt: support:v4",
+        "created: 2026-12-17 07:19",
+        f"id: {EVAL_RUN}",
+    ]
+
+
+def test_an_eval_prints_its_failed_rows_comparison_and_harness(
+    arena: FakeArena,
+) -> None:
+    summary = {**EVAL_REPORT["summary"], "errored": 3}
+    serve_line(arena, {**SUITE_EVAL, "comparison": COMPARISON})
+
+    lines = show_eval(
+        arena,
+        harness="codex@0.177.4",
+        harnessConfig={"name": "codex", "version": 2},
+        report={**EVAL_REPORT, "summary": summary},
+    )
+
+    assert lines == [
+        "status: Succeeded",
+        "score: 0.82 (0.79 to 0.85)",
+        "rows scored: 248",
+        "rows failed: 3",
+        "against live: improved by 0.05 (0.01 to 0.09), wins or ties 62%",
+        "judge: zai-org/GLM-5.3-Flash",
+        "time to first token: p50 336 ms, p95 480 ms",
+        "model cost: $1.23",
+        "system prompt: support:v4",
+        "harness: codex@0.177.4, codex:v2",
+        "created: 2026-12-17 07:19",
+        f"id: {EVAL_RUN}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("phase", "message", "status"),
+    [
+        ("Running", None, "status: Running"),
+        ("Failed", "The judge refused.", "status: Failed: The judge refused."),
+        ("Pending", "Waiting for machines.", "status: Pending: Waiting for machines."),
+    ],
+)
+def test_an_eval_without_a_result_prints_its_status_and_why(
+    arena: FakeArena, phase: str, message: str | None, status: str
+) -> None:
+    lines = show_eval(arena, phase=phase, message=message, report=None, result=None)
+
+    assert lines == [
+        status,
+        "system prompt: support:v4",
+        "created: 2026-12-17 07:19",
+        f"id: {EVAL_RUN}",
+    ]
+
+
+def test_an_eval_sent_with_no_system_prompt_says_none(arena: FakeArena) -> None:
+    assert "system prompt: none" in show_eval(arena, prompt=None)
+
+
+def test_an_eval_that_takes_no_system_prompt_has_no_line_for_it(
+    arena: FakeArena,
+) -> None:
+    lines = show_eval(arena, prompt=None, takesPrompt=False)
+
+    assert [line.partition(": ")[0] for line in lines] == [
+        "status",
+        "score",
+        "rows scored",
+        "judge",
+        "time to first token",
+        "model cost",
+        "created",
+        "id",
+    ]
+
+
+def test_an_eval_of_an_older_arena_has_no_line_for_its_system_prompt(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", EVAL_RUN_ROUTE)] = without(EVAL_RUN_VIEW, NEW_FIELDS)
+
+    lines = printed(arena, "agent", *SHOW_EVAL, *ON_AGENT)
+
+    assert lines[-3:] == [
+        "model cost: $1.23",
+        "created: 2026-12-17 07:19",
+        f"id: {EVAL_RUN}",
+    ]
+
+
+def against(arena: FakeArena, **changes: Any) -> str:
+    """The line ``show --eval`` prints for a comparison with ``changes``."""
+    serve_line(arena, {**SUITE_EVAL, "comparison": {**COMPARISON, **changes}})
+    lines = show_eval(arena)
+    [line] = [line for line in lines if line.startswith("against live: ")]
+    return line.removeprefix("against live: ")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "change", "said"),
+    [
+        (
+            "degraded",
+            {"point": "-0.0500", "lower": "-0.0900", "upper": "-0.0100"},
+            "degraded by 0.05 (-0.09 to -0.01), wins or ties 62%",
+        ),
+        (
+            "uncertain",
+            {"point": "0.0100", "lower": "-0.0200", "upper": "0.0400"},
+            "no clear change: 0.01 (-0.02 to 0.04), wins or ties 62%",
+        ),
+        (
+            "uncertain",
+            {"point": "-0.0100", "lower": "-0.0400", "upper": "0.0200"},
+            "no clear change: -0.01 (-0.04 to 0.02), wins or ties 62%",
+        ),
+    ],
+    ids=["degraded", "uncertain", "uncertain down"],
+)
+def test_against_live_says_how_the_score_changed(
+    arena: FakeArena, outcome: str, change: dict[str, str], said: str
+) -> None:
+    assert against(arena, outcome=outcome, scoreChange=change) == said
+
+
+def test_against_live_leaves_out_the_wins_when_the_judge_did_not_compare(
+    arena: FakeArena,
+) -> None:
+    line = against(
+        arena,
+        winOrTieRate=None,
+        outcomes=None,
+        notJudged="no_criteria",
+        judgedPairs=0,
+    )
+
+    assert line == "improved by 0.05 (0.01 to 0.09)"
+
+
+FAILED = {
+    "versusModelVersionId": OTHER_VERSION,
+    "reason": "failed",
+    "message": "The live eval failed.",
+}
+PENDING = {
+    "versusModelVersionId": OTHER_VERSION,
+    "reason": "pending",
+    "message": "The live eval is still running.",
+}
+# How the eval compared in the suite run that first made it, before this one reused it.
+ANOTHER_RUNS = {
+    **COMPARISON,
+    "comparisonId": "01JM0000000000000000000002",
+    "outcome": "degraded",
+    "scoreChange": {"point": "-0.0500", "lower": "-0.0900", "upper": "-0.0100"},
+}
+IMPROVED = "against live: improved by 0.05 (0.01 to 0.09), wins or ties 62%"
+NOT_COMPARED = [
+    pytest.param(
+        {"notCompared": FAILED},
+        ["against live: not compared: The live eval failed."],
+        id="failed",
+    ),
+    pytest.param(
+        {"notCompared": PENDING}, ["against live: not compared yet"], id="pending"
+    ),
+]
+
+
+def against_lines(lines: list[str]) -> list[str]:
+    """The lines about a comparison."""
+    return [line for line in lines if line.startswith("against")]
+
+
+@pytest.mark.parametrize(
+    ("line", "said"),
+    [
+        pytest.param({"comparison": COMPARISON}, [IMPROVED], id="compared"),
+        *NOT_COMPARED,
+        pytest.param({}, [], id="nothing to compare"),
+    ],
+)
+def test_against_live_is_this_suite_runs_comparison_not_another_runs(
+    arena: FakeArena, line: dict[str, Any], said: list[str]
+) -> None:
+    serve_line(arena, {**SUITE_EVAL, "reused": True, **line})
+
+    lines = show_eval(arena, result={**EVAL_RESULT, "comparison": ANOTHER_RUNS})
+
+    assert against_lines(lines) == said
+
+
+@pytest.mark.parametrize(
+    ("result", "said"),
+    [
+        pytest.param({"comparison": COMPARISON}, [IMPROVED], id="compared"),
+        *NOT_COMPARED,
+        pytest.param({}, [], id="nothing to compare"),
+    ],
+)
+def test_against_live_of_an_older_arena_is_the_eval_runs_comparison(
+    arena: FakeArena, result: dict[str, Any], said: list[str]
+) -> None:
+    serve_line(arena, without(SUITE_EVAL, ("comparison", "notCompared")))
+
+    lines = show_eval(arena, result={**EVAL_RESULT, **result})
+
+    assert against_lines(lines) == said
+
+
+def test_a_comparison_with_a_version_no_longer_live_puts_its_id_first(
+    arena: FakeArena,
+) -> None:
+    serve_line(
+        arena, {**SUITE_EVAL, "comparison": {**COMPARISON, "versusIsLive": False}}
+    )
+
+    lines = show_eval(arena)
+
+    assert (
+        f"against: {OTHER_VERSION}: improved by 0.05 (0.01 to 0.09), wins or ties 62%"
+        in lines
+    )
+
+
+def test_an_evals_warning_goes_to_stderr(arena: FakeArena) -> None:
+    warning = "Only 12 rows were judged, so the score is noisy."
+    arena.routes[("GET", EVAL_RUN_ROUTE)] = {
+        **EVAL_RUN_VIEW,
+        "result": {**EVAL_RESULT, "warning": warning},
+    }
+
+    result = arena.agent(*SHOW_EVAL)
+
+    assert result.exit_code == 0, result.output
+    assert warning in " ".join(result.stderr.split())
+    assert "noisy" not in result.stdout
+
+
+# eval-runs stop
+
+
+def test_stopping_an_eval_run_says_so(arena: FakeArena) -> None:
+    assert printed(arena, "agent", "eval-runs", "stop", SUITE_RUN, *ON_AGENT) == [
+        f"Stopping eval run {SUITE_RUN}."
+    ]
+
+
+# eval-suites resolve
+
+
+def test_resolve_prints_the_suite_then_what_each_eval_scores(arena: FakeArena) -> None:
+    lines = printed(arena, "agent", "eval-suites", "resolve", "release", *ON_AGENT)
+
+    assert [line for line in lines if line] == [
+        "suite: release:v1",
+        "compared with: live",
+        "Eval\tScores on\tRows\tRubric\tJudge\tPass if",
+        (
+            "triage-gold\tfaq:v2\t20% held out\tquality:v1\t"
+            "zai-org/GLM-5.3-Flash\tnot degraded"
+        ),
+        "gsm-play\tgsm:v1\t50 episodes\texact:v1\t\t",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("compare_with", "line"), [("v2", ["compared with: v2"]), ("none", [])]
+)
+def test_resolve_says_what_the_suite_compares_with(
+    arena: FakeArena, compare_with: str, line: list[str]
+) -> None:
+    arena.routes[("GET", RESOLVED)] = {**RESOLVED_SUITE, "compareWith": compare_with}
+
+    lines = printed(arena, "agent", "eval-suites", "resolve", "release", *ON_AGENT)
+
+    assert lines[0] == "suite: release:v1"
+    assert [line for line in lines if line.startswith("compared with")] == line
+
+
+# --json
+
+
+@pytest.mark.parametrize(
+    ("args", "route", "reply"),
+    [
+        (
+            ("eval-runs", "stop", SUITE_RUN),
+            ("POST", f"{SUITE_RUN_ROUTE}/stop"),
+            SUITE_RUN_VIEW,
+        ),
+        (("eval-suites", "resolve", "release"), ("GET", RESOLVED), RESOLVED_SUITE),
+        ((*EVAL, "--quote"), ("POST", f"{SUITE_RUNS}/quote"), EVAL_QUOTE),
+        (("eval-runs", "show", SUITE_RUN), ("GET", SUITE_RUN_ROUTE), SUITE_RUN_VIEW),
+        (("eval-runs", "latest"), ("GET", f"{SUITE_RUNS}/latest"), SUITE_RUN_VIEW),
+        (("eval-runs", "list"), ("GET", SUITE_RUNS), page(SUITE_RUN_VIEW)),
+    ],
+    ids=["stop", "resolve", "quote", "show", "latest", "list"],
+)
+def test_json_is_arenas_reply_from_one_request(
+    arena: FakeArena, args: tuple[str, ...], route: tuple[str, str], reply: Any
+) -> None:
+    result = arena.agent(*args, json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == reply
+    assert result.stderr == ""
+    assert arena.paths() == [route]
+
+
+def test_json_of_an_eval_is_its_run_with_the_report(arena: FakeArena) -> None:
+    result = arena.agent(*SHOW_EVAL, json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == EVAL_RUN_VIEW
+    assert result.stderr == ""

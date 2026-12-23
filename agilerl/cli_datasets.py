@@ -65,6 +65,7 @@ from agilerl.output import (
     emit_rows,
     json_output_enabled,
     print_json,
+    print_sent,
     print_text,
 )
 
@@ -895,7 +896,7 @@ def datasets_skipped(
         path = dataset_path(client, agent, dataset, "skipped-rows")
         rows = client.send("GET", path).content
     if output is None:
-        click.echo(rows, nl=False)
+        print_sent(rows)
         return
     output.write_bytes(rows)
     if not json_output_enabled():
