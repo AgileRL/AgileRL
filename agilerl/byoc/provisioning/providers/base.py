@@ -28,6 +28,10 @@ Answer = TypeVar("Answer")
 QUOTA_QUERY_WORKERS = 12
 
 
+class ProvisionerNotRunningError(click.ClickException):
+    """The provisioner's Deployment isn't running, so its operator needs reinstalling."""
+
+
 def owns_job_machine(
     name: str, owner: str | None, name_prefixes: tuple[str, ...]
 ) -> bool:
@@ -99,6 +103,17 @@ class InstallCni:
 
 
 @dataclass(frozen=True)
+class HandOver:
+    """Terraform work dir for moving access before Terraform removes the old."""
+
+    spec: ClusterSpec
+    work_dir: Path
+    runner: TerraformRunner
+    # Asks Arena whether work is live on the cluster.
+    work_is_live: Callable[[], bool]
+
+
+@dataclass(frozen=True)
 class AdoptResources:
     """Terraform work dir, with state open, for finding resources to adopt."""
 
@@ -153,6 +168,11 @@ class CloudProvider(Protocol):
     terraform_module: str
     # The first module release that makes the cluster's edge node.
     edge_module_version: str
+    # The oldest module release ``create`` runs on a customer cluster, or
+    # ``None`` for any.
+    minimum_module_version: str | None
+    # Terraform addresses a module upgrade may delete without being asked to.
+    expected_deletions: frozenset[str]
     cluster_address: str
     provisioned_addresses: tuple[str, ...]
 
@@ -186,6 +206,19 @@ class CloudProvider(Protocol):
 
     def install_cni(self, query: InstallCni) -> None:
         """Install the CNI before Terraform creates nodes."""
+
+    def has_old_access(self, query: HandOver) -> bool:
+        """Whether ``hand_over`` has access to move, by Terraform's state."""
+
+    def hand_over(self, query: HandOver) -> bool:
+        """Give the cluster the access that replaces what the next apply deletes.
+
+        It runs after ``install_cni`` and before the last plan.
+
+        :return: Whether it made the provisioner a new key.
+        :raises click.ClickException: When the new access isn't in place, so
+            Terraform deletes nothing.
+        """
 
     def cni_behind(self, cilium: Mapping[str, Any] | None) -> bool:
         """Whether ``upgrade_cni`` has work to do, from what the operator reports.
@@ -223,6 +256,13 @@ class CloudProvider(Protocol):
 
     def post_apply(self, spec: ClusterSpec, outputs: ClusterOutputs) -> ClusterOutputs:
         """Configure the cluster after Terraform apply."""
+
+    def finish_create(self, spec: ClusterSpec, outputs: ClusterOutputs) -> None:
+        """End ``create`` once the operator is connected.
+
+        :param outputs: What ``post_apply`` returned.
+        :raises click.ClickException: When the cluster can't run jobs yet.
+        """
 
     def import_ids(self, query: AdoptResources) -> dict[str, str]:
         """Return existing resources Terraform should adopt."""

@@ -6,10 +6,6 @@ terraform {
       source  = "nebius/nebius"
       version = ">= 0.6.8"
     }
-    tls = {
-      source  = "hashicorp/tls"
-      version = ">= 4.0.0"
-    }
   }
 }
 
@@ -72,12 +68,6 @@ resource "nebius_vpc_v1_subnet" "arena" {
   }
 }
 
-data "nebius_iam_v1_group" "admins" {
-  count     = var.service_account_id == "" ? 1 : 0
-  name      = "admins"
-  parent_id = var.tenant_id
-}
-
 resource "nebius_iam_v1_service_account" "arena" {
   count       = var.service_account_id == "" ? 1 : 0
   parent_id   = local.project_id
@@ -85,30 +75,25 @@ resource "nebius_iam_v1_service_account" "arena" {
   description = "Arena Kubernetes cluster service account"
 }
 
-resource "nebius_iam_v1_group_membership" "arena_admin" {
+# Any pod that gets a node's token can do what this group can, so it only views
+# the cluster's project. Nebius's registry asks nodes for viewer to pull images.
+resource "nebius_iam_v1_group" "nodes" {
   count     = var.service_account_id == "" ? 1 : 0
-  parent_id = data.nebius_iam_v1_group.admins[0].id
+  parent_id = var.tenant_id
+  name      = "${var.cluster_name}-nodes"
+}
+
+resource "nebius_iam_v1_group_membership" "nodes" {
+  count     = var.service_account_id == "" ? 1 : 0
+  parent_id = nebius_iam_v1_group.nodes[0].id
   member_id = nebius_iam_v1_service_account.arena[0].id
 }
 
-# Nebius stores the public key. The private key stays in Terraform state.
-resource "tls_private_key" "arena" {
-  count     = var.service_account_id == "" ? 1 : 0
-  algorithm = "RSA"
-  rsa_bits  = 4096
-}
-
-resource "nebius_iam_v1_auth_public_key" "arena" {
-  count     = var.service_account_id == "" ? 1 : 0
-  parent_id = local.project_id
-
-  account = {
-    service_account = {
-      id = nebius_iam_v1_service_account.arena[0].id
-    }
-  }
-
-  data = tls_private_key.arena[0].public_key_pem
+resource "nebius_iam_v1_access_permit" "nodes" {
+  count       = var.service_account_id == "" ? 1 : 0
+  parent_id   = nebius_iam_v1_group.nodes[0].id
+  resource_id = local.project_id
+  role        = "viewer"
 }
 
 resource "nebius_iam_v1_service_account" "storage" {
@@ -234,7 +219,10 @@ resource "nebius_mk8s_v1_node_group" "arena" {
     min_node_count = var.arena_min_node_count
     max_node_count = var.arena_max_node_count
   }
-  depends_on = [nebius_iam_v1_group_membership.arena_admin]
+  depends_on = [
+    nebius_iam_v1_group_membership.nodes,
+    nebius_iam_v1_access_permit.nodes,
+  ]
 
   template = {
     # The system pool label every Arena cluster's system nodes carry, as on
@@ -340,9 +328,10 @@ resource "nebius_mk8s_v1_node_group" "edge" {
     }]
   }
 
-  # The node boots with its security rules in place.
+  # The node boots with its access and its security rules in place.
   depends_on = [
-    nebius_iam_v1_group_membership.arena_admin,
+    nebius_iam_v1_group_membership.nodes,
+    nebius_iam_v1_access_permit.nodes,
     nebius_vpc_v1_security_rule.edge_https,
     nebius_vpc_v1_security_rule.edge_egress,
   ]
@@ -357,7 +346,10 @@ resource "nebius_mk8s_v1_node_group" "worker" {
     min_node_count = each.value.min_node_count
     max_node_count = each.value.max_node_count
   }
-  depends_on = [nebius_iam_v1_group_membership.arena_admin]
+  depends_on = [
+    nebius_iam_v1_group_membership.nodes,
+    nebius_iam_v1_access_permit.nodes,
+  ]
 
   template = {
     service_account_id = local.cluster_service_account_id

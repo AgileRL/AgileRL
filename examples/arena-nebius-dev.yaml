@@ -39,9 +39,6 @@ nebius:
     # project_id: project-e00avfkhpr00p76qmrfkvb
     # storage_project_id: project-e00qq3wzr0e6z0e1yn
     # subnet_id: vpcsubnet-e00hhb5qdq26v7sdvc
-    # Existing Nebius service account for cluster nodes. Omit to create an
-    # "arena" account and add it to the tenant admins group.
-    # service_account_id: serviceaccount-...
     system:
         min_node_count: 2
         max_node_count: 10

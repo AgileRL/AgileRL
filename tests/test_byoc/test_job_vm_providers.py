@@ -1,7 +1,7 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-job VM setup: the AWS job network and destroy check, and the Nebius key Secret."""
+"""Per-job VM setup: the AWS job network and destroy check, and the Nebius nodes' account."""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ import json
 import re
 import subprocess
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import click
 import pytest
-import yaml
 
 from agilerl.byoc import cloud
 from agilerl.byoc.cloud import with_quota_regions
@@ -36,8 +36,12 @@ from agilerl.byoc.provisioning.providers.nebius import provider as nebius_provid
 from agilerl.byoc.provisioning.providers.nebius import terraform as nebius_terraform
 from agilerl.byoc.provisioning.providers.nebius.provider import validate_nebius_spec
 from agilerl.byoc.provisioning.spec import ClusterSpec
-from agilerl.byoc.provisioning.terraform import ClusterOutputs, checked_job_network
+from agilerl.byoc.provisioning.terraform import (
+    TerraformRunner,
+    checked_job_network,
+)
 
+from .nebius_world import ACCOUNT, NAME, World
 from .test_provisioned_cluster_spec import AWS_SPEC, NEBIUS_SPEC
 
 JOB_NETWORK = {
@@ -408,43 +412,31 @@ def test_aws_destroy_deletes_no_leftovers_while_job_vms_remain(
     assert deleted == []
 
 
-def outputs(tmp_path: Path, key: str | None) -> ClusterOutputs:
-    return ClusterOutputs(
-        cluster_name="acme-0a1b2c3d",
-        context="ctx",
-        kubeconfig_path=tmp_path / "kubeconfig",
-        storage_access_key_id="k",
-        storage_secret_access_key="s",
-        worker_node_group_ids={},
-        service_account_key=key,
-        service_account_profile=None if key is None else "default: nebius-default\n",
+def test_a_key_terraform_still_outputs_never_reaches_the_provisioner(
+    world: World,
+) -> None:
+    spec, outputs = world.applied_cluster()
+    nodes = world.add("service-account", outputs.project_id or "", "arena")
+    key_id, _ = world.signing_key(nodes, outputs.project_id or "")
+    values = {
+        "cluster_name": NAME,
+        "context": NAME,
+        "cluster_id": f"mk8scluster-{NAME}",
+        "storage_access_key_id": "k",
+        "storage_secret_access_key": "s",
+        "project_id": outputs.project_id,
+        "service_account_id": nodes,
+        "service_account_public_key_id": key_id,
+        "service_account_private_key": world.private_keys[key_id],
+    }
+
+    nebius = get_provider("nebius")
+    nebius.post_apply(
+        spec, nebius.cluster_outputs(values, world.root, run=subprocess.run)
     )
 
-
-def test_the_nebius_provisioner_gets_the_terraform_service_account_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(ephemeral, "require_kubectl", lambda: None)
-    applied: list[tuple[list[str], dict]] = []
-
-    def run(argv: list[str], input: str, **_: object) -> subprocess.CompletedProcess:
-        applied.extend((argv, manifest) for manifest in yaml.safe_load_all(input))
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    ephemeral.ensure_provisioner_credentials(outputs(tmp_path, '{"key": 1}'), run)
-
-    argv, secret = applied[-1]
-    assert "--server-side" in argv, "no last-applied annotation holds the key"
-    assert secret == {
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": {"name": "arena-byoc-provisioner-nebius", "namespace": "arena"},
-        "type": "Opaque",
-        "stringData": {
-            "credentials.json": '{"key": 1}',
-            "config.yaml": "default: nebius-default\n",
-        },
-    }
+    account = world.id_of("service-account", outputs.project_id or "", ACCOUNT)
+    assert world.signs_in_as(world.secret) == account
 
 
 def test_nebius_destroy_refuses_while_job_vms_remain(
@@ -518,14 +510,63 @@ def test_the_nebius_region_projects_include_those_named_before_the_prefix(
     ]
 
 
-def test_a_nebius_customer_cluster_cannot_use_its_own_service_account(
+SUPPLIED_ACCOUNT = "serviceaccount-e00x"
+
+
+def test_a_nebius_customer_cluster_cannot_sign_terraform_in_as_an_account(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("SA_ID", "serviceaccount-e00x")
-    spec = ClusterSpec.from_dict(NEBIUS_SPEC)
+    monkeypatch.setenv("SA_ID", SUPPLIED_ACCOUNT)
 
-    with pytest.raises(click.ClickException, match="Unset SA_ID"):
-        validate_nebius_spec(spec)
+    with pytest.raises(click.ClickException) as raised:
+        validate_nebius_spec(ClusterSpec.from_dict(NEBIUS_SPEC))
+
+    assert_account_refused(raised.value.message)
+
+
+def test_a_nebius_customer_cluster_cannot_name_its_nodes_account() -> None:
+    raw = copy.deepcopy(NEBIUS_SPEC)
+    raw["nebius"]["service_account_id"] = SUPPLIED_ACCOUNT
+
+    with pytest.raises(click.ClickException) as raised:
+        validate_nebius_spec(ClusterSpec.from_dict(raw))
+
+    assert_account_refused(raised.value.message)
+
+
+def assert_account_refused(message: str) -> None:
+    """The refusal says what to unset, and which group gives the nodes more access."""
+    said, _, group = " ".join(message.split()).rpartition(" ")
+    assert said == (
+        "Arena makes the service accounts this cluster's nodes and provisioner use. "
+        "Unset SA_ID and nebius.service_account_id, sign in with the Nebius CLI, and "
+        "run again. To give the nodes more access, add a permit to the group"
+    )
+    assert group.strip("`.") == f"{NEBIUS_SPEC['name']}-nodes"
+
+
+def test_the_account_terraform_signs_in_as_never_runs_the_nodes(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key_file = world.root / "terraform-key.pem"
+    key_file.touch()
+    monkeypatch.setenv("SA_ID", SUPPLIED_ACCOUNT)
+    monkeypatch.setenv("AUTHKEY_PRIVATE_PATH", str(key_file))
+    monkeypatch.setenv("AUTHKEY_PUBLIC_ID", "publickey-e00x")
+    hosted, _ = world.applied_cluster()
+    hosted = replace(hosted, values=replace(hosted.values, byoc_scope="platform"))
+    world.add(
+        "bucket",
+        hosted.nebius_cloud().storage_project_id or "",
+        hosted.terraform_state.bucket,
+    )
+
+    _, work_dir = get_provider("nebius").prepare(
+        hosted, runner=TerraformRunner(), state_dir=world.state_dir
+    )
+
+    variables = json.loads((work_dir / "terraform.tfvars.json").read_text())
+    assert variables["service_account_id"] == ""
 
 
 class FakeQuotas:

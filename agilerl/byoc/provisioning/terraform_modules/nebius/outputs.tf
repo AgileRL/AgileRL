@@ -65,12 +65,3 @@ output "worker_node_group_ids" {
 output "service_account_id" {
   value = one(nebius_iam_v1_service_account.arena[*].id)
 }
-
-output "service_account_public_key_id" {
-  value = one(nebius_iam_v1_auth_public_key.arena[*].id)
-}
-
-output "service_account_private_key" {
-  value     = one(tls_private_key.arena[*].private_key_pem)
-  sensitive = true
-}

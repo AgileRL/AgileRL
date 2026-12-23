@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import click
@@ -19,6 +20,7 @@ from agilerl.byoc.provisioning.providers.base import (
     CreatedProjectsQuery,
     DestroyDeferred,
     DestroyExclusions,
+    HandOver,
     InstallCni,
 )
 from agilerl.byoc.provisioning.spec import ClusterSpec
@@ -42,6 +44,14 @@ def post_apply_marker(state_dir: Path) -> Path:
 def mark_post_apply_complete(state_dir: Path) -> None:
     """Record that cluster setup finished."""
     post_apply_marker(state_dir).write_text("ok\n", encoding="utf-8")
+
+
+def live_work_unknown() -> bool:
+    """Stop: the caller of ``provision`` gave no way to ask Arena about live work."""
+    msg = (
+        "Can't tell whether work is live on the cluster, so its access stays as it is."
+    )
+    raise click.ClickException(msg)
 
 
 def _finish_without_remote_state(
@@ -125,20 +135,27 @@ class ClusterProvisioner:
         output_dir: Path,
         create_state_bucket: bool = False,
         stop_on_delete: bool = False,
+        work_is_live: Callable[[], bool] = live_work_unknown,
+        apply_any_plan: bool = False,
     ) -> ClusterOutputs:
         """Apply a cluster plan and retrieve its kubeconfig.
 
         :param stop_on_delete: The run moves the cluster off its pinned module
             release. Stop before applying a plan that deletes or replaces a
-            resource, and put the pinned module back.
+            resource the provider doesn't expect it to, and put the pinned
+            module back.
+        :param work_is_live: Asks Arena whether work is live on the cluster. It
+            runs only when the provider has access to move.
+        :param apply_any_plan: The person named the module release, so don't
+            check the plan when the provider has access to move.
         """
         # Resolve while getcwd() still works. Terraform can outlive the process directory.
         output_dir = absolute_path(output_dir)
         state_dir = absolute_path(state_dir)
         provider = get_provider(spec.provider)
         if stop_on_delete:
-            spec, work_dir = self._checked_upgrade(
-                spec, state_dir, provider, create_state_bucket
+            spec, work_dir, new_key = self._checked_upgrade(
+                spec, state_dir, provider, create_state_bucket, work_is_live
             )
         else:
             spec, work_dir = self._prepare(
@@ -148,14 +165,25 @@ class ClusterProvisioner:
                 prompt_create=True,
             )
             self._init_state(spec, work_dir)
+            access = HandOver(spec, work_dir, self.runner, work_is_live)
+            # An upgrade too, though no older pin here says so.
+            check_plans = not apply_any_plan and provider.has_old_access(access)
+            if check_plans:
+                self.runner.plan(work_dir)
+                self._refuse_deletions(provider, work_dir, None)
             provider.install_cni(InstallCni(spec, work_dir, self.runner))
+            new_key = provider.hand_over(access)
             self.runner.plan(work_dir)
+            if check_plans:
+                self._refuse_deletions(provider, work_dir, None)
         self.runner.apply(work_dir)
         values = self.runner.terraform_outputs(work_dir)
         outputs = provider.cluster_outputs(
             values, output_dir=output_dir, run=self.runner.run
         )
-        outputs = provider.post_apply(spec, outputs)
+        outputs = provider.post_apply(
+            spec, replace(outputs, new_provisioner_key=new_key)
+        )
         mark_post_apply_complete(state_dir)
         return outputs
 
@@ -251,14 +279,16 @@ class ClusterProvisioner:
         state_dir: Path,
         provider: CloudProvider,
         create_state_bucket: bool,
-    ) -> tuple[ClusterSpec, Path]:
+        work_is_live: Callable[[], bool],
+    ) -> tuple[ClusterSpec, Path, bool]:
         """Install the new module release and plan it, refusing a plan that deletes or replaces.
 
         Until both plans pass, any failure, a refusal or an interrupt puts the
         pinned module back and makes Terraform forget what this run imported,
         so state matches the pinned release and the next run is checked again.
 
-        :return: The spec and the Terraform work directory, with a checked plan.
+        :return: The spec, the Terraform work directory, with a checked plan,
+            and whether ``hand_over`` made the provisioner a new key.
         """
         saved = save_module(state_dir)
         work_dir = state_dir
@@ -277,10 +307,13 @@ class ClusterProvisioner:
             self.runner.adopt_resources(work_dir, adoptable)
             # On AWS install_cni applies part of the module, so check the plan first.
             self.runner.plan(work_dir)
-            self._refuse_deletions(work_dir, saved.pin.version)
+            self._refuse_deletions(provider, work_dir, saved.pin.version)
             provider.install_cni(InstallCni(spec, work_dir, self.runner))
+            new_key = provider.hand_over(
+                HandOver(spec, work_dir, self.runner, work_is_live)
+            )
             self.runner.plan(work_dir)
-            self._refuse_deletions(work_dir, saved.pin.version)
+            self._refuse_deletions(provider, work_dir, saved.pin.version)
         except BaseException:
             saved.restore()
             if held is not None:
@@ -288,7 +321,7 @@ class ClusterProvisioner:
                     work_dir, adoptable.keys() - held, saved.pin.version
                 )
             raise
-        return spec, work_dir
+        return spec, work_dir, new_key
 
     def _forget_imports(
         self, work_dir: Path, candidates: set[str], pinned: str
@@ -309,21 +342,33 @@ class ClusterProvisioner:
             echo_imports_to_forget(work_dir, candidates, pinned, "interrupted")
             raise
 
-    def _refuse_deletions(self, work_dir: Path, pinned: str) -> None:
-        """Stop when the saved plan deletes or replaces a resource."""
-        deletions = self.runner.planned_deletions(work_dir)
+    def _refuse_deletions(
+        self, provider: CloudProvider, work_dir: Path, pinned: str | None
+    ) -> None:
+        """Stop when the saved plan takes away a resource *provider* doesn't expect it to.
+
+        :param pinned: The older release the cluster keeps, or ``None`` when no
+            local pin names one.
+        """
+        deletions = {
+            address: change
+            for address, change in self.runner.planned_deletions(work_dir).items()
+            if change == "replaced" or address not in provider.expected_deletions
+        }
         if not deletions:
             return
         listed = "\n".join(
             f"  {address} ({change})" for address, change in deletions.items()
         )
+        moved_from = "" if pinned is None else f" from {pinned}"
+        keeps = "" if pinned is None else f"The cluster keeps module {pinned}. "
         msg = (
-            f"Upgrading the cluster module from {pinned} to "
+            f"Upgrading the cluster module{moved_from} to "
             f"{self.runner.module_version} deletes or replaces these resources, "
             f"so it stopped before applying them:\n{listed}\n"
-            f"The cluster keeps module {pinned}. The plan is in "
-            f"{work_dir / PLAN_FILE}. To apply it anyway, run again with "
-            f"--module-version {self.runner.module_version}."
+            f"{keeps}The plan is in {work_dir / PLAN_FILE}. To apply it anyway, "
+            "read the plan, then run again with --module-version "
+            f"{self.runner.module_version}."
         )
         raise click.ClickException(msg)
 

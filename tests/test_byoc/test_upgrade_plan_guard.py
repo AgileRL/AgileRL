@@ -4,7 +4,9 @@
 """A module upgrade ``create`` chooses stops before a plan that deletes or replaces anything.
 
 Terraform's saved plan, read with ``terraform show -json``, decides. When it
-stops, the cluster keeps the module release it was pinned to.
+stops, the cluster keeps the module release it was pinned to. The one exception
+is what takes a Nebius cluster's nodes off tenant admin, which goes only once
+the nodes and the provisioner have their own access.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from typing import cast
 
 import click
 import pytest
+from click.testing import Result
 
 from agilerl.byoc.provisioning import provisioner as provisioner_module
 from agilerl.byoc.provisioning.module_catalog import (
@@ -24,22 +27,31 @@ from agilerl.byoc.provisioning.module_catalog import (
     read_module_pin,
     write_module_pin,
 )
+from agilerl.byoc.provisioning.providers.aws.provider import AwsProvider
 from agilerl.byoc.provisioning.providers.base import AdoptResources, InstallCni
+from agilerl.byoc.provisioning.providers.gcp.provider import GcpProvider
 from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import ClusterOutputs, TerraformRunner
 
-from .test_provisioned_cluster_spec import NEBIUS_SPEC
-
-NEBIUS = ClusterSpec.from_dict(NEBIUS_SPEC)
-OLD = ModulePin(
-    "arena-cluster-nebius", "1.2.0", "sha256:old", "nebius.v1", ("main.tf",)
+from .nebius_world import (
+    ADDED,
+    DESTROYED,
+    EDGE_NODES,
+    SYSTEM_NODES,
+    Kubernetes,
+    World,
 )
+from .test_provisioned_cluster_spec import AWS_SPEC, GCP_SPEC
+
+AWS = ClusterSpec.from_dict(AWS_SPEC)
+GCP = ClusterSpec.from_dict(GCP_SPEC)
+OLD = ModulePin("arena-cluster-aws", "1.2.0", "sha256:old", "aws.v1", ("main.tf",))
 NEW = ModulePin(
-    "arena-cluster-nebius",
+    "arena-cluster-aws",
     "1.4.0",
     "sha256:new",
-    "nebius.v1",
+    "aws.v1",
     ("main.tf", "edge.tf"),
     previous_version="1.2.0",
 )
@@ -98,11 +110,14 @@ CLUSTER = "nebius_mk8s_v1_cluster.this"
 GATEWAY = "nebius_vpc_v1_gateway.home"
 
 
-@dataclass
-class FakeProvider:
-    """A cloud whose prepare installs module 1.4.0 over the pinned 1.2.0."""
+class RecordedSteps:
+    """A provider's calls into its cloud, recorded; the rest is the real provider's.
 
-    steps: list[str]
+    ``prepare`` installs module 1.4.0 over the pinned 1.2.0.
+    """
+
+    def __init__(self, steps: list[str]) -> None:
+        self.steps = steps
 
     def prepare(
         self, spec: ClusterSpec, state_dir: Path, **_: object
@@ -122,7 +137,22 @@ class FakeProvider:
         return ClusterOutputs("c", "ctx", Path("kubeconfig"), "k", "s", {})
 
     def post_apply(self, _spec: ClusterSpec, outputs: ClusterOutputs) -> ClusterOutputs:
+        self.steps.append("post_apply")
         return outputs
+
+
+class RecordedAws(RecordedSteps, AwsProvider):
+    """AWS."""
+
+
+class RecordedGcp(RecordedSteps, GcpProvider):
+    """Google Cloud."""
+
+
+CLOUDS = [
+    pytest.param(AWS, RecordedAws, id="aws"),
+    pytest.param(GCP, RecordedGcp, id="gcp"),
+]
 
 
 @dataclass
@@ -179,6 +209,8 @@ def provision(
     tmp_path: Path,
     runner: FakeRunner,
     stop_on_delete: bool,
+    spec: ClusterSpec = AWS,
+    provider: type[RecordedSteps] = RecordedAws,
 ) -> Path:
     """Provision a cluster pinned to module 1.2.0 with *runner*'s plans.
 
@@ -191,10 +223,10 @@ def provision(
     (state_dir / "main.tf").write_text("# 1.2.0\n", encoding="utf-8")
     write_module_pin(state_dir, OLD)
     monkeypatch.setattr(
-        provisioner_module, "get_provider", lambda _name: FakeProvider(runner.steps)
+        provisioner_module, "get_provider", lambda _name: provider(runner.steps)
     )
     ClusterProvisioner(cast("TerraformRunner", runner)).provision(
-        NEBIUS, state_dir, tmp_path, stop_on_delete=stop_on_delete
+        spec, state_dir, tmp_path, stop_on_delete=stop_on_delete
     )
     return state_dir
 
@@ -291,12 +323,16 @@ def test_a_state_rm_that_does_not_finish_names_what_to_forget(
     assert_pinned_module_back(tmp_path / "terraform")
 
 
+@pytest.mark.parametrize(("spec", "provider"), CLOUDS)
 def test_an_upgrade_that_only_adds_applies_and_checks_before_and_after_install_cni(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    spec: ClusterSpec,
+    provider: type[RecordedSteps],
 ) -> None:
     runner = FakeRunner([{}, {}])
 
-    state_dir = provision(monkeypatch, tmp_path, runner, stop_on_delete=True)
+    state_dir = provision(monkeypatch, tmp_path, runner, True, spec, provider)
 
     assert runner.steps == [
         f"import {GATEWAY}",
@@ -306,16 +342,324 @@ def test_an_upgrade_that_only_adds_applies_and_checks_before_and_after_install_c
         "plan",
         "show",
         "apply",
+        "post_apply",
     ]
     assert read_module_pin(state_dir) == NEW
     assert runner.state == {CLUSTER, GATEWAY}
 
 
+@pytest.mark.parametrize(("spec", "provider"), CLOUDS)
 def test_without_an_upgrade_the_plan_is_applied_unread(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    spec: ClusterSpec,
+    provider: type[RecordedSteps],
 ) -> None:
     runner = FakeRunner([{DELETE["address"]: "deleted"}])
 
-    provision(monkeypatch, tmp_path, runner, stop_on_delete=False)
+    provision(monkeypatch, tmp_path, runner, False, spec, provider)
 
-    assert runner.steps == [f"import {GATEWAY}", "install_cni", "plan", "apply"]
+    assert runner.steps == [
+        f"import {GATEWAY}",
+        "install_cni",
+        "plan",
+        "apply",
+        "post_apply",
+    ]
+
+
+# Taking a Nebius cluster off tenant admin: the real provider, runner and module.
+
+HAND_OVER = [
+    "ask Arena about live work",
+    "give the nodes their viewer permit",
+    "give the provisioner's account its access",
+    "make the key",
+    "write the Secret",
+    "restart the provisioner",
+    "the provisioner restarted",
+    "check from the pod",
+    "leave the shared group",
+]
+DESTROY = "destroy the nodes' tenant admin and its key"
+LAST = ["plan", DESTROY, "check from the pod"]
+REMOVED = dict.fromkeys(DESTROYED, "deleted")
+
+
+def test_the_new_access_is_proven_before_the_old_access_is_destroyed(
+    world: World,
+) -> None:
+    world.old_cluster()
+
+    result = world.create()
+
+    assert result.exit_code == 0, result.output
+    assert world.steps() == ["plan", *HAND_OVER, *LAST]
+
+
+def test_the_first_plan_adds_three_and_the_last_one_only_destroys(
+    world: World,
+) -> None:
+    world.old_cluster()
+
+    result = world.create()
+
+    assert result.exit_code == 0, result.output
+    assert world.plans == [dict.fromkeys(ADDED, "created") | REMOVED, REMOVED]
+
+
+@pytest.mark.parametrize(
+    ("pinned", "flags"),
+    [("1.4.1", ("--module-version", "1.5.0")), (None, ()), ("1.5.0", ())],
+    ids=["module-version", "a-new-machine", "stopped-after-its-upgrade"],
+)
+def test_terraforms_state_decides_the_hand_over_whatever_the_pin_says(
+    world: World, pinned: str | None, flags: tuple[str, ...]
+) -> None:
+    world.old_cluster(pinned)
+
+    result = world.create(*flags)
+
+    assert result.exit_code == 0, result.output
+    steps = world.steps()
+    # A run with no upgrade to check need not plan first.
+    assert steps[steps.index(HAND_OVER[0]) :] == [*HAND_OVER, *LAST]
+
+
+def test_a_first_create_that_failed_before_its_cluster_has_nothing_to_hand_over(
+    world: World,
+) -> None:
+    world.old_cluster()
+    for address in ("nebius_mk8s_v1_cluster.arena", SYSTEM_NODES):
+        del world.state.terraform[address]
+    (cluster_id,) = world.state.clusters
+    world.state.clusters[cluster_id] = Kubernetes()
+    world.live_work = True
+
+    result = world.create()
+
+    assert result.exit_code == 0, result.output
+    assert world.live_work_asked == 0
+    steps = world.steps()
+    assert steps.index(DESTROY) < steps.index("write the Secret")
+    assert world.signs_in_as(world.secret) == world.account
+
+
+def assert_nothing_destroyed(world: World) -> None:
+    """The three resources, and the access they give, are still there."""
+    assert set(DESTROYED) <= world.state.terraform.keys()
+    assert world.provisioner_works()
+    assert world.nodes_can_pull()
+
+
+@pytest.mark.parametrize(
+    ("address", "change"),
+    [
+        ("nebius_storage_v1_bucket.arena_data", "deleted"),
+        ("nebius_iam_v1_service_account.arena[0]", "replaced"),
+        (SYSTEM_NODES, "replaced"),
+        *((address, "replaced") for address in DESTROYED),
+    ],
+)
+def test_the_first_plan_may_not_delete_or_replace_anything_else(
+    world: World, address: str, change: str
+) -> None:
+    world.old_cluster()
+    before = world.cloud()
+    world.drift = [{address: change}]
+
+    result = world.create()
+
+    assert result.exit_code != 0
+    assert f"{address} ({change})" in result.output
+    assert world.cloud() == before
+    assert world.live_work_asked == 0
+    assert_nothing_destroyed(world)
+    pin = world.pin()
+    assert pin is not None
+    assert pin.version == "1.4.1"
+
+
+@pytest.mark.parametrize("address", [SYSTEM_NODES, DESTROYED[0]])
+def test_the_last_plan_is_held_to_the_same_deletions(
+    world: World, address: str
+) -> None:
+    world.old_cluster()
+    world.drift = [{}, {address: "replaced"}]
+
+    result = world.create()
+
+    assert len(world.plans) == 2
+    assert result.exit_code != 0
+    assert f"{address} (replaced)" in result.output
+    assert_nothing_destroyed(world)
+
+
+# Terraform shows the same change for a new size, which replaces no node.
+NODES_MAY_GO = ["may be replaced one at a time", "ead the plan"]
+
+
+def assert_names_the_way_past(result: Result, changes: list[str]) -> None:
+    """The refusal names each resource change, and the flag that applies it anyway."""
+    assert result.exit_code != 0
+    output = " ".join(result.output.split())
+    assert [change for change in changes if change not in output] == []
+    assert "--module-version 1.5.0" in output
+
+
+@pytest.mark.parametrize("address", [SYSTEM_NODES, EDGE_NODES])
+@pytest.mark.parametrize("pinned", ["1.1.0", None], ids=["pinned", "a-new-folder"])
+def test_an_upgrade_may_not_change_a_node_group(
+    world: World, pinned: str | None, address: str
+) -> None:
+    world.old_cluster(pinned)
+    before = world.cloud()
+    world.drift = [{address: "updated"}]
+
+    result = world.create()
+
+    assert_names_the_way_past(result, [address, *NODES_MAY_GO])
+    assert world.cloud() == before
+    assert world.live_work_asked == 0
+
+
+def test_the_last_plan_of_an_upgrade_may_not_change_a_node_group(world: World) -> None:
+    world.old_cluster()
+    world.drift = [{}, {SYSTEM_NODES: "updated"}]
+
+    result = world.create()
+
+    assert_names_the_way_past(result, [SYSTEM_NODES, *NODES_MAY_GO])
+    assert_nothing_destroyed(world)
+
+
+def test_with_the_flag_a_node_group_changes(world: World) -> None:
+    world.old_cluster("1.1.0")
+    world.drift = [{SYSTEM_NODES: "updated"}]
+
+    result = world.create("--module-version", "1.5.0")
+
+    assert result.exit_code == 0, result.output
+    assert f"update {SYSTEM_NODES}" in world.timeline
+    assert world.state.terraform.keys().isdisjoint(DESTROYED)
+
+
+def test_an_upgrade_may_change_something_else(world: World) -> None:
+    cluster = "nebius_mk8s_v1_cluster.arena"
+    world.old_cluster()
+    world.drift = [{}, {cluster: "updated"}]
+
+    result = world.create()
+
+    assert result.exit_code == 0, result.output
+    assert f"update {cluster}" in world.timeline
+
+
+def test_a_cluster_with_nothing_to_move_applies_a_node_group_change(
+    world: World,
+) -> None:
+    world.old_cluster()
+    first = world.create()
+    assert first.exit_code == 0, first.output
+    world.drift = [{SYSTEM_NODES: "updated"}]
+
+    result = world.create()
+
+    assert result.exit_code == 0, result.output
+    assert f"update {SYSTEM_NODES}" in world.timeline
+
+
+@pytest.mark.parametrize("pinned", ["1.2.0", None], ids=["pinned", "a-new-folder"])
+def test_an_upgrade_may_give_a_serving_cluster_its_edge_node(
+    world: World, pinned: str | None
+) -> None:
+    world.role = "both"
+    world.old_cluster(pinned)
+    del world.state.terraform[EDGE_NODES]
+
+    result = world.create()
+
+    assert result.exit_code == 0, result.output
+    assert EDGE_NODES in world.state.terraform
+    assert world.state.terraform.keys().isdisjoint(DESTROYED)
+
+
+@pytest.mark.parametrize(
+    ("pinned", "spec_version"),
+    [(None, None), (None, "1.5.0"), ("1.5.0", None)],
+    ids=["a-new-folder", "the-spec-names-it", "killed-after-pinning"],
+)
+def test_without_an_older_pin_the_guard_still_holds_an_upgrade(
+    world: World, pinned: str | None, spec_version: str | None
+) -> None:
+    world.old_cluster(pinned)
+    world.raw_spec["module_version"] = spec_version
+    give_an_edge_node(world)
+    before = world.cloud()
+
+    results = [world.create(), world.create()]
+
+    for result in results:
+        assert_names_the_way_past(result, [f"{EDGE_NODES} (deleted)"])
+    assert world.cloud() == before
+    assert world.live_work_asked == 0
+
+
+def test_without_a_pin_the_guard_names_no_release_the_cluster_keeps(
+    world: World,
+) -> None:
+    world.old_cluster(None)
+    give_an_edge_node(world)
+
+    result = world.create()
+
+    assert_names_the_way_past(result, [f"{EDGE_NODES} (deleted)"])
+    output = " ".join(result.output.split())
+    assert "keeps module" not in output
+    assert "None" not in output
+    pin = world.pin()
+    assert pin is not None
+    assert pin.version == "1.5.0"
+
+
+def test_without_a_pin_the_last_plan_is_checked_too(world: World) -> None:
+    world.old_cluster(None)
+    world.drift = [{}, {"nebius_storage_v1_bucket.arena_data": "deleted"}]
+
+    result = world.create()
+
+    assert_names_the_way_past(result, ["nebius_storage_v1_bucket.arena_data (deleted)"])
+    assert_nothing_destroyed(world)
+
+
+def give_an_edge_node(world: World) -> None:
+    """Give the training cluster the edge node a module before 1.4.0 made."""
+    world.state.terraform[EDGE_NODES] = "edge-made"
+
+
+def test_an_old_training_clusters_edge_node_stops_the_upgrade_and_names_the_flag(
+    world: World,
+) -> None:
+    world.old_cluster("1.3.0")
+    give_an_edge_node(world)
+    before = world.cloud()
+
+    result = world.create()
+
+    assert result.exit_code != 0
+    output = " ".join(result.output.split())
+    assert f"{EDGE_NODES} (deleted)" in output
+    assert "--module-version 1.5.0" in output
+    assert world.cloud() == before
+
+
+def test_with_the_flag_the_edge_node_goes_after_the_hand_over(world: World) -> None:
+    world.old_cluster("1.3.0")
+    give_an_edge_node(world)
+
+    result = world.create("--module-version", "1.5.0")
+
+    assert result.exit_code == 0, result.output
+    assert EDGE_NODES not in world.state.terraform
+    steps = world.steps()
+    assert steps[steps.index(HAND_OVER[0]) :] == [*HAND_OVER, *LAST]

@@ -38,11 +38,14 @@ from agilerl.byoc.provisioning.module_catalog import (
     module_file_names,
     selected_module_version,
 )
+from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform_modules import (
     __path__ as terraform_modules_path,
 )
 
+from .nebius_world import World
 from .terraform_values import Module, Section, evaluate, statements
+from .test_provisioned_cluster_spec import NEBIUS_SPEC
 
 MODULES = Path(terraform_modules_path[0])
 
@@ -95,6 +98,59 @@ def publish_aws(root: Path, private: Ed25519PrivateKey) -> None:
     index_path = root / "modules" / "aws" / "index.json"
     index_path.write_bytes(index_bytes)
     index_path.with_name("index.json.sig").write_bytes(sign(private, index_bytes))
+
+
+def publish_release(
+    root: Path, private: Ed25519PrivateKey, provider: str, version: str
+) -> None:
+    """Publish the bundled *provider* module as signed release *version*, the only one."""
+    source = MODULES / provider
+    manifest = load_manifest(source / "manifest.json")
+    release = root / "modules" / provider / version
+    release.mkdir(parents=True)
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        for name in manifest.files:
+            tar.add(source / name, arcname=name)
+    (release / "module.tar.gz").write_bytes(archive.getvalue())
+    index = {
+        "provider": provider,
+        "releases": [
+            {
+                "version": version,
+                "orchestration": manifest.orchestration,
+                "digest": manifest.digest,
+                "yanked": False,
+            }
+        ],
+    }
+    body = json.loads((source / "manifest.json").read_text()) | {"version": version}
+    for path, content in (
+        (release / "manifest.json", body),
+        (release.parent / "index.json", index),
+    ):
+        payload = json.dumps(content).encode()
+        path.write_bytes(payload)
+        path.with_name(f"{path.name}.sig").write_bytes(sign(private, payload))
+
+
+def catalogue(world: World, version: str) -> tuple[str, ...]:
+    """Publish the Nebius module as *version* and return the flags that name the catalogue."""
+    private = Ed25519PrivateKey.generate()
+    root = world.root / "catalogue"
+    publish_release(root, private, "nebius", version)
+    public_key = world.root / "catalogue.pem"
+    public_key.write_bytes(
+        private.public_key().public_bytes(
+            Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    return (
+        "--module-catalog-url",
+        root.as_uri(),
+        "--module-catalog-public-key",
+        str(public_key),
+    )
 
 
 @pytest.mark.parametrize("provider", ["aws", "nebius", "gcp", "azure"])
@@ -261,6 +317,104 @@ def test_a_spec_pin_that_disagrees_with_an_old_pin_still_stops() -> None:
 
     with pytest.raises(click.ClickException, match="Pass --module-version"):
         selected_module_version(pin, "1.1.0", None, FLOOR)
+
+
+def nebius_tf_text() -> str:
+    """Return every ``.tf`` file of the bundled Nebius module concatenated."""
+    return "\n".join(
+        path.read_text() for path in sorted((MODULES / "nebius").glob("*.tf"))
+    )
+
+
+def nebius_plan(role: str = "both", **variables: object) -> Module:
+    """Return the bundled Nebius module planned for Arena's own cluster spec."""
+    spec = ClusterSpec.from_dict({**NEBIUS_SPEC, "role": role})
+    values = {"cluster_name": spec.name, **spec.terraform_values(), **variables}
+    return Module(nebius_tf_text(), values)
+
+
+NEBIUS_WORKER = {
+    "name": "gpu",
+    "min_node_count": 0,
+    "max_node_count": 1,
+    "platform": "gpu-h200-sxm",
+    "preset": "8gpu-128vcpu-1600gb",
+    "gpu_drivers_preset": "cuda12",
+}
+
+
+def test_every_nebius_node_can_only_view_the_cluster_project() -> None:
+    plan = nebius_plan(workers=[NEBIUS_WORKER])
+    node_groups = plan.resources("nebius_mk8s_v1_node_group")
+    (account,) = {
+        group["template"]["service_account_id"] for group in node_groups.values()
+    }
+
+    assert node_groups.keys() == {
+        "nebius_mk8s_v1_node_group.arena",
+        "nebius_mk8s_v1_node_group.edge[0]",
+        'nebius_mk8s_v1_node_group.worker["gpu"]',
+    }
+    assert account == "nebius_iam_v1_service_account.arena[0].id"
+    groups = [
+        membership["parent_id"]
+        for membership in plan.resources("nebius_iam_v1_group_membership").values()
+        if membership["member_id"] == account
+    ]
+    assert groups == ["nebius_iam_v1_group.nodes[0].id"]
+    nodes = plan.resources("nebius_iam_v1_group")["nebius_iam_v1_group.nodes[0]"]
+    assert (nodes["name"], nodes["parent_id"]) == (
+        f"{NEBIUS_SPEC['name']}-nodes",
+        NEBIUS_SPEC["nebius"]["tenant_id"],
+    )
+    assert [
+        (permit["role"], permit["resource_id"])
+        for permit in plan.resources("nebius_iam_v1_access_permit").values()
+        if permit["parent_id"] in groups
+    ] == [("viewer", "nebius_iam_v2_project.arena[0].id")]
+
+
+@pytest.mark.parametrize("group", ["arena", "edge", "worker"])
+def test_nebius_nodes_wait_for_the_permit_they_pull_images_with(group: str) -> None:
+    waited_for = nebius_plan().waits_for(f"nebius_mk8s_v1_node_group.{group}")
+
+    assert {
+        "nebius_iam_v1_access_permit.nodes",
+        "nebius_iam_v1_group_membership.nodes",
+    } <= waited_for
+
+
+def test_nebius_nodes_with_a_supplied_account_get_no_group_from_arena() -> None:
+    plan = nebius_plan(service_account_id="serviceaccount-e00x")
+
+    assert [
+        address
+        for kind in ("group", "group_membership", "access_permit", "service_account")
+        for address in plan.resources(f"nebius_iam_v1_{kind}")
+        if re.search(r"\.(nodes|arena)\b", address)
+    ] == []
+
+
+def test_the_nebius_module_never_names_the_tenant_admins() -> None:
+    assert re.findall(r"\badmins?\b", nebius_tf_text()) == []
+
+
+def test_the_nebius_module_makes_and_outputs_no_private_key() -> None:
+    plan = nebius_plan()
+
+    assert plan.resources("tls_private_key") == {}
+    assert plan.resources("nebius_iam_v1_auth_public_key") == {}
+    assert "private_key" not in nebius_tf_text()
+    assert "service_account_id" in plan.outputs
+    assert "service_account_public_key_id" not in plan.outputs
+
+
+def test_the_nebius_release_without_tenant_admin_is_1_5_0_of_the_same_contract() -> (
+    None
+):
+    manifest = load_manifest(MODULES / "nebius" / "manifest.json")
+
+    assert (manifest.version, manifest.orchestration) == ("1.5.0", "nebius.v1")
 
 
 AZURE_REQUIRED_VARIABLES = frozenset(

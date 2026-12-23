@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.resources import as_file, files
 from pathlib import Path
@@ -28,6 +29,8 @@ from agilerl.byoc.provisioning.spec import ClusterSpec
 
 MISSING_STATE_MARKER = "no state file was found"
 PLAN_FILE = "arena.tfplan"
+NEBIUS_NODE_GROUP = "nebius_mk8s_v1_node_group."
+NODES_REPLACED = "changed: its nodes may be replaced one at a time"
 MODULES_PACKAGE = "agilerl.byoc.provisioning.terraform_modules"
 # The `module.NAME.` or `module.NAME[KEY].` steps before a child module's resource.
 CHILD_MODULE_PREFIX = re.compile(r"^(module\.[^.\[]+(\[[^\]]*\])?\.)+")
@@ -128,14 +131,14 @@ class ClusterOutputs:
     inference_domain: str | None = None
     inference_hostname_template: str | None = None
     inference_tls_secret_name: str | None = None
-    service_account_key: str | None = None
-    service_account_profile: str | None = None
     catalog_access_key_id: str | None = None
     catalog_secret_access_key: str | None = None
     catalog_group_id: str | None = None
     # The job network of a cluster whose jobs run on per-job VMs, as Arena's
     # install route takes it under the provider's name.
     job_network: dict[str, object] | None = None
+    # Whether this run made the key a customer cluster's provisioner signs in with.
+    new_provisioner_key: bool = False
 
 
 def checked_job_network(
@@ -171,7 +174,7 @@ class TerraformRunner:
     def __init__(
         self,
         terraform: str = "terraform",
-        run: object = subprocess.run,
+        run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         extra_env: dict[str, str] | None = None,
         module_version: str | None = None,
         catalog: ModuleCatalog | None = None,
@@ -277,13 +280,15 @@ class TerraformRunner:
             raise TerraformApplyError(exc.message) from exc
 
     def planned_deletions(self, work_dir: Path) -> dict[str, str]:
-        """The resources the saved plan deletes or replaces.
+        """The resources the saved plan deletes or replaces, and Nebius node groups it updates.
 
         A replacement deletes the old object, whether it is created again
-        before or after.
+        before or after. Nebius applies a node group's update by replacing its
+        nodes, unless only its size changes. This doesn't tell the two apart.
 
         :param work_dir: Terraform working directory holding the plan.
-        :return: ``"deleted"`` or ``"replaced"``, by resource address.
+        :return: ``"deleted"``, ``"replaced"`` or :data:`NODES_REPLACED`, by
+            resource address.
         """
         result = self._run(work_dir, "show", "-json", PLAN_FILE, capture_output=True)
         try:
@@ -291,14 +296,15 @@ class TerraformRunner:
         except json.JSONDecodeError as exc:
             msg = "Terraform returned an invalid JSON plan."
             raise click.ClickException(msg) from exc
-        return {
-            change["address"]: (
-                "replaced" if "create" in change["change"]["actions"] else "deleted"
-            )
-            # Terraform leaves the key out of a plan that changes no resource.
-            for change in plan.get("resource_changes", [])
-            if "delete" in change["change"]["actions"]
-        }
+        found = {}
+        # Terraform leaves the key out of a plan that changes no resource.
+        for change in plan.get("resource_changes", []):
+            address, actions = change["address"], change["change"]["actions"]
+            if "delete" in actions:
+                found[address] = "replaced" if "create" in actions else "deleted"
+            elif "update" in actions and address.startswith(NEBIUS_NODE_GROUP):
+                found[address] = NODES_REPLACED
+        return found
 
     def apply_targets(self, work_dir: Path, targets: tuple[str, ...]) -> None:
         """Create the given Terraform target resources."""

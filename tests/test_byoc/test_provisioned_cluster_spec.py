@@ -13,6 +13,7 @@ import copy
 import re
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -37,7 +38,7 @@ ARENA = {
     "gateway": {"enable": False, "name": "arena", "ingress_class_name": None},
 }
 
-NEBIUS_SPEC = {
+NEBIUS_SPEC: dict[str, Any] = {
     "provider": "nebius",
     "name": "acme-gpu-0a1b2c3d",
     "terraform_state": {"bucket": "acme-gpu-0a1b2c3d-tfstate", "create_bucket": True},
@@ -66,7 +67,7 @@ NEBIUS_SPEC = {
     },
 }
 
-AWS_SPEC = {
+AWS_SPEC: dict[str, Any] = {
     "provider": "aws",
     "name": "acme-0a1b2c3d",
     "terraform_state": {"bucket": "acme-0a1b2c3d-tfstate", "create_bucket": True},
@@ -97,7 +98,7 @@ AWS_SPEC = {
 }
 
 
-GCP_SPEC = {
+GCP_SPEC: dict[str, Any] = {
     "provider": "gcp",
     "name": "acme-0a1b2c3d",
     "terraform_state": {"bucket": "acme-0a1b2c3d-tfstate", "create_bucket": True},

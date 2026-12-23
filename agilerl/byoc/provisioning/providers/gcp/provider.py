@@ -26,6 +26,7 @@ from agilerl.byoc.provisioning.providers.base import (
     DestroyDeferred,
     DestroyExclusions,
     EnsureGateway,
+    HandOver,
     InstallCni,
     refuse_destroy_while_job_vms,
 )
@@ -86,6 +87,8 @@ class GcpProvider:
     display_name = "GCP"
     terraform_module = "gcp"
     edge_module_version = "2.4.0"
+    minimum_module_version = None
+    expected_deletions: frozenset[str] = frozenset()
     cluster_address = GKE_CLUSTER_RESOURCE
     provisioned_addresses = (GKE_CLUSTER_RESOURCE, GKE_SYSTEM_NODE_POOL_RESOURCE)
 
@@ -188,6 +191,14 @@ class GcpProvider:
     def install_cni(self, query: InstallCni) -> None:
         """GKE runs its own CNI (Dataplane V2)."""
 
+    def has_old_access(self, _query: HandOver) -> bool:
+        """No GCP module release moves access."""
+        return False
+
+    def hand_over(self, query: HandOver) -> bool:
+        """No GCP module release moves access."""
+        return False
+
     def cni_behind(self, cilium: Mapping[str, Any] | None) -> bool:
         """GKE runs and upgrades its own CNI (Dataplane V2)."""
         return False
@@ -208,6 +219,9 @@ class GcpProvider:
             endpoint=storage.endpoint,
         )
         return outputs
+
+    def finish_create(self, _spec: ClusterSpec, _outputs: ClusterOutputs) -> None:
+        """GCP has nothing to check."""
 
     def ensure_gateway(self, query: EnsureGateway) -> list[dict[str, str]] | None:
         """The agent host has no Gateway: job VMs serve through the tunnel."""

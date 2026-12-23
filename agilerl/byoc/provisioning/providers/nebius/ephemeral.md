@@ -16,15 +16,23 @@ Create one set per hunt region. The cluster spec's `nebius.region` is one. If re
 
 One access permit per project. It covers every tunnel created in that project later. Do not create a permit per tunnel, and do not delete the permit when a job ends.
 
-The provisioner service account also needs `admin` on each `{name_prefix}-{region}` project, so it can create the head VM with `arena-tunnel-agent` attached. Reuse `arena-byoc-provisioner` when it already exists in the CLI parent project or a default project. Otherwise create it in the cluster project (`nebius.project_id`, the project named after the cluster). Then create this once per tenant, plus one permit per region project:
+The provisioner service account also needs `admin` on each `{name_prefix}-{region}` project, so it can create the head VM with `arena-tunnel-agent` attached, and `viewer` on the tenant, so it can list projects, quotas and capacity. Each customer cluster has its own account and group, so no cluster's provisioner can reach another's job VMs. `{cluster}` is the cluster's cloud name:
 
 | Resource | Name | Parent |
 | --- | --- | --- |
-| IAM group | `arena-byoc-provisioners` | tenant |
-| Group membership | the provisioner service account is a member | that group |
-| Access permit | role `admin`, resource id is the `{name_prefix}-{region}` project id | that group |
+| Service account | `arena-byoc-provisioner` | the cluster project (`nebius.project_id`, or the project named after the cluster) |
+| IAM group | `{cluster}-provisioner` | tenant |
+| Group membership | that service account is the only member | that group |
+| Access permit | role `viewer`, resource id is the tenant id | that group |
+| Access permit | role `admin`, resource id is the `{name_prefix}-{region}` project id, one per region project | that group |
 
-Scope `admin` to the region projects. Do not add the provisioner to the tenant `admins` group. It stays in the tenant `editors` group for everything else.
+Scope `admin` to the region projects. Do not add the provisioner to the tenant `admins` group. It has `viewer` on the tenant for everything else.
+
+The provisioner signs in with an authorized key of that account. The CLI makes it with `nebius iam auth-public-key generate` and writes it to the Secret `arena-byoc-provisioner-nebius` in namespace `arena`. The key is never in Terraform state. A re-run keeps it while the Secret names this account, Nebius lists the key as active and the Secret's `config.yaml` is the profile the CLI writes; otherwise it makes a new one. If the account has keys but isn't in `{cluster}-provisioner`, another cluster may be using it, so the command stops and changes nothing about it. In a project the customer supplied, it checks this before it builds anything. There, `arena clusters destroy` leaves such an account alone and names it. Otherwise it deletes the keys, the account and then the group, and a project Arena made goes with them.
+
+Every `arena clusters create` ends by checking that access from the running provisioner, once the operator is connected. It restarts the provisioner when the check still fails after two minutes, or when the account has another active key the pod may be using, and then checks again. Once the check passes, it deletes every key on the account except the one in the Secret. If it fails, or someone else's run changed the Secret's key meanwhile, the command exits non-zero and the keys stay. The check can't see the `admin` permits, because the `viewer` one is enough for what it reads. So the CLI makes the `admin` permits first.
+
+A hosted cluster's provisioner uses the tenant's shared group `arena-byoc-provisioners` instead. Customer clusters made before module 1.5.0 used it too, and leave it when `arena clusters create` runs again.
 
 This project is not the managed-Kubernetes project (`nebius.project_id`, Terraform `var.cluster_name`) and not the storage project. Leave both of those, and the experiment bucket, as they are.
 
@@ -46,7 +54,7 @@ Listing works. Creating these does not, and IAM returns `PermissionDenied`:
 - IAM groups. `iam group create` in the project is denied.
 - Group memberships. `iam group-membership create` on the group is denied. The list command is `iam group-membership list-members`, and the JSON key is `memberships` (not `items`). The member id is `spec.member_id`.
 - Access permits. `iam access-permit create` on the group is denied. `iam access-permit list --parent-id <group>` works. The JSON key is `items`. An empty list is `{}` with that key omitted. The provisioner only checks that the project permit exists. If it is missing, the job fails with `tunnel agent group … has no applicationtunnel.agent access permit on project …`.
-- VMs with a service account attached. Without project `admin`, creating the head VM with `arena-tunnel-agent` returns Compute `PermissionDenied` with an empty resource id. Tenant `editor` is not enough. The `arena-byoc-provisioners` permit above fixes this.
+- VMs with a service account attached. Without project `admin`, creating the head VM with `arena-tunnel-agent` returns Compute `PermissionDenied` with an empty resource id. Tenant `editor` is not enough. The `admin` permit above fixes this.
 
 The same account can list those resources, create the network and subnet, create tunnels, and create VMs that have no service account. Subnet CIDR comes back on `status.ipv4_private_cidrs`. Tunnels reject `--name` (`name is not supported: tunnel is an unnamed resource`); identify them by the `byoc-job` label.
 

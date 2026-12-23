@@ -5,17 +5,35 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import re
 import subprocess
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import click
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from agilerl.byoc.provisioning.kubectl import (
     AGENT_NAMESPACE,
     KubectlRun,
     apply_manifests,
+    credential_error_detail,
     ensure_namespace,
     kubeconfig_env,
+    kubectl,
     require_kubectl,
+)
+from agilerl.byoc.provisioning.providers.base import ProvisionerNotRunningError
+from agilerl.byoc.provisioning.providers.nebius.spec import (
+    NEBIUS_PROFILE_NAME,
+    provisioner_profile,
 )
 from agilerl.byoc.provisioning.providers.nebius.terraform import (
     NebiusRun,
@@ -27,18 +45,38 @@ from agilerl.byoc.provisioning.providers.nebius.terraform import (
     _resource_name,
     _run_nebius,
     _run_nebius_json,
+    _section_text,
     delete_nebius_project,
     find_tenant_project_id,
+    nebius_project_exists,
 )
 from agilerl.byoc.provisioning.spec import ClusterSpec
-from agilerl.byoc.provisioning.terraform import ClusterOutputs
 
 # The Secret the provisioner reads its service account key from, as Arena's
 # install values name it.
 NEBIUS_CREDENTIALS_SECRET = "arena-byoc-provisioner-nebius"
+PROVISIONER_DEPLOYMENT = "arena-byoc-agent-provisioner"
+PROVISIONER_CONTAINER = "provisioner"
+# The old pod gets 300 seconds to stop before the new one starts.
+ROLLOUT_TIMEOUT = "10m"
+# Nebius doesn't say how fast a new key or permit takes effect.
+ACCESS_CHECK_SECONDS = 120.0
+ACCESS_CHECK_PAUSE_SECONDS = 5.0
+# The provisioner's first check, as its failure names it.
+SIGN_IN = "sign in"
+# How Nebius says it doesn't accept a key: it is deleted, deactivated or brand new,
+# or the private key is wrong. InvalidArgument, the code of both, covers other errors.
+KEY_REFUSED = re.compile(
+    r"\bcode = Unauthenticated\b"
+    r"|Public Key not exists|\bJwtKeyNotExists\b"
+    r"|Invalid signature|\bIncorrectJwt\b"
+)
+# The gRPC status the Nebius CLI prints when it fails.
+NEBIUS_STATUS_CODE = re.compile(r"\bcode = (\w+)")
 TUNNEL_GROUP = "arena-tunnel-agents"
 TUNNEL_SERVICE_ACCOUNT = "arena-tunnel-agent"
 TUNNEL_ROLE = "applicationtunnel.agent"
+# Shared by the hosted clusters of a tenant. A customer cluster has its own.
 PROVISIONERS_GROUP = "arena-byoc-provisioners"
 PROVISIONER_SERVICE_ACCOUNT = "arena-byoc-provisioner"
 PROVISIONER_ROLE = "admin"
@@ -53,6 +91,9 @@ def ensure_ephemeral_regions(
     spec: ClusterSpec, run: NebiusRun = subprocess.run
 ) -> None:
     """Ensure a ``{name_prefix}-{region}`` project for every region this tenant uses.
+
+    A hosted cluster's provisioner also joins the tenant's shared group. A
+    customer cluster's gets its access from :func:`ensure_provisioner_identity`.
 
     :param spec: Cluster spec. No-op unless ``values.placement`` is ephemeral.
     :param run: Subprocess runner for the Nebius CLI.
@@ -85,6 +126,13 @@ def ensure_ephemeral_regions(
         )
         raise click.ClickException(msg)
     click.echo(f"Ensuring ephemeral Nebius projects for {', '.join(regions)}.")
+    project_ids = []
+    for region in regions:
+        project_id = _ensure_region_project(name_prefix, cloud.tenant_id, region, run)
+        _ensure_tunnel_agent(project_id, run)
+        project_ids.append(project_id)
+    if spec.values.customer_job_vms:
+        return
     provisioner_id = _provisioner_service_account(spec, default_project_ids, run)
     provisioners_group_id = _ensure_named(
         ["iam", "group"],
@@ -93,46 +141,661 @@ def ensure_ephemeral_regions(
         run,
     )
     _ensure_membership(provisioners_group_id, provisioner_id, run)
-    for region in regions:
-        project_id = _ensure_region_project(name_prefix, cloud.tenant_id, region, run)
-        _ensure_tunnel_agent(project_id, run)
+    for project_id in project_ids:
         _ensure_permit(provisioners_group_id, PROVISIONER_ROLE, project_id, run)
 
 
-def ensure_provisioner_credentials(
-    outputs: ClusterOutputs, run: KubectlRun = subprocess.run
-) -> None:
-    """Write the Terraform service account's key to the Secret the provisioner mounts.
+@dataclass(frozen=True)
+class ProvisionerAccess:
+    """The provisioner's own service account, and what it must reach in Nebius."""
 
-    :param outputs: The cluster's Terraform outputs.
-    :param run: Subprocess runner for kubectl.
-    :raises click.ClickException: When Terraform output no key.
+    account_id: str
+    project_id: str
+    tenant_id: str
+    region_project_ids: list[str]
+
+
+@dataclass(frozen=True)
+class MissingAccess:
+    """The first thing the provisioner's running pod can't do in Nebius."""
+
+    what: str
+    # Nebius itself refused the pod's key, or says it's another account's.
+    key_refused: bool = False
+
+
+@dataclass(frozen=True)
+class InstalledProvisioner:
+    """The provisioner in the customer's cluster: its Secret, Deployment and pod."""
+
+    env: dict[str, str]
+    run: KubectlRun
+
+    def secret(self) -> dict[str, str] | None:
+        """The base64 values of its Nebius Secret, or ``None`` when there is none."""
+        result = kubectl(
+            [
+                "get",
+                "secret",
+                NEBIUS_CREDENTIALS_SECRET,
+                "--namespace",
+                AGENT_NAMESPACE,
+                "--ignore-not-found",
+                "--output",
+                "json",
+            ],
+            self.env,
+            self.run,
+            check=False,
+        )
+        if result.returncode != 0:
+            reason = credential_error_detail(result.stderr)
+            msg = f"Could not read the Secret {NEBIUS_CREDENTIALS_SECRET}{reason}."
+            raise click.ClickException(msg)
+        if not result.stdout.strip():
+            return None
+        return json.loads(result.stdout).get("data", {})
+
+    def write_secret(self, data: dict[str, str]) -> None:
+        """Write *data*, base64 values, to its Nebius Secret."""
+        metadata = {"name": NEBIUS_CREDENTIALS_SECRET, "namespace": AGENT_NAMESPACE}
+        secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": metadata,
+            "type": "Opaque",
+            "data": data,
+        }
+        apply_manifests([secret], env=self.env, run=self.run, server_side=True)
+
+    def installed(self) -> bool:
+        """Whether the operator has made its Deployment."""
+        found = self._kubectl(
+            "get",
+            "deployment",
+            PROVISIONER_DEPLOYMENT,
+            "--ignore-not-found",
+            "--output",
+            "name",
+        )
+        return bool(found.stdout.strip())
+
+    def restart(self) -> None:
+        """Restart it, so it reads the Secret again, and wait for the new pod."""
+        self._kubectl("rollout", "restart", f"deployment/{PROVISIONER_DEPLOYMENT}")
+        self._wait_to_run("rollout", "status")
+
+    def wait_until_available(self) -> None:
+        """Wait for its pod. A rollout that failed earlier doesn't count against it."""
+        self._wait_to_run("wait", "--for=condition=Available")
+
+    def _wait_to_run(self, *wait: str) -> None:
+        """Wait with this ``kubectl`` command until its Deployment runs."""
+        deployment = f"deployment/{PROVISIONER_DEPLOYMENT}"
+        try:
+            self._kubectl(*wait, deployment, f"--timeout={ROLLOUT_TIMEOUT}")
+        except click.ClickException as exc:
+            msg = (
+                f"The cluster's provisioner ({deployment}) isn't running. {exc.message}"
+            )
+            raise ProvisionerNotRunningError(msg) from exc
+
+    def missing_access(self, access: ProvisionerAccess) -> MissingAccess | None:
+        """The first thing its running pod can't do in Nebius, or ``None``."""
+        tenant = ["--parent-id", access.tenant_id]
+        reads = [
+            (SIGN_IN, ["iam", "whoami"]),
+            ("list the tenant's projects", ["iam", "v2", "project", "list", *tenant]),
+            ("read quotas", ["quotas", "quota-allowance", "list", *tenant]),
+            ("read capacity", ["capacity", "resource-advice", "list", *tenant]),
+        ]
+        reads += [
+            (
+                f"list the VMs in {project_id}",
+                ["compute", "instance", "list", "--parent-id", project_id],
+            )
+            for project_id in access.region_project_ids
+        ]
+        for what, read in reads:
+            nebius = ["nebius", "--profile", NEBIUS_PROFILE_NAME, *read]
+            args = [
+                "exec",
+                f"deployment/{PROVISIONER_DEPLOYMENT}",
+                "--namespace",
+                AGENT_NAMESPACE,
+                "--container",
+                PROVISIONER_CONTAINER,
+                "--",
+                *nebius,
+                "--format",
+                "json",
+            ]
+            result = kubectl(args, self.env, self.run, check=False)
+            if result.returncode != 0:
+                code = NEBIUS_STATUS_CODE.search(result.stderr)
+                reason = (
+                    f" ({code[1]})" if code else credential_error_detail(result.stderr)
+                )
+                return MissingAccess(
+                    f"{what}{reason}",
+                    key_refused=what == SIGN_IN
+                    and KEY_REFUSED.search(result.stderr) is not None,
+                )
+            if what == SIGN_IN and f'"{access.account_id}"' not in result.stdout:
+                return MissingAccess(
+                    f"{SIGN_IN} as {access.account_id}", key_refused=True
+                )
+        return None
+
+    def wait_for_access(self, access: ProvisionerAccess) -> MissingAccess | None:
+        """Give its running pod ``ACCESS_CHECK_SECONDS`` to do all it needs in Nebius.
+
+        :return: The first thing it still can't do, or ``None``.
+        """
+        deadline = time.monotonic() + ACCESS_CHECK_SECONDS
+        while (missing := self.missing_access(access)) is not None:
+            if time.monotonic() >= deadline:
+                return missing
+            time.sleep(ACCESS_CHECK_PAUSE_SECONDS)
+        return None
+
+    def restart_and_check(self, access: ProvisionerAccess, kept: bool = False) -> None:
+        """Restart it on its Secret's key.
+
+        :param kept: An earlier run made the key, so only a new one can fix it.
+        :raises click.ClickException: When the new pod can't do all it needs.
+        """
+        click.echo(
+            "Restarting the cluster's provisioner with its own Nebius key. This "
+            "can take several minutes."
+        )
+        self.restart()
+        missing = self.wait_for_access(access)
+        if missing is not None:
+            msg = f"The restarted provisioner can't {missing.what} in Nebius."
+            if kept and missing.key_refused:
+                msg += (
+                    f" Delete the Secret {NEBIUS_CREDENTIALS_SECRET} in namespace "
+                    f"{AGENT_NAMESPACE} and run create again to make a new key."
+                )
+            raise click.ClickException(msg)
+
+    def _kubectl(self, *args: str) -> subprocess.CompletedProcess[str]:
+        """Run ``kubectl`` in its namespace, raising on failure."""
+        return kubectl([*args, "--namespace", AGENT_NAMESPACE], self.env, self.run)
+
+
+def ensure_provisioner_identity(
+    spec: ClusterSpec,
+    kubeconfig_path: Path,
+    old_access_goes_next: bool = False,
+    run: NebiusRun = subprocess.run,
+) -> bool:
+    """Give a customer cluster's provisioner its own Nebius account, permits and key.
+
+    The account lives in the cluster's project and belongs to this cluster
+    alone. Its key goes from the Nebius CLI to the Secret the provisioner
+    mounts, never to Terraform. Safe to run again.
+    :func:`check_provisioner_identity` then proves the running provisioner uses it.
+
+    :param spec: Cluster spec.
+    :param kubeconfig_path: The cluster's kubeconfig.
+    :param old_access_goes_next: Terraform then removes the provisioner's old
+        access, so an installed one must prove the new access first. If it
+        can't, its old Secret goes back when that may still work.
+    :param run: Subprocess runner for the Nebius CLI and kubectl.
+    :return: Whether it made a new key.
+    :raises click.ClickException: When any step fails.
     """
-    if outputs.service_account_key is None or outputs.service_account_profile is None:
-        msg = "Terraform output no service account key for the provisioner."
-        raise click.ClickException(msg)
+    provisioner = _installed_provisioner(kubeconfig_path, run)
+    access = _provisioner_access(spec, run)
+    refuse_another_clusters_account(spec, access.project_id, run)
+    with _naming_leftover_keys(access, provisioner, run):
+        group_id = _ensure_named(
+            ["iam", "group"], _own_group(spec), access.tenant_id, run
+        )
+        _ensure_membership(group_id, access.account_id, run)
+        for region_project_id in access.region_project_ids:
+            _ensure_permit(group_id, PROVISIONER_ROLE, region_project_id, run)
+        # Last: the check from the pod sees this permit, not the admin ones.
+        _ensure_permit(group_id, "viewer", access.tenant_id, run)
+        old = provisioner.secret()
+        restart = old_access_goes_next and provisioner.installed()
+        new_key = not _is_current(old, access, run)
+        if new_key:
+            _replace_key(access, provisioner, old, restart, run)
+        elif restart:
+            _prove_key(access, provisioner, kept=True, run=run)
+        _leave_shared_group(access, run)
+    return new_key
+
+
+def check_provisioner_identity(
+    spec: ClusterSpec,
+    kubeconfig_path: Path,
+    new_key: bool,
+    run: NebiusRun = subprocess.run,
+) -> None:
+    """Prove the running provisioner uses its Secret's key, then delete its other keys.
+
+    :param spec: Cluster spec.
+    :param kubeconfig_path: The cluster's kubeconfig.
+    :param new_key: This run made the Secret's key.
+    :param run: Subprocess runner for the Nebius CLI and kubectl.
+    :raises click.ClickException: When it isn't running, or can't do all it needs.
+    """
+    provisioner = _installed_provisioner(kubeconfig_path, run)
+    if not provisioner.installed():
+        return
+    access = _provisioner_access(spec, run)
+    with _naming_leftover_keys(access, provisioner, run):
+        current = _secret_key_id(provisioner.secret(), access.account_id)
+        keys = {_resource_id(key) for key in _account_keys(access.account_id, run)}
+        _prove_key(access, provisioner, kept=not new_key, run=run)
+        if _secret_key_id(provisioner.secret(), access.account_id) != current:
+            msg = (
+                "Someone else changed the provisioner's Nebius key during this run. "
+                "Run create again once their run has ended."
+            )
+            raise click.ClickException(msg)
+        for key_id in sorted(keys - {current}):
+            _delete_key(key_id, run)
+
+
+def _own_group(spec: ClusterSpec) -> str:
+    """Return the name of the tenant group only this cluster's provisioner is in."""
+    return f"{spec.name}-provisioner"
+
+
+def _installed_provisioner(
+    kubeconfig_path: Path, run: NebiusRun
+) -> InstalledProvisioner:
+    """The provisioner in the cluster *kubeconfig_path* names."""
     require_kubectl()
-    env = kubeconfig_env(outputs.kubeconfig_path)
-    ensure_namespace(AGENT_NAMESPACE, env=env, run=run)
-    apply_manifests(
-        [
+    return InstalledProvisioner(kubeconfig_env(kubeconfig_path), run)
+
+
+def _provisioner_access(spec: ClusterSpec, run: NebiusRun) -> ProvisionerAccess:
+    """The provisioner's account, made when missing, and what it must reach."""
+    project_id = _cluster_project_id(spec, run)
+    return ProvisionerAccess(
+        account_id=_ensure_named(
+            ["iam", "service-account"], PROVISIONER_SERVICE_ACCOUNT, project_id, run
+        ),
+        project_id=project_id,
+        tenant_id=spec.nebius_cloud().tenant_id,
+        region_project_ids=cluster_region_project_ids(spec, run),
+    )
+
+
+def refuse_another_clusters_account(
+    spec: ClusterSpec, project_id: str, run: NebiusRun = subprocess.run
+) -> None:
+    """Stop when the project's provisioner account may be another cluster's.
+
+    It only reads, so ``create`` can ask before it builds anything.
+
+    :param spec: Cluster spec.
+    :param project_id: The cluster's project.
+    :param run: Subprocess runner for the Nebius CLI.
+    :raises click.ClickException: Naming the account, and what to do about it.
+    """
+    account = _find_named_resource(
+        ["iam", "service-account"], PROVISIONER_SERVICE_ACCOUNT, project_id, run=run
+    )
+    if account is None:
+        return
+    account_id = _resource_id(account)
+    if _may_be_another_clusters(account_id, _own_group_id(spec, run), run):
+        group = _own_group(spec)
+        msg = (
+            f"The service account {PROVISIONER_SERVICE_ACCOUNT} ({account_id}) in "
+            f"project {project_id} already has keys but isn't in the group {group}, "
+            "so another cluster may be using it. If only this cluster uses it, add "
+            "it to that group, making the group in your tenant if it's missing, and "
+            "run create again. Otherwise use a different project for this cluster."
+        )
+        raise click.ClickException(msg)
+
+
+def _may_be_another_clusters(
+    account_id: str, group_id: str | None, run: NebiusRun
+) -> bool:
+    """Whether an account has keys but isn't in this cluster's group, if there is one.
+
+    This CLI joins the group before it makes a key.
+    """
+    if (
+        group_id is not None
+        and _find_membership_id(group_id, account_id, run=run) is not None
+    ):
+        return False
+    return bool(_account_keys(account_id, run))
+
+
+def _own_group_id(spec: ClusterSpec, run: NebiusRun) -> str | None:
+    """Return the id of this cluster's own group, or ``None`` when it has none."""
+    group = _find_named_resource(
+        ["iam", "group"], _own_group(spec), spec.nebius_cloud().tenant_id, run=run
+    )
+    return None if group is None else _resource_id(group)
+
+
+def _leave_shared_group(access: ProvisionerAccess, run: NebiusRun) -> None:
+    """Take this cluster's permits and account out of the tenant's shared group."""
+    shared = _find_named_resource(
+        ["iam", "group"], PROVISIONERS_GROUP, access.tenant_id, run=run
+    )
+    if shared is not None:
+        _revoke_project_permits(_resource_id(shared), access.region_project_ids, run)
+        _delete_membership(_resource_id(shared), access.account_id, run)
+
+
+@contextmanager
+def _naming_leftover_keys(
+    access: ProvisionerAccess, provisioner: InstalledProvisioner, run: NebiusRun
+) -> Iterator[None]:
+    """On a failure, name the account's active keys that aren't in the Secret."""
+    try:
+        yield
+    except BaseException:
+        try:
+            leftover = _leftover_keys(access, provisioner, run)
+        except click.ClickException:
+            # The run's own error says why it stopped.
+            leftover = set()
+        for key_id in sorted(leftover):
+            click.echo(
+                f"Nebius key {key_id} is still active but isn't in the cluster's "
+                "Secret. The next successful run deletes it.",
+                err=True,
+            )
+        raise
+
+
+def _leftover_keys(
+    access: ProvisionerAccess, provisioner: InstalledProvisioner, run: NebiusRun
+) -> set[str]:
+    """The ids of the account's active keys that aren't in the Secret."""
+    active = _active_keys(access.account_id, run)
+    return active - {_secret_key_id(provisioner.secret(), access.account_id)}
+
+
+def _prove_key(
+    access: ProvisionerAccess,
+    provisioner: InstalledProvisioner,
+    kept: bool,
+    run: NebiusRun,
+) -> None:
+    """Prove the running provisioner uses its Secret's key, restarting it if needed.
+
+    A run killed before its restart leaves the pod on the key it started with.
+
+    :param kept: An earlier run made the key.
+    """
+    click.echo("Checking that the cluster's provisioner can use its Nebius key.")
+    provisioner.wait_until_available()
+    if (
+        _leftover_keys(access, provisioner, run)
+        or provisioner.wait_for_access(access) is not None
+    ):
+        provisioner.restart_and_check(access, kept=kept)
+
+
+def _is_current(
+    data: Mapping[str, str] | None, access: ProvisionerAccess, run: NebiusRun
+) -> bool:
+    """Whether a Secret holds an active key of the account and this CLI's profile.
+
+    A running pod keeps its own copy of the profile, so its check can't tell.
+    """
+    profile = _encoded(provisioner_profile(access.project_id))
+    return (
+        data is not None
+        and data.get("config.yaml") == profile
+        and _secret_key_id(data, access.account_id)
+        in _active_keys(access.account_id, run)
+    )
+
+
+def _replace_key(
+    access: ProvisionerAccess,
+    provisioner: InstalledProvisioner,
+    old: dict[str, str] | None,
+    restart: bool,
+    run: NebiusRun,
+) -> None:
+    """Write a new key to the provisioner's Secret, or put its *old* Secret back.
+
+    :param restart: Restart the provisioner on the new key and check its access.
+    """
+    ensure_namespace(AGENT_NAMESPACE, env=provisioner.env, run=run)
+    credentials = _generate_key(access.account_id, run)
+    key_id = json.loads(credentials)["subject-credentials"]["kid"]
+    restarted = False
+    try:
+        provisioner.write_secret(
             {
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "metadata": {
-                    "name": NEBIUS_CREDENTIALS_SECRET,
-                    "namespace": AGENT_NAMESPACE,
-                },
-                "type": "Opaque",
-                "stringData": {
-                    "credentials.json": outputs.service_account_key,
-                    "config.yaml": outputs.service_account_profile,
-                },
+                "credentials.json": _encoded(credentials),
+                "config.yaml": _encoded(provisioner_profile(access.project_id)),
             }
+        )
+        if restart:
+            restarted = True
+            provisioner.restart_and_check(access)
+    except BaseException:
+        _put_old_secret_back(access, provisioner, old, key_id, restarted, run)
+        raise
+
+
+def _put_old_secret_back(
+    access: ProvisionerAccess,
+    provisioner: InstalledProvisioner,
+    old: dict[str, str] | None,
+    key_id: str,
+    restarted: bool,
+    run: NebiusRun,
+) -> None:
+    """Return the provisioner to its *old* Secret, then delete the new key.
+
+    A new Secret stays, with its key, when the old one can't work. If the
+    provisioner may not be running on the old Secret, both keys stay. A failure
+    here leaves the run's own error to explain why it stopped; an interrupt
+    goes on.
+    """
+    if old is not None and _may_sign_in(old, run):
+        try:
+            if provisioner.secret() != old:
+                provisioner.write_secret(old)
+            if restarted:
+                provisioner.restart()
+        except click.ClickException as exc:
+            _echo_old_key_unconfirmed(exc.message)
+            return
+        except KeyboardInterrupt:
+            _echo_old_key_unconfirmed("interrupted")
+            raise
+        if restarted:
+            click.echo(
+                "The provisioner's old Secret was put back, and the provisioner "
+                "restarted.",
+                err=True,
+            )
+    try:
+        # A failed write may still have landed.
+        if _secret_key_id(provisioner.secret(), access.account_id) != key_id:
+            _delete_key(key_id, run)
+    except click.ClickException as exc:
+        click.echo(exc.message, err=True)
+
+
+def _echo_old_key_unconfirmed(reason: str) -> None:
+    """Say the provisioner may not be back on its old key."""
+    click.echo(
+        "Couldn't confirm that the provisioner is back on its old Nebius key "
+        f"({reason}), so its old and new keys both stay.",
+        err=True,
+    )
+
+
+def _may_sign_in(data: Mapping[str, str], run: NebiusRun) -> bool:
+    """Whether a Secret's key may still work: yes when Nebius doesn't answer."""
+    key = _secret_key(data)
+    if key is None or "config.yaml" not in data:
+        return False
+    account_id, key_id = key
+    try:
+        return key_id in _active_keys(account_id, run)
+    except click.ClickException:
+        return True
+
+
+def _generate_key(account_id: str, run: NebiusRun) -> str:
+    """Make an authorized key and return its credentials file, leaving no copy on disk."""
+    # Only this user can open the folder.
+    with TemporaryDirectory(prefix="arena-nebius-key-") as folder:
+        output = Path(folder) / "credentials.json"
+        result = _run_nebius(
+            [
+                "iam",
+                "auth-public-key",
+                "generate",
+                "--service-account-id",
+                account_id,
+                "--output-format",
+                "service-account-json",
+                "--output",
+                str(output),
+            ],
+            run=run,
+            check=False,
+        )
+        if result.returncode != 0:
+            msg = (
+                "nebius iam auth-public-key generate failed for the provisioner's "
+                f"account {account_id}. {result.stderr.strip()}"
+            )
+            raise click.ClickException(msg)
+        return output.read_text(encoding="utf-8")
+
+
+def _account_keys(account_id: str, run: NebiusRun) -> list[dict[str, object]]:
+    """Return a service account's authorized keys, whatever their state."""
+    return _nebius_list_items(
+        [
+            "iam",
+            "auth-public-key",
+            "list-by-account",
+            "--account-service-account-id",
+            account_id,
         ],
-        env=env,
         run=run,
-        server_side=True,
+    )
+
+
+def _active_keys(account_id: str, run: NebiusRun) -> set[str]:
+    """Return the ids of a service account's keys that Nebius lists as active."""
+    return {
+        _resource_id(key)
+        for key in _account_keys(account_id, run)
+        if _section_text(key, "status", "state") == "ACTIVE"
+    }
+
+
+def _delete_key(key_id: str, run: NebiusRun) -> None:
+    """Delete one authorized key."""
+    _delete_nebius_resource(["iam", "auth-public-key", "delete", "--id", key_id], run)
+
+
+def _secret_key(data: Mapping[str, str]) -> tuple[str, str] | None:
+    """Return the account a Secret signs in as and its key's id, or ``None``."""
+    try:
+        credentials = json.loads(base64.b64decode(data["credentials.json"]))
+        key = credentials["subject-credentials"]
+        iss, sub, kid, private_key = (
+            key["iss"],
+            key["sub"],
+            key["kid"],
+            key["private-key"],
+        )
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (iss, sub, kid, private_key)
+        ):
+            return None
+        if iss != sub:
+            return None
+        load_pem_private_key(private_key.encode(), password=None)
+    except (KeyError, TypeError, ValueError, UnsupportedAlgorithm):
+        # Someone edited it by hand: it signs nobody in.
+        return None
+    return (sub, kid)
+
+
+def _secret_key_id(data: Mapping[str, str] | None, account_id: str) -> str | None:
+    """Return the id of the key a Secret signs *account_id* in with, or ``None``."""
+    key = _secret_key(data or {})
+    return key[1] if key is not None and key[0] == account_id else None
+
+
+def _encoded(text: str) -> str:
+    """Return *text* as a Secret's ``data`` holds it."""
+    return base64.b64encode(text.encode()).decode()
+
+
+def delete_provisioner_identity(
+    spec: ClusterSpec, project_goes_next: bool, run: NebiusRun = subprocess.run
+) -> None:
+    """Delete a customer cluster's provisioner account, its keys and its group.
+
+    The group goes last: it marks the account as this cluster's for a run that
+    finishes an interrupted one.
+
+    :param spec: Cluster spec.
+    :param project_goes_next: Arena made the project and deletes it next, so the
+        account in it is this cluster's. In one the customer supplied, an
+        account another cluster may be using stays.
+    :param run: Subprocess runner for the Nebius CLI.
+    """
+    cloud = spec.nebius_cloud()
+    group_id = _own_group_id(spec, run)
+    project_id = cloud.project_id or find_tenant_project_id(
+        cloud.tenant_id, spec.name, run=run
+    )
+    if project_id is not None and nebius_project_exists(project_id, run=run):
+        account = _find_named_resource(
+            ["iam", "service-account"], PROVISIONER_SERVICE_ACCOUNT, project_id, run=run
+        )
+        if account is not None:
+            account_id = _resource_id(account)
+            if not project_goes_next and _may_be_another_clusters(
+                account_id, group_id, run
+            ):
+                click.echo(
+                    f"Kept the service account {PROVISIONER_SERVICE_ACCOUNT} "
+                    f"({account_id}) in project {project_id}. It has keys but isn't "
+                    "in this cluster's group, so another cluster may be using it."
+                )
+            else:
+                _delete_provisioner_account(cloud.tenant_id, account_id, run)
+    if group_id is not None:
+        _delete_group(group_id, run)
+
+
+def _delete_provisioner_account(
+    tenant_id: str, account_id: str, run: NebiusRun
+) -> None:
+    """Delete a provisioner account and its keys."""
+    # A cluster never moved off the tenant's shared group is still in it.
+    shared = _find_named_resource(
+        ["iam", "group"], PROVISIONERS_GROUP, tenant_id, run=run
+    )
+    if shared is not None:
+        _delete_membership(_resource_id(shared), account_id, run)
+    for key in _account_keys(account_id, run):
+        _delete_key(_resource_id(key), run)
+    _delete_nebius_resource(
+        ["iam", "service-account", "delete", "--id", account_id], run
     )
 
 
@@ -184,7 +847,7 @@ def delete_ephemeral_regions(
 ) -> list[str]:
     """Delete this cluster's region projects, leaving the shared provisioners group while another cluster has one.
 
-    :param spec: Cluster spec. The provisioner service account is kept.
+    :param spec: Cluster spec.
     :param run: Subprocess runner for the Nebius CLI.
     :return: The region projects Nebius keeps (see :func:`delete_nebius_project`).
     """
@@ -262,6 +925,15 @@ def _revoke_project_permits(
         _delete_nebius_resource(
             ["iam", "access-permit", "delete", "--id", _resource_id(item)],
             run,
+        )
+
+
+def _delete_membership(group_id: str, member_id: str, run: NebiusRun) -> None:
+    """Take *member_id* out of *group_id* when it is in it."""
+    membership_id = _find_membership_id(group_id, member_id, run=run)
+    if membership_id is not None:
+        _delete_nebius_resource(
+            ["iam", "group-membership", "delete", "--id", membership_id], run
         )
 
 

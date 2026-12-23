@@ -54,7 +54,17 @@ from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import TerraformRunner
 
+from .nebius_world import ACCOUNT as PROVISIONER
+from .nebius_world import (
+    CLUSTER_ID,
+    SHARED_GROUP,
+    TENANT,
+    Fault,
+    World,
+)
 from .test_aws_install_policy import ACCOUNT, PROVISIONER_ARN, allows, iam_actions
+from .test_module_catalog import catalogue
+from .test_nebius_ephemeral import leftover_key
 from .test_provisioned_cluster_spec import AWS_SPEC, GCP_SPEC, NEBIUS_SPEC
 
 NEBIUS = ClusterSpec.from_dict(NEBIUS_SPEC)
@@ -251,8 +261,14 @@ def test_aws_destroy_opens_the_state_only_while_its_bucket_exists(
 
 
 @pytest.fixture
-def nebius_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
-    """The Nebius deletes ``finish_destroy`` makes, in order."""
+def nebius_calls(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[str, str]]:
+    """The Nebius deletes ``finish_destroy`` makes, in order.
+
+    Anything else it looks up in Nebius, *world* answers: nothing is there.
+    """
+    assert world.region_projects() == set()
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(nebius_provider, "nebius_project_exists", lambda _id: True)
     for name in (
@@ -378,6 +394,261 @@ def test_nebius_destroy_with_the_storage_again_finds_nothing_left(
     )
 
     assert nebius_calls == [("delete_ephemeral_regions", NEBIUS.name)]
+
+
+# The provisioner's own identity.
+
+OWN_GROUP = f"{NEBIUS.name}-provisioner"
+OTHER = "acme-other-4e5f6a7b"
+
+
+def another_cluster(world: World) -> tuple[str, set[tuple[str, str]]]:
+    """Make a second cluster in the tenant.
+
+    :return: Its provisioner's account, and its group's permits.
+    """
+    spec, outputs = world.applied_cluster(OTHER, "byoc-other")
+    get_provider("nebius").post_apply(spec, outputs)
+    account = world.id_of("service-account", outputs.project_id or "", PROVISIONER)
+    permits = world.permits(f"{OTHER}-provisioner")
+    assert permits
+    return account, permits
+
+
+@pytest.mark.parametrize("supplied", [False, True], ids=["arenas", "customers"])
+def test_nebius_destroy_deletes_the_provisioners_account_key_and_group(
+    world: World, supplied: bool
+) -> None:
+    project = world.supply_project() if supplied else None
+    world.old_cluster()
+    created = world.create()
+    assert created.exit_code == 0, created.output
+    account = world.account
+    (key,) = world.keys(account)
+    assert world.groups_of(account) == {OWN_GROUP}
+
+    result = world.arena("destroy", CLUSTER_ID)
+
+    assert result.exit_code == 0, result.output
+    assert world.find("group", TENANT, OWN_GROUP) == []
+    assert world.state.resources.keys().isdisjoint({account, key})
+    assert (project in world.state.resources) is supplied
+
+
+def test_nebius_destroy_leaves_another_clusters_provisioner_alone(
+    world: World,
+) -> None:
+    world.supply_project()
+    world.old_cluster()
+    created = world.create()
+    assert created.exit_code == 0, created.output
+    account, permits = another_cluster(world)
+    shared = world.permits(SHARED_GROUP)
+    sharing = world.id_of(
+        "service-account", world.project("default-project-eu-west1"), PROVISIONER
+    )
+
+    result = world.arena("destroy", CLUSTER_ID)
+
+    assert result.exit_code == 0, result.output
+    assert world.groups_of(account) == {f"{OTHER}-provisioner"}
+    assert world.permits(f"{OTHER}-provisioner") == permits
+    assert len(world.keys(account)) == 1
+    assert world.groups_of(sharing) == {SHARED_GROUP}
+    assert world.permits(SHARED_GROUP) == shared
+
+
+def cluster_whose_account_another_took(world: World) -> None:
+    """Have another cluster take the project's account while create builds this one."""
+    project = world.supply_project()
+    account = world.add("service-account", project, PROVISIONER)
+
+    def another_cluster_takes_it() -> None:
+        group = world.add("group", TENANT, f"{OTHER}-provisioner")
+        world.add("group-membership", group, member_id=account)
+        world.signing_key(account, project)
+
+    world.meanwhile = [("terraform apply", another_cluster_takes_it)]
+    assert world.create().exit_code != 0
+    assert world.groups_of(account) == {f"{OTHER}-provisioner"}
+    assert "nebius_mk8s_v1_cluster.arena" in world.state.terraform
+
+
+def old_cluster_beside_another_clusters_keys(
+    world: World, state: str = "ACTIVE"
+) -> None:
+    """Make an old cluster whose project's account, in the shared group, has a key."""
+    project = world.supply_project()
+    world.old_cluster(None)
+    key, _ = world.signing_key(world.account, project)
+    world.state.resources[key].status["state"] = state
+    assert world.groups_of(world.account) == {SHARED_GROUP}
+
+
+def old_cluster_beside_an_inactive_key(world: World) -> None:
+    old_cluster_beside_another_clusters_keys(world, "INACTIVE")
+
+
+@pytest.mark.parametrize(
+    "prepare",
+    [
+        cluster_whose_account_another_took,
+        old_cluster_beside_another_clusters_keys,
+        old_cluster_beside_an_inactive_key,
+    ],
+)
+def test_nebius_destroy_leaves_somebody_elses_account_alone_and_names_it(
+    world: World, prepare: Callable[[World], None]
+) -> None:
+    prepare(world)
+    account = world.account
+    keys, groups = world.keys(account), world.groups_of(account)
+    if not world.find("group", TENANT, OWN_GROUP):
+        group = world.add("group", TENANT, OWN_GROUP)
+        world.add("access-permit", group, role="viewer", resource_id=TENANT)
+
+    result = world.arena("destroy", CLUSTER_ID)
+
+    assert result.exit_code == 0, result.output
+    assert PROVISIONER in result.output
+    assert account in world.state.resources
+    assert world.keys(account) == keys
+    assert world.groups_of(account) == groups
+    assert "nebius_mk8s_v1_cluster.arena" not in world.state.terraform
+    assert world.region_projects() == set()
+    assert world.find("group", TENANT, OWN_GROUP) == []
+
+
+def test_nebius_destroy_keeps_no_account_in_a_project_arena_made(
+    world: World,
+) -> None:
+    world.old_cluster(None)
+    project, account = world.cluster_project, world.account
+    key, _ = world.signing_key(account, project)
+
+    result = world.arena("destroy", CLUSTER_ID)
+
+    assert result.exit_code == 0, result.output
+    assert world.state.resources.keys().isdisjoint({project, account, key})
+    assert PROVISIONER not in result.output, "it isn't kept"
+
+
+def test_nebius_destroy_deletes_an_older_clusters_account_which_has_no_keys(
+    world: World,
+) -> None:
+    world.supply_project()
+    world.old_cluster()
+    account = world.account
+    assert world.keys(account) == []
+    (membership,) = [
+        each.id
+        for each in world.find("group-membership")
+        if each.spec["member_id"] == account
+    ]
+    assert world.groups_of(account) == {SHARED_GROUP}
+
+    result = world.arena("destroy", CLUSTER_ID, *catalogue(world, "1.4.1"))
+
+    assert result.exit_code == 0, result.output
+    assert account not in world.state.resources
+    # Its group membership isn't left for Nebius to clear up.
+    left = f"nebius iam group-membership delete --id {membership}"
+    assert [each for each in world.commands if each.startswith(left)]
+
+
+@pytest.mark.parametrize("after", [False, True], ids=["refused", "answer-lost"])
+@pytest.mark.parametrize(
+    "step", ["first-key", "second-key", "account", "permit", "group"]
+)
+def test_a_nebius_destroy_that_stops_part_way_is_finished_by_the_next_one(
+    world: World, step: str, after: bool
+) -> None:
+    world.supply_project()
+    world.old_cluster()
+    created = world.create()
+    assert created.exit_code == 0, created.output
+    leftover_key(world)
+    account = world.account
+    keys = world.keys(account)
+    group = world.id_of("group", TENANT, OWN_GROUP)
+    (viewer,) = [
+        permit.id
+        for permit in world.find("access-permit", group)
+        if permit.spec["role"] == "viewer"
+    ]
+    deleted = {
+        "first-key": rf"auth-public-key delete .*({'|'.join(keys)})\b",
+        "second-key": rf"auth-public-key delete .*({'|'.join(keys)})\b",
+        "account": rf"service-account delete .*{account}\b",
+        "permit": rf"access-permit delete .*{viewer}\b",
+        "group": rf"iam group delete .*{group}\b",
+    }
+    unavailable = "Error: rpc error: code = Unavailable"
+    fault = Fault(deleted[step], unavailable, after=after, skip=step == "second-key")
+    world.faults = [fault]
+
+    stopped = world.arena("destroy", CLUSTER_ID)
+
+    assert fault.times == 0, "the command ran"
+    assert stopped.exit_code != 0
+    if account in world.state.resources:
+        assert OWN_GROUP in world.groups_of(account), "still known as this cluster's"
+
+    result = world.arena("destroy", CLUSTER_ID)
+
+    assert result.exit_code == 0, result.output
+    assert world.state.resources.keys().isdisjoint({account, *keys, group, viewer})
+
+
+@pytest.mark.parametrize("gone", ["account", "project"])
+def test_nebius_destroy_deletes_the_group_when_its_account_is_already_gone(
+    world: World, gone: str
+) -> None:
+    project = world.supply_project()
+    world.old_cluster()
+    created = world.create()
+    assert created.exit_code == 0, created.output
+    world.watching = False
+    world.remove(world.account if gone == "account" else project)
+
+    result = world.arena("destroy", CLUSTER_ID)
+
+    assert result.exit_code == 0, result.output
+    assert world.find("group", TENANT, OWN_GROUP) == []
+
+
+def test_nebius_destroy_leaves_a_hosted_clusters_provisioner_alone(
+    world: World,
+) -> None:
+    project = world.supply_project()
+    world.raw_spec["values"]["byoc_scope"] = "platform"
+    world.old_cluster()
+    account = world.account
+    group = world.add("group", TENANT, OWN_GROUP)
+    world.add("group-membership", group, member_id=account)
+    world.add("access-permit", group, role="viewer", resource_id=TENANT)
+    key, _ = world.signing_key(account, project)
+
+    result = world.arena("destroy", CLUSTER_ID, *catalogue(world, "1.4.1"))
+
+    assert result.exit_code == 0, result.output
+    assert "nebius_mk8s_v1_cluster.arena" not in world.state.terraform
+    assert world.keys(account) == [key]
+    assert OWN_GROUP in world.groups_of(account)
+    assert world.permits(OWN_GROUP) == {("viewer", TENANT)}
+
+
+@pytest.mark.parametrize("version", ["1.2.0", "1.4.1"])
+def test_nebius_destroy_takes_a_release_create_refuses(
+    world: World, version: str
+) -> None:
+    world.old_cluster(version)
+
+    result = world.arena("destroy", CLUSTER_ID, *catalogue(world, version))
+
+    assert result.exit_code == 0, result.output
+    assert "nebius_mk8s_v1_cluster.arena" not in world.state.terraform
+    assert world.region_projects() == set()
 
 
 NEBIUS_STORAGE = nebius_provider.NEBIUS_OBJECT_STORAGE_RESOURCES

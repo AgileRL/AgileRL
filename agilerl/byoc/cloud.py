@@ -9,13 +9,15 @@ cluster in the signed-in cloud account with Terraform, installs the cluster
 operator with a fresh enrollment token, and waits for the cluster to connect.
 Run again on a connected cluster, it leaves the operator alone, upgrades a
 module release that makes no edge node, and installs or upgrades the edge.
+Either way it ends with the provider's check of the running cluster.
 The spec and the Terraform state stay on disk for ``status``. ``destroy``
 reads the spec from Arena by id and the state from the cluster's state bucket.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,6 +41,7 @@ from agilerl.byoc.operator import (
 from agilerl.byoc.preflight import CheckStatus, kubernetes_version_check
 from agilerl.byoc.provisioning.kubectl import kubeconfig_env
 from agilerl.byoc.provisioning.module_catalog import (
+    CatalogUnavailable,
     ModuleFloor,
     open_module_catalog,
     read_module_pin,
@@ -49,6 +52,7 @@ from agilerl.byoc.provisioning.providers.aws.access import (
     require_cluster_cleanup_access,
 )
 from agilerl.byoc.provisioning.providers.aws.provisioner import require_caller_account
+from agilerl.byoc.provisioning.providers.base import ProvisionerNotRunningError
 from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import (
@@ -69,6 +73,7 @@ from agilerl.exceptions import (
 # Terraform outputs ``status`` never prints.
 SENSITIVE_OUTPUTS = frozenset(
     {
+        # Of a Nebius cluster on a module before 1.5.0.
         "service_account_private_key",
         "storage_secret_access_key",
         "catalog_secret_access_key",
@@ -170,6 +175,23 @@ class ProvisionedClusterApi:
             # The operator hasn't sent a health report yet.
             return None
         return health.get("cilium")
+
+    def work_is_live(self) -> bool:
+        """Whether training runs, evaluations or deployments are live on the cluster.
+
+        :return: Arena's answer; suspended and idle deployments don't count.
+        :raises click.ClickException: When Arena's reply doesn't say.
+        """
+        live = self.client.request("GET", f"{self.path}/operator-upgrade").get(
+            "liveWork"
+        )
+        if not isinstance(live, bool):
+            msg = (
+                "Arena didn't say whether work is live on this cluster, so nothing "
+                "was changed. Upgrade the Arena CLI and run the command again."
+            )
+            raise click.ClickException(msg)
+        return live
 
     def spec(self) -> ClusterSpec:
         """The cluster spec Arena stored when the cluster was registered.
@@ -327,6 +349,29 @@ def with_quota_regions(
     return replace(api.spec(), role=spec.role)
 
 
+@contextmanager
+def naming_the_repair(cluster_id: str) -> Iterator[None]:
+    """Add the commands that repair the cluster when Terraform or its provisioner fails.
+
+    :param cluster_id: The cluster's id.
+    """
+    try:
+        yield
+    except TerraformApplyError as exc:
+        msg = (
+            f"{exc.message} The cluster may be partly built and is billing in your "
+            f"cloud. Fix the cause and run 'arena clusters create {cluster_id}' to "
+            f"finish it, or 'arena clusters destroy {cluster_id}' to remove it."
+        )
+        raise click.ClickException(msg) from exc
+    except ProvisionerNotRunningError as exc:
+        msg = (
+            f"{exc.message} Run 'arena clusters reconnect {cluster_id}', then "
+            f"'arena clusters create {cluster_id}'."
+        )
+        raise click.ClickException(msg) from exc
+
+
 def run_cluster_create(
     client: ArenaClient,
     cluster_id: str,
@@ -353,7 +398,7 @@ def run_cluster_create(
     out = cluster_dir(spec.name, output_dir)
     state_dir = out / "terraform"
     floor = edge_floor(spec)
-    version, upgraded = confirm_create(spec, state_dir, modules, floor, confirm)
+    version, upgraded = confirm_create(spec, state_dir, modules, confirm)
     spec = with_quota_regions(api, spec, cluster)
     out.mkdir(parents=True, exist_ok=True)
     spec_path = out / "cluster.yaml"
@@ -361,21 +406,16 @@ def run_cluster_create(
     click.echo(
         f"Creating {spec.provider} cluster {spec.name!r}. This takes 15 to 30 minutes."
     )
-    try:
+    with naming_the_repair(cluster_id):
         outputs = provisioner_for(version, modules).provision(
             spec,
             state_dir=state_dir,
             output_dir=out,
             create_state_bucket=spec.terraform_state.create_bucket,
             stop_on_delete=upgraded,
+            work_is_live=api.work_is_live,
+            apply_any_plan=modules.version is not None,
         )
-    except TerraformApplyError as exc:
-        msg = (
-            f"{exc.message} The cluster may be partly built and is billing in your "
-            f"cloud. Fix the cause and run 'arena clusters create {cluster_id}' to "
-            f"finish it, or 'arena clusters destroy {cluster_id}' to remove it."
-        )
-        raise click.ClickException(msg) from exc
     click.echo(f"Kubeconfig written to {outputs.kubeconfig_path}")
     cluster = api.cluster()
     edgeless = no_edge_node(spec.provider, version, floor)
@@ -410,6 +450,8 @@ def run_cluster_create(
         install_with(client, cluster_id, issued["install"], outputs.kubeconfig_path)
         cluster = wait_until_connected(client, cluster_id, wait_timeout)
         click.echo(f"Cluster {spec.name!r} is {cluster['status']}.")
+    with naming_the_repair(cluster_id):
+        get_provider(spec.provider).finish_create(spec, outputs)
     echo_storage_notice(cluster)
     click.echo(f"To delete it from your cloud: arena clusters destroy {cluster_id}")
 
@@ -494,7 +536,6 @@ def confirm_create(
     spec: ClusterSpec,
     state_dir: Path,
     modules: ModuleSource,
-    floor: ModuleFloor | None,
     confirm: bool,
 ) -> tuple[str | None, bool]:
     """Choose the module release, and ask before creating, naming any module change.
@@ -506,13 +547,21 @@ def confirm_create(
     :param spec: The cluster spec, with the cluster's role.
     :param state_dir: The Terraform state directory, beside the module pin.
     :param modules: The module release and catalog from the command line.
-    :param floor: The module floor for the cluster's edge, or ``None``.
     :param confirm: Ask first.
     :return: The module release to run, or ``None`` for the catalog's newest,
         and whether it upgrades the cluster's pin without ``--module-version``.
+    :raises click.ClickException: When the release is older than the oldest
+        ``create`` runs.
     """
     pin = read_module_pin(state_dir)
+    floor = module_floor(spec)
+    if modules.version is None:
+        # Before the choice below says that it keeps the spec's old release.
+        refuse_old_module(spec, spec.module_version)
     version = selected_module_version(pin, spec.module_version, modules.version, floor)
+    if version is None and minimum_module(spec) is not None:
+        version = newest_module(spec, modules)
+    refuse_old_module(spec, version)
     if version is None and modules.catalog_url is None:
         version = (
             floor.upgrade_to
@@ -528,13 +577,77 @@ def confirm_create(
     elif change is not None:
         click.echo(change)
     # Without --module-version a pinned cluster runs its pin (a spec pin must
-    # match it), unless the edge floor upgraded it.
+    # match it), unless the module floor upgraded it.
     upgraded = pin is not None and modules.version is None and version != pin.version
     return version, upgraded
 
 
+def minimum_module(spec: ClusterSpec) -> str | None:
+    """The oldest module release ``create`` runs on the cluster.
+
+    :param spec: The cluster spec.
+    :return: The cloud's minimum for a customer cluster, or ``None`` for any release.
+    """
+    if not spec.values.customer_job_vms:
+        return None
+    return get_provider(spec.provider).minimum_module_version
+
+
+def refuse_old_module(spec: ClusterSpec, version: str | None) -> None:
+    """Stop before running a module release older than the cluster may have.
+
+    :param spec: The cluster spec.
+    :param version: The release, or ``None`` when nothing names one.
+    :raises click.ClickException: Naming both releases.
+    """
+    minimum = minimum_module(spec)
+    if minimum is None or version is None or Version(version) >= Version(minimum):
+        return
+    msg = (
+        f"Cluster module {spec.provider} {version} gives the cluster's nodes admin "
+        f"access to your cloud account. Use {minimum} or later."
+    )
+    raise click.ClickException(msg)
+
+
+def newest_module(spec: ClusterSpec, modules: ModuleSource) -> str:
+    """The release a run that names none applies, so it can be checked first.
+
+    :param spec: The cluster spec.
+    :param modules: The module catalog.
+    :return: The catalog's newest release, or the bundled one with no catalog,
+        or one that can't be read or lists none.
+    """
+    bundled = bundled_module_version(get_provider(spec.provider).terraform_module)
+    catalog = open_module_catalog(modules.catalog_url, modules.catalog_public_key)
+    if catalog is None:
+        return bundled
+    try:
+        latest = catalog.latest(spec.provider)
+    except CatalogUnavailable as exc:
+        click.echo(f"{exc.message} Using the module this CLI ships, {bundled}.")
+        return bundled
+    return bundled if latest is None else latest.version
+
+
+def module_floor(spec: ClusterSpec) -> ModuleFloor | None:
+    """The module floor ``create`` upgrades a pinned cluster to.
+
+    :param spec: The cluster spec, with the cluster's role.
+    :return: The newer of the cloud's first release with the edge node, for a
+        cluster that serves, and its :func:`minimum_module`, or ``None`` when
+        neither applies.
+    """
+    edge = edge_floor(spec)
+    minimum = minimum_module(spec)
+    if minimum is None or (edge is not None and not edge.allows(minimum)):
+        return edge
+    provider = get_provider(spec.provider)
+    return ModuleFloor(minimum, bundled_module_version(provider.terraform_module))
+
+
 def edge_floor(spec: ClusterSpec) -> ModuleFloor | None:
-    """The module floor ``create`` holds the cluster to so it gets the edge node.
+    """The cluster's first module release with the edge node.
 
     :param spec: The cluster spec, with the cluster's role.
     :return: The cloud's first release with the edge node and the release this

@@ -12,6 +12,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import click
@@ -29,21 +30,22 @@ from agilerl.byoc.provisioning.providers.base import (
     DestroyDeferred,
     DestroyExclusions,
     EnsureGateway,
+    HandOver,
     InstallCni,
     refuse_destroy_while_job_vms,
 )
 from agilerl.byoc.provisioning.providers.nebius.ephemeral import (
+    check_provisioner_identity,
     delete_ephemeral_regions,
+    delete_provisioner_identity,
     ensure_ephemeral_regions,
-    ensure_provisioner_credentials,
+    ensure_provisioner_identity,
     job_instances,
+    refuse_another_clusters_account,
 )
 from agilerl.byoc.provisioning.providers.nebius.kubeconfig import (
     build_nebius_kubeconfig_argv,
     resolve_kubeconfig_executable,
-)
-from agilerl.byoc.provisioning.providers.nebius.spec import (
-    service_account_credentials,
 )
 from agilerl.byoc.provisioning.providers.nebius.terraform import (
     TerraformStateCredentials,
@@ -113,21 +115,27 @@ NEBIUS_OBJECT_STORAGE_RESOURCES = (
     "nebius_iam_v1_service_account.storage",
 )
 
+# Modules before 1.5.0 made the account the nodes run as a tenant admin, and
+# gave the provisioner a key of it from Terraform state.
+NEBIUS_NODES_ADMIN_RESOURCE = "nebius_iam_v1_group_membership.arena_admin[0]"
+NEBIUS_NODES_ADMIN_RESOURCES = frozenset(
+    {
+        NEBIUS_NODES_ADMIN_RESOURCE,
+        "nebius_iam_v1_auth_public_key.arena[0]",
+        "tls_private_key.arena[0]",
+    }
+)
+# What the nodes pull images with instead.
+NEBIUS_NODES_VIEWER_RESOURCES = (
+    "nebius_iam_v1_group.nodes[0]",
+    "nebius_iam_v1_group_membership.nodes[0]",
+    "nebius_iam_v1_access_permit.nodes[0]",
+)
+
 
 def nebius_service_account_id() -> str:
     """Return the Terraform provider service-account ID, or empty if unset."""
     return os.environ.get("SA_ID", "").strip()
-
-
-def resolve_nebius_service_account_id(spec: ClusterSpec) -> ClusterSpec:
-    """Fill ``nebius.service_account_id`` from ``SA_ID`` when the spec omits it."""
-    cloud = spec.nebius_cloud()
-    if cloud.service_account_id:
-        return spec
-    sa_id = nebius_service_account_id()
-    if not sa_id:
-        return spec
-    return replace(spec, nebius=replace(cloud, service_account_id=sa_id))
 
 
 def write_nebius_provider_config(work_dir: Path) -> None:
@@ -147,9 +155,10 @@ def validate_nebius_spec(spec: ClusterSpec) -> None:
         spec.nebius_cloud().service_account_id or nebius_service_account_id()
     ):
         msg = (
-            "Per-job VMs run as the service account and key Terraform makes for "
-            "the cluster. Unset SA_ID and nebius.service_account_id, sign in with "
-            "the Nebius CLI, and run again."
+            "Arena makes the service accounts this cluster's nodes and provisioner "
+            "use. Unset SA_ID and nebius.service_account_id, sign in with the Nebius "
+            "CLI, and run again. To give the nodes more access, add a permit to the "
+            f"group `{spec.name}-nodes`."
         )
         raise click.ClickException(msg)
     if nebius_service_account_id():
@@ -369,6 +378,9 @@ class NebiusProvider:
     display_name = "Nebius"
     terraform_module = "nebius"
     edge_module_version = "1.3.0"
+    # The first release whose nodes aren't tenant admins.
+    minimum_module_version = "1.5.0"
+    expected_deletions = NEBIUS_NODES_ADMIN_RESOURCES
     cluster_address = NEBIUS_MK8S_CLUSTER_RESOURCE
     provisioned_addresses = (NEBIUS_MK8S_CLUSTER_RESOURCE,)
 
@@ -389,8 +401,11 @@ class NebiusProvider:
 
         :param require_state_bucket: When false, a missing state bucket is left alone.
         """
-        spec = resolve_nebius_service_account_id(spec)
         validate_nebius_spec(spec)
+        project_id = spec.nebius_cloud().project_id
+        # Only create prompts. Destroy must run whoever owns the account.
+        if prompt_create and spec.values.customer_job_vms and project_id is not None:
+            refuse_another_clusters_account(spec, project_id)
         work_dir = runner.prepare(
             spec, module_name=self.terraform_module, state_dir=state_dir
         )
@@ -493,9 +508,6 @@ class NebiusProvider:
             raise click.ClickException(msg)
         context = str(values["context"])
         _write_nebius_kubeconfig(cluster_id, context, kubeconfig_path, run)
-        credentials = service_account_credentials(values)
-        service_account_key = None if credentials is None else credentials[0]
-        service_account_profile = None if credentials is None else credentials[1]
         return ClusterOutputs(
             cluster_name=str(values["cluster_name"]),
             context=str(values["context"]),
@@ -508,8 +520,6 @@ class NebiusProvider:
             storage_bucket=_optional_string(values.get("storage_bucket")),
             project_id=_optional_string(values.get("project_id")),
             storage_project_id=_optional_string(values.get("storage_project_id")),
-            service_account_key=service_account_key,
-            service_account_profile=service_account_profile,
             catalog_access_key_id=_optional_string(values.get("catalog_access_key_id")),
             catalog_secret_access_key=_optional_string(
                 values.get("catalog_secret_access_key")
@@ -520,6 +530,46 @@ class NebiusProvider:
     def install_cni(self, query: InstallCni) -> None:
         """Nebius nodes join with the cluster CNI already running."""
         query.spec.nebius_cloud()
+
+    def has_old_access(self, query: HandOver) -> bool:
+        """Whether a customer cluster's nodes and provisioner are still tenant admins."""
+        # Without its cluster there is no provisioner yet: a first create stopped early.
+        return query.spec.values.customer_job_vms and {
+            NEBIUS_NODES_ADMIN_RESOURCE,
+            NEBIUS_MK8S_CLUSTER_RESOURCE,
+        } <= set(query.runner.state_list(query.work_dir))
+
+    def hand_over(self, query: HandOver) -> bool:
+        """Move a customer cluster's nodes and provisioner off tenant admin.
+
+        Terraform's state decides, whatever module release is pinned here. The
+        nodes get their viewer permit and the provisioner its own account, and
+        proves it, before the next apply removes the access both had.
+
+        :return: Whether it made the provisioner a new key.
+        :raises click.ClickException: While work is live, or when a step fails.
+        """
+        spec = query.spec
+        runner = query.runner
+        if not self.has_old_access(query):
+            return False
+        if query.work_is_live():
+            msg = (
+                "Work is live on this cluster, such as a training run, evaluation, "
+                "deployment or dataset import. This upgrade restarts the provisioner "
+                "that makes their machines. Run it again once they have ended."
+            )
+            raise click.ClickException(msg)
+        runner.apply_targets(query.work_dir, NEBIUS_NODES_VIEWER_RESOURCES)
+        cluster = runner.state_attributes(query.work_dir)[NEBIUS_MK8S_CLUSTER_RESOURCE]
+        with TemporaryDirectory() as folder:
+            kubeconfig_path = Path(folder) / "kubeconfig"
+            _write_nebius_kubeconfig(
+                cluster["id"], spec.name, kubeconfig_path, runner.run
+            )
+            return ensure_provisioner_identity(
+                spec, kubeconfig_path, old_access_goes_next=True
+            )
 
     def cni_behind(self, cilium: Mapping[str, Any] | None) -> bool:
         """Nebius runs and upgrades its managed Cilium."""
@@ -564,9 +614,18 @@ class NebiusProvider:
         if parent_refs is not None:
             outputs = replace(outputs, gateway_api_parent_refs=parent_refs)
         ensure_ephemeral_regions(spec)
-        if spec.values.customer_job_vms:
-            ensure_provisioner_credentials(outputs)
+        if spec.values.customer_job_vms and ensure_provisioner_identity(
+            spec, outputs.kubeconfig_path
+        ):
+            outputs = replace(outputs, new_provisioner_key=True)
         return outputs
+
+    def finish_create(self, spec: ClusterSpec, outputs: ClusterOutputs) -> None:
+        """Check the running provisioner's own account from its pod."""
+        if spec.values.customer_job_vms:
+            check_provisioner_identity(
+                spec, outputs.kubeconfig_path, new_key=outputs.new_provisioner_key
+            )
 
     def ensure_gateway(self, query: EnsureGateway) -> list[dict[str, str]] | None:
         """Create the Cilium Gateway when the spec enables it."""
@@ -671,7 +730,7 @@ class NebiusProvider:
         delete_storage: bool,
         state_dir: Path,
     ) -> None:
-        """Delete the projects and the jobs' region projects; with the storage, the state too.
+        """Delete the provisioner's identity, the projects and the jobs' region projects; with the storage, the state too.
 
         Without Terraform state the spec may name no project, so each is looked
         up by name; one that is gone is already deleted. A project Nebius keeps
@@ -679,6 +738,8 @@ class NebiusProvider:
         else is deleted.
         """
         cloud = spec.nebius_cloud()
+        if spec.values.customer_job_vms:
+            delete_provisioner_identity(spec, project_goes_next=delete_compute_project)
         kept: list[str | None] = []
         if delete_compute_project:
             project_id = cloud.project_id or find_tenant_project_id(

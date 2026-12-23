@@ -37,9 +37,6 @@ nebius:
     # Storage project: experiment bucket and Terraform state bucket. Destroy keeps it.
     storage_project_id: project-...
     subnet_id: vpcsubnet-...
-    # Existing Nebius service account for cluster nodes. Omit to create an
-    # "arena" account and add it to the tenant admins group.
-    # service_account_id: serviceaccount-...
     system:
         min_node_count: 2
         max_node_count: 10

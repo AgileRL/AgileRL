@@ -94,6 +94,7 @@ from agilerl.byoc.provisioning.providers.base import (
     DestroyDeferred,
     DestroyExclusions,
     EnsureGateway,
+    HandOver,
     InstallCni,
     query_concurrently,
     refuse_destroy_while_job_vms,
@@ -184,6 +185,8 @@ class AwsProvider:
     display_name = "AWS"
     terraform_module = "aws"
     edge_module_version = "2.6.0"
+    minimum_module_version = None
+    expected_deletions: frozenset[str] = frozenset()
     cluster_address = AWS_EKS_CLUSTER_RESOURCE
     # The CNI install applies only the cluster. This node group marks a finished apply.
     provisioned_addresses = (
@@ -361,6 +364,14 @@ class AwsProvider:
             wait=False,
         )
 
+    def has_old_access(self, _query: HandOver) -> bool:
+        """No AWS module release moves access."""
+        return False
+
+    def hand_over(self, query: HandOver) -> bool:
+        """No AWS module release moves access."""
+        return False
+
     def cni_behind(self, cilium: Mapping[str, Any] | None) -> bool:
         """Cilium agents older than the pinned release, or a restart run that stopped part way."""
         return cilium_behind(cilium)
@@ -457,6 +468,9 @@ class AwsProvider:
         if parent_refs is None:
             return outputs
         return replace(outputs, gateway_api_parent_refs=parent_refs)
+
+    def finish_create(self, _spec: ClusterSpec, _outputs: ClusterOutputs) -> None:
+        """AWS has nothing to check."""
 
     def ensure_gateway(self, query: EnsureGateway) -> list[dict[str, str]] | None:
         """Create the Cilium Gateway when the spec enables it."""

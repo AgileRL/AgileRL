@@ -39,15 +39,18 @@ from agilerl.byoc.provisioning.providers.aws.cilium import (
     upgrade_cilium,
 )
 from agilerl.byoc.provisioning.providers.base import refuse_destroy_while_job_vms
+from agilerl.byoc.provisioning.providers.nebius.provider import NebiusProvider
 from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import ClusterOutputs, TerraformRunner
 from agilerl.cli import main
 from agilerl.exceptions import ArenaConflictError
 
+from .nebius_world import World
 from .test_aws_cilium_agents import NEW, OLD
 from .test_aws_cilium_upgrade import FakeHelmCluster
-from .test_provisioned_cluster_spec import AWS_SPEC, NEBIUS_SPEC
+from .test_module_catalog import catalogue
+from .test_provisioned_cluster_spec import AWS_SPEC, GCP_SPEC, NEBIUS_SPEC
 
 CLUSTER = "01JF8Z5R2M3N4P5Q6R7S8T9V0W"
 UID = "6f1c2d3e-0000-4000-8000-000000000001"
@@ -138,20 +141,24 @@ NO_ITEMS = {"count": 0, "live": 0, "items": []}
 
 
 def spec_view(
-    stored: dict[str, Any] = NO_ITEMS, storage_in_use: str | None = None
+    stored: dict[str, Any] = NO_ITEMS,
+    storage_in_use: str | None = None,
+    raw_spec: dict[str, Any] = NEBIUS_SPEC,
 ) -> dict[str, Any]:
-    """Arena's provision spec view of the Nebius cluster."""
+    """Arena's provision spec view of the cluster."""
     return {
-        "provider": "nebius",
-        "spec": NEBIUS_SPEC,
+        "provider": raw_spec["provider"],
+        "spec": raw_spec,
         "storageInUse": storage_in_use,
         "storedItems": stored,
     }
 
 
-def serve_spec(arena: FakeArena) -> None:
-    """Arena answers the cluster's provision spec with the Nebius one."""
-    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view()
+def serve_spec(arena: FakeArena, raw_spec: dict[str, Any] = NEBIUS_SPEC) -> None:
+    """Arena answers the cluster's provision spec with *raw_spec*."""
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view(
+        raw_spec=raw_spec
+    )
 
 
 @pytest.fixture
@@ -1878,6 +1885,17 @@ def test_the_singular_cluster_group_is_gone() -> None:
     assert result.exit_code == 2
 
 
+def without_a_provisioner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put a kubectl on PATH that finds nothing, and a Nebius CLI that refuses to run."""
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    for name, script in {"kubectl": "", "nebius": "exit 1\n"}.items():
+        (programs / name).write_text(f"#!/bin/sh\n{script}")
+        (programs / name).chmod(0o755)
+    monkeypatch.setenv("PATH", str(programs))
+    monkeypatch.setenv("NEBIUS_CLI", str(programs / "nebius"))
+
+
 def cluster_outputs(tmp_path: Path, **extra: Any) -> ClusterOutputs:
     """What provisioning made, with the kubeconfig under *tmp_path*."""
     return ClusterOutputs(
@@ -1892,11 +1910,11 @@ def cluster_outputs(tmp_path: Path, **extra: Any) -> ClusterOutputs:
 
 
 @pytest.mark.parametrize(
-    ("role", "flags", "edgeless"),
+    ("role", "raw_spec", "flags", "edgeless"),
     [
-        ("both", (), False),
-        ("training", (), False),
-        ("both", ("--module-version", "1.2.1"), True),
+        ("both", NEBIUS_SPEC, (), False),
+        ("training", NEBIUS_SPEC, (), False),
+        ("both", AWS_SPEC, ("--module-version", "2.5.0"), True),
     ],
     ids=["both", "training", "module-without-edge-node"],
 )
@@ -1905,6 +1923,7 @@ def test_create_provisions_then_installs_with_a_fresh_token_and_waits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     role: str,
+    raw_spec: dict[str, Any],
     flags: tuple[str, ...],
     edgeless: bool,
 ) -> None:
@@ -1918,6 +1937,7 @@ def test_create_provisions_then_installs_with_a_fresh_token_and_waits(
             provisioned.append(spec)
             return outputs
 
+    without_a_provisioner(tmp_path, monkeypatch)
     installed: list[Path] = []
     monkeypatch.setattr(cloud, "provisioner_for", lambda *_: Provisioner())
     monkeypatch.setattr(cloud, "read_cluster_uid", lambda _kubeconfig: UID)
@@ -1946,7 +1966,8 @@ def test_create_provisions_then_installs_with_a_fresh_token_and_waits(
             {**CLUSTER_VIEW, "orgStorage": True, "orgStorageState": "ready"},
         ]
     )
-    serve_spec(arena)
+    monkeypatch.setattr(cloud, "with_quota_regions", lambda _api, spec, _cluster: spec)
+    serve_spec(arena, raw_spec)
     arena.routes[("GET", f"clusters/{CLUSTER}")] = lambda _body: httpx.Response(
         200, json=next(statuses)
     )
@@ -1966,12 +1987,12 @@ def test_create_provisions_then_installs_with_a_fresh_token_and_waits(
 
     assert result.exit_code == 0, result.output
     edge_note = (
-        "Cluster module nebius 1.2.1 makes no edge node (use 1.3.0 or later for the "
+        "Cluster module aws 2.5.0 makes no edge node (use 2.6.0 or later for the "
         "edge), so the edge installed with the operator has no node to run on"
     )
     assert (edge_note in result.output) is edgeless
     assert "tok.secret" not in result.output
-    assert provisioned[0].name == NEBIUS_SPEC["name"]
+    assert provisioned[0].name == raw_spec["name"]
     assert provisioned[0].role == role
     saved = ClusterSpec.from_dict(yaml.safe_load((out / "cluster.yaml").read_text()))
     assert saved.role == role
@@ -2073,18 +2094,15 @@ def test_create_waits_out_arenas_registry_login_retries(
     assert timeouts[0]["read"] == REGISTRY_LOGIN_TIMEOUT_SECONDS
 
 
-# The Nebius release this CLI bundles, at or past its first release with the
-# edge node (1.3.0).
-NEBIUS_BUNDLED = "1.4.1"
+# The Nebius release this CLI bundles, its first whose nodes are not tenant admins.
+NEBIUS_BUNDLED = "1.5.0"
 UPGRADE = f"This upgrades its cluster module from nebius 1.2.0 to {NEBIUS_BUNDLED}."
 
 
-def nebius_pin(state_dir: Path, version: str) -> None:
-    """Pin the Nebius module at *version* beside *state_dir*."""
-    write_module_pin(
-        state_dir,
-        ModulePin("arena-cluster-nebius", version, "sha256:x", "nebius.v1", ()),
-    )
+def module_pin(state_dir: Path, provider: str, version: str) -> None:
+    """Pin the *provider* module at *version* beside *state_dir*."""
+    name, contract = f"arena-cluster-{provider}", f"{provider}.v1"
+    write_module_pin(state_dir, ModulePin(name, version, "sha256:x", contract, ()))
 
 
 def create_connected(
@@ -2095,8 +2113,9 @@ def create_connected(
     role: str = "both",
     *flags: str,
     pinned: str | None = "1.2.0",
+    raw_spec: dict[str, Any] = NEBIUS_SPEC,
 ) -> tuple[Result, list[tuple[str | None, bool]]]:
-    """Run create on the connected Nebius cluster, its module pinned to *pinned*.
+    """Run create on the connected cluster of *raw_spec*, its module pinned to *pinned*.
 
     Without ``--yes`` in *flags*, a person at a terminal answers yes.
 
@@ -2105,7 +2124,7 @@ def create_connected(
     """
     out = tmp_path / "out"
     if pinned is not None:
-        nebius_pin(out / "terraform", pinned)
+        module_pin(out / "terraform", raw_spec["provider"], pinned)
     outputs = cluster_outputs(tmp_path)
     runs: list[tuple[str | None, bool]] = []
 
@@ -2119,33 +2138,26 @@ def create_connected(
             runs.append((self.version, stop_on_delete))
             return outputs
 
+    without_a_provisioner(tmp_path, monkeypatch)
     monkeypatch.setattr(
         cloud, "provisioner_for", lambda version, _modules: Provisioner(version)
     )
     monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
     monkeypatch.setattr(cloud, "install_or_upgrade_edge", install_edge)
     monkeypatch.setattr("agilerl.cli_common.is_interactive", lambda: True)
-    serve_spec(arena)
+    monkeypatch.setattr(cloud, "with_quota_regions", lambda _api, spec, _cluster: spec)
+    serve_spec(arena, raw_spec)
     arena.routes[("GET", f"clusters/{CLUSTER}")] = {**CLUSTER_VIEW, "role": role}
     result = run("create", CLUSTER, *flags, "--output-dir", str(out), stdin="y\n")
     return result, runs
 
 
-@pytest.mark.parametrize(
-    ("role", "version", "upgraded"),
-    [
-        ("both", NEBIUS_BUNDLED, True),
-        ("inference", NEBIUS_BUNDLED, True),
-        ("training", "1.2.0", False),
-    ],
-)
+@pytest.mark.parametrize("role", ["both", "inference", "training"])
 def test_create_on_a_connected_cluster_installs_a_missing_edge_and_no_operator(
     arena: FakeArena,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     role: str,
-    version: str,
-    upgraded: bool,
 ) -> None:
     edges: list[tuple[str, Path]] = []
 
@@ -2159,18 +2171,43 @@ def test_create_on_a_connected_cluster_installs_a_missing_edge_and_no_operator(
     )
 
     assert result.exit_code == 0, result.output
-    assert runs == [(version, upgraded)], "only the implicit upgrade stops on deletes"
+    assert runs == [(NEBIUS_BUNDLED, True)], "the implicit upgrade stops on deletes"
     before_terraform = result.output.split("Creating")[0]
-    assert (UPGRADE in before_terraform) is upgraded, "--yes prints the upgrade first"
-    assert edges == ([(CLUSTER, tmp_path / "kubeconfig")] if upgraded else [])
+    assert UPGRADE in before_terraform, "--yes prints the upgrade first"
+    serves = role != "training"
+    assert edges == ([(CLUSTER, tmp_path / "kubeconfig")] if serves else [])
     assert ("POST", f"clusters/{CLUSTER}/provision/install") not in arena.paths()
     assert "already connected" in result.output
 
 
-def test_the_create_question_names_the_module_upgrade(
-    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("raw_spec", [AWS_SPEC, GCP_SPEC], ids=["aws", "gcp"])
+def test_a_training_cluster_on_another_cloud_stays_on_its_pinned_release(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_spec: dict[str, Any],
 ) -> None:
-    result, runs = create_connected(arena, tmp_path, monkeypatch, lambda *_: None)
+    result, runs = create_connected(
+        arena,
+        tmp_path,
+        monkeypatch,
+        lambda *_: None,
+        "training",
+        "--yes",
+        raw_spec=raw_spec,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert runs == [("1.2.0", False)]
+    assert "module" not in result.output.split("Creating")[0]
+    assert ("GET", f"clusters/{CLUSTER}/operator-upgrade") not in arena.paths()
+
+
+@pytest.mark.parametrize("role", ["both", "training"])
+def test_the_create_question_names_the_module_upgrade(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    result, runs = create_connected(arena, tmp_path, monkeypatch, lambda *_: None, role)
 
     assert result.exit_code == 0, result.output
     assert runs == [(NEBIUS_BUNDLED, True)]
@@ -2224,13 +2261,173 @@ def test_a_module_release_without_the_edge_node_skips_the_edge(
         "both",
         "--yes",
         "--module-version",
-        "1.2.1",
+        "2.5.0",
+        raw_spec=AWS_SPEC,
     )
 
     assert result.exit_code == 0, result.output
-    assert runs == [("1.2.1", False)]
+    assert runs == [("2.5.0", False)]
     assert edges == []
-    assert "Cluster module nebius 1.2.1 makes no edge node" in result.output
+    assert "Cluster module aws 2.5.0 makes no edge node" in result.output
+
+
+def assert_release_refused(world: World, result: Result) -> None:
+    """The command names both releases and stops before Terraform."""
+    assert result.exit_code != 0
+    assert "1.4.1" in result.output
+    assert "1.5.0" in result.output
+    assert [each for each in world.commands if each.startswith("terraform")] == []
+
+
+@pytest.mark.parametrize("pinned", [None, "1.4.1"], ids=["new", "pinned"])
+def test_create_refuses_a_module_version_whose_nodes_are_tenant_admins(
+    world: World, pinned: str | None
+) -> None:
+    world.old_cluster(pinned)
+    before = world.cloud()
+
+    result = world.create("--module-version", "1.4.1")
+
+    assert_release_refused(world, result)
+    assert world.cloud() == before
+
+
+def test_create_refuses_a_spec_whose_module_makes_nodes_tenant_admins(
+    world: World,
+) -> None:
+    world.old_cluster(None)
+    world.raw_spec["module_version"] = "1.4.1"
+    before = world.cloud()
+
+    result = world.create()
+
+    assert_release_refused(world, result)
+    assert world.cloud() == before
+
+
+@pytest.mark.parametrize("flags", [(), ("--module-version", "1.4.1")])
+def test_create_refuses_a_catalogues_release_whose_nodes_are_tenant_admins(
+    world: World, flags: tuple[str, ...]
+) -> None:
+    world.old_cluster(None)
+    before = world.cloud()
+
+    result = world.create(*flags, *catalogue(world, "1.4.1"))
+
+    assert_release_refused(world, result)
+    assert world.cloud() == before
+
+
+@pytest.mark.parametrize(
+    ("pinned", "spec_version", "flags"),
+    [
+        ("1.4.1", None, ()),
+        (None, "1.4.1", ()),
+        (None, None, ("--module-version", "1.4.1")),
+    ],
+    ids=["pinned", "spec", "module-version"],
+)
+def test_create_runs_an_older_nebius_release_on_a_cluster_arena_hosts(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pinned: str | None,
+    spec_version: str | None,
+    flags: tuple[str, ...],
+) -> None:
+    hosted = {
+        **NEBIUS_SPEC,
+        "values": {"byoc_scope": "platform", "placement": "ephemeral"},
+        "module_version": spec_version,
+    }
+
+    result, runs = create_connected(
+        arena,
+        tmp_path,
+        monkeypatch,
+        lambda *_: None,
+        "both",
+        "--yes",
+        *flags,
+        pinned=pinned,
+        raw_spec=hosted,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert runs == [("1.4.1", False)]
+
+
+LIVE_WORK_REFUSAL = (
+    "Work is live on this cluster, such as a training run, evaluation, deployment or "
+    "dataset import. This upgrade restarts the provisioner that makes their machines. "
+    "Run it again once they have ended."
+)
+
+
+@pytest.mark.parametrize(
+    ("pinned", "flags"),
+    [("1.4.1", ()), ("1.4.1", ("--module-version", "1.5.0")), (None, ())],
+    ids=["upgrade", "module-version", "a-new-machine"],
+)
+def test_live_work_stops_an_upgrade_with_access_to_move_before_any_change(
+    world: World, pinned: str | None, flags: tuple[str, ...]
+) -> None:
+    world.old_cluster(pinned)
+    world.live_work = True
+    before = world.cloud()
+
+    result = world.create(*flags)
+
+    assert result.exit_code != 0
+    assert LIVE_WORK_REFUSAL in " ".join(result.output.split())
+    assert world.cloud() == before
+
+
+def unreachable() -> httpx.Response:
+    """Arena's connection drops."""
+    msg = "connection refused"
+    raise httpx.ConnectError(msg)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        lambda: httpx.Response(503, json={"error": "unavailable"}),
+        lambda: httpx.Response(200, json={"target": {}}),
+        unreachable,
+    ],
+    ids=["refused", "no-answer-in-the-reply", "unreachable"],
+)
+def test_an_upgrade_stops_when_arena_cannot_say_whether_work_is_live(
+    world: World, failure: Callable[[], httpx.Response]
+) -> None:
+    world.old_cluster()
+    world.live_work_failure = failure
+    before = world.cloud()
+
+    result = world.create()
+
+    assert world.live_work_asked == 1
+    assert result.exit_code != 0
+    assert world.cloud() == before
+    pin = world.pin()
+    assert pin is not None
+    assert pin.version == "1.4.1"
+
+
+def test_a_cluster_with_nothing_to_move_never_asks_about_live_work(
+    world: World,
+) -> None:
+    world.old_cluster()
+    first = world.create()
+    assert first.exit_code == 0, first.output
+    assert world.live_work_asked == 1
+    world.live_work = True
+
+    result = world.create()
+
+    assert result.exit_code == 0, result.output
+    assert world.live_work_asked == 1
 
 
 @pytest.mark.parametrize(
@@ -2324,7 +2521,7 @@ def create_with_terraform_failing_at(
         def adopt_resources(self, *_: object) -> None:
             ran.append("adopt")
 
-    class Provider:
+    class Provider(NebiusProvider):
         def prepare(self, spec: ClusterSpec, **_: object) -> tuple[ClusterSpec, Path]:
             return spec, tmp_path
 

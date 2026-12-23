@@ -15,6 +15,7 @@ import re
 from collections import ChainMap
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from ipaddress import IPv4Network
 from typing import Any
 
@@ -65,6 +66,8 @@ class Body:
     blocks: list[tuple[str, tuple[str, ...], Body]] = field(default_factory=list)
 
 
+# Nothing changes a Body, so one module text is read once.
+@lru_cache
 def parse_body(text: str) -> Body:
     """Read the attributes and blocks of a block body or a whole file."""
     body = Body("\n".join(statements(text)))
@@ -465,7 +468,9 @@ class Module:
                 if kind == "local"
                 else self.resource_bodies[kind, label].text
             )
-            named = set(re.findall(r"(?<![.\w])(?:local|azurerm_\w+)\.\w+", text))
+            named = set(
+                re.findall(r"(?<![.\w])(?:local|(?:azurerm|nebius|tls)_\w+)\.\w+", text)
+            )
             ahead += named - reached
             reached |= named
         return reached

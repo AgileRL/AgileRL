@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -219,42 +218,13 @@ class NebiusSpec(Record):
         return values
 
 
-def _output_text(value: object) -> str | None:
-    """Return a Terraform output string, or ``None`` when it is blank."""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    return value
+def provisioner_profile(project_id: str) -> str:
+    """Return the Nebius CLI config the provisioner's pod signs in with.
 
-
-def service_account_credentials(
-    outputs: dict[str, object],
-) -> tuple[str, str] | None:
-    """Return the created Arena service-account key and profile, or ``None``."""
-    service_account_id = _output_text(outputs.get("service_account_id"))
-    public_key_id = _output_text(outputs.get("service_account_public_key_id"))
-    private_key = _output_text(outputs.get("service_account_private_key"))
-    parent_id = _output_text(outputs.get("project_id"))
-    if (
-        service_account_id is None
-        or public_key_id is None
-        or private_key is None
-        or parent_id is None
-    ):
-        return None
-    key = json.dumps(
-        {
-            "subject-credentials": {
-                "type": "JWT",
-                "alg": "RS256",
-                "private-key": private_key.strip(),
-                "kid": public_key_id.strip(),
-                "iss": service_account_id.strip(),
-                "sub": service_account_id.strip(),
-            }
-        },
-        indent=2,
-    )
-    profile = "\n".join(
+    :param project_id: The project its service account lives in.
+    :return: The YAML config, naming the key file the pod mounts.
+    """
+    return "\n".join(
         (
             f"default: {NEBIUS_PROFILE_NAME}",
             "profiles:",
@@ -262,9 +232,8 @@ def service_account_credentials(
             "    endpoint: api.nebius.cloud",
             # The Nebius CLI rejects a profile without an auth type.
             "    auth-type: service account",
-            f"    parent-id: {parent_id.strip()}",
+            f"    parent-id: {project_id}",
             f"    service-account-credentials-file-path: {NEBIUS_CREDENTIALS_PATH}",
             "",
         )
     )
-    return key, profile
