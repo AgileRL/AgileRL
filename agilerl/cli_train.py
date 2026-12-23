@@ -282,13 +282,13 @@ def dollars(amount: float | str) -> str:
     return f"~${Decimal(str(amount)):.2f}"
 
 
-def print_quote_warnings(out: Console, quote: dict) -> None:
-    """Print each warning the quote carries.
+def print_warnings(out: Console, reply: dict) -> None:
+    """Print each warning a quote or a run carries.
 
-    :param out: The console the quote prints to.
-    :param quote: ``POST …/training-runs/quote``'s reply.
+    :param out: The console the reply prints to.
+    :param reply: ``POST …/training-runs/quote``'s reply, or a run.
     """
-    for warning in quote.get("warnings", []):
+    for warning in reply.get("warnings", []):
         # Arena's warning text, never Rich markup.
         out.print(f"  [yellow]Warning[/yellow]: {escape(warning)}", soft_wrap=True)
 
@@ -345,7 +345,7 @@ def print_quote(quote: dict) -> None:
             if no_eval
             else "  Judge tokens bill as used, the eval's too."
         )
-    print_quote_warnings(out, quote)
+    print_warnings(out, quote)
     if quote.get("fullLengthRows"):
         out.print(
             "  The estimate assumes full-length rows: the dataset's row lengths "
@@ -451,8 +451,15 @@ def call_run(
 @agent_command
 @click.pass_obj
 def runs_show(settings: Settings, agent: str, run: str) -> None:
-    """Show RUN: its manifest as sent, status, cost and refunds, and checkpoints."""
-    call_run(settings, "GET", agent, run)
+    """Show RUN: its manifest as sent, status, cost and refunds, checkpoints, and any warnings."""
+    with arena(settings) as client:
+        shown = client.request("GET", run_path(client, agent, run))
+    if json_output_enabled():
+        emit_result(shown)
+        return
+    warnings = shown.pop("warnings", [])
+    emit_result(shown)
+    print_warnings(console, {"warnings": warnings})
 
 
 class ListByDefault(click.Group):

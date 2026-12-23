@@ -65,7 +65,12 @@ class FakeArena:
         return httpx.Response(200, json=reply)
 
 
-def run(fake: FakeArena, monkeypatch: pytest.MonkeyPatch, *args: str) -> Result:
+def run(
+    fake: FakeArena,
+    monkeypatch: pytest.MonkeyPatch,
+    *args: str,
+    json_output: bool = False,
+) -> Result:
     """Run ``agent ARGS --agent AGENT`` against ``fake``."""
 
     def client(**_: object) -> ArenaClient:
@@ -76,7 +81,8 @@ def run(fake: FakeArena, monkeypatch: pytest.MonkeyPatch, *args: str) -> Result:
         return built
 
     monkeypatch.setattr(cli_common, "ArenaClient", client)
-    return CliRunner().invoke(main, ["agent", *args, "--agent", AGENT])
+    options = ["--json"] if json_output else []
+    return CliRunner().invoke(main, [*options, "agent", *args, "--agent", AGENT])
 
 
 @pytest.mark.parametrize(
@@ -341,3 +347,20 @@ def test_a_copy_waits_out_the_seal_arena_makes_first(
 
     assert result.exit_code == 0, result.output
     assert fake.read_timeouts == [COPY_TIMEOUT_SECONDS]
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+def test_runs_show_prints_a_runs_warnings_below_it(
+    monkeypatch: pytest.MonkeyPatch, json_output: bool
+) -> None:
+    """AF14.790: a run whose answers were mostly cut off says so."""
+    warning = "95% of this run's latest answers were cut off at the token limit."
+    shown = {"id": RUN, "status": "completed", "warnings": [warning]}
+    fake = FakeArena({f"{ROOT}/training-runs/{RUN}": shown})
+
+    result = run(fake, monkeypatch, "runs", "show", RUN, json_output=json_output)
+
+    assert result.exit_code == 0, result.output
+    assert (f"Warning: {warning}" in result.output) is not json_output
+    if json_output:
+        assert json.loads(result.output) == shown

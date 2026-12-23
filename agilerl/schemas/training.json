@@ -220,7 +220,7 @@
         }
       ],
       "default": null,
-      "description": "Tokens per training sequence, up to the agent's context length. Default: 2048, or the agent's context length if smaller; for supervised and preference runs on a dataset whose rows are measured, the shortest length that holds 95% of its rows when that is longer. A run with a harness defaults to 32768, or the agent's context length if smaller, and needs at least 16384.",
+      "description": "Tokens per training sequence, up to the agent's context length. Default: 2048, or 8192 for reinforcement and distillation when the model thinks before it answers, or the agent's context length if smaller; for supervised and preference runs on a dataset whose rows are measured, the shortest length that holds 95% of its rows when that is longer. A run with a harness defaults to 32768, or the agent's context length if smaller, and needs at least 16384.",
       "title": "Context Length"
     },
     "steps": {

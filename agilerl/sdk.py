@@ -216,6 +216,8 @@ class TrainingRun(TypedDict):
     trainedSeconds: NotRequired[int | None]
     # The lowest eval loss of its checkpoints; None while none has one.
     bestEvalLoss: NotRequired[float | None]
+    # What may have spoiled the run without stopping it, such as most of its answers being cut off.
+    warnings: NotRequired[list[str]]
 
 
 class ModelVersion(TypedDict):
