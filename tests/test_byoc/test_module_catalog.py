@@ -779,7 +779,7 @@ def test_azure_bundled_manifest_declares_v1_release_and_module_files() -> None:
 
     assert manifest.name == "arena-cluster-azure"
     assert manifest.provider == "azure"
-    assert manifest.version == "1.1.1"
+    assert manifest.version == "1.1.2"
     assert manifest.orchestration == "azure.v1"
     assert manifest.terraform_version == ">= 1.10.0"
     assert {"main.tf", "network.tf", "identity.tf", "outputs.tf", "variables.tf"} <= (
@@ -1182,6 +1182,27 @@ def test_azure_storage_accounts_forbid_public_access_to_anything_in_them() -> No
         "azurerm_storage_account.arena_data": False,
         "azurerm_storage_account.files[0]": False,
     }
+
+
+def test_azure_data_account_has_hierarchical_storage_and_its_exact_settings() -> None:
+    account = azure_plan().resources("azurerm_storage_account")[
+        "azurerm_storage_account.arena_data"
+    ]
+
+    assert {name: account[name] for name in account.body.attributes} == {
+        "name": "arenac1a2b3d4data",
+        "resource_group_name": f"{CLUSTER}-data",
+        "location": HOME,
+        "account_kind": "StorageV2",
+        "account_tier": "Standard",
+        "account_replication_type": "LRS",
+        "is_hns_enabled": True,
+        "min_tls_version": "TLS1_2",
+        "shared_access_key_enabled": False,
+        "allow_nested_items_to_be_public": False,
+        "tags": {"managed-by": "arena", "arena-cluster": CLUSTER},
+    }
+    assert account.body.blocks == []
 
 
 def test_azure_data_container_is_private() -> None:
@@ -1686,17 +1707,60 @@ def test_azure_operator_writes_blobs_in_the_data_container_only() -> None:
     ]
 
 
-def test_azure_provisioner_built_in_roles_are_contributor_and_job_identity() -> None:
+def test_azure_provisioner_has_one_built_in_role_on_the_job_identity() -> None:
     built_in = [
         grant
         for grant in role_grants(azure_plan(), "provisioner")
         if isinstance(grant[1], str)
     ]
 
-    assert sorted(built_in) == [
-        ("azurerm_resource_group.jobs.id", "Contributor"),
+    assert built_in == [
         ("azurerm_user_assigned_identity.job.id", "Managed Identity Operator"),
     ]
+
+
+JOBS_GROUP = "azurerm_resource_group.jobs"
+JOBS_ROLE = "azurerm_role_definition.provisioner_jobs"
+# The hosted provisioner's actions in its jobs group, without proximity
+# placement groups, which the driver does not use.
+JOBS_GROUP_ACTIONS = frozenset(
+    {
+        "Microsoft.Compute/availabilitySets/*",
+        "Microsoft.Compute/capacityReservationGroups/*",
+        "Microsoft.Compute/disks/*",
+        "Microsoft.Compute/virtualMachines/*",
+        "Microsoft.Network/applicationSecurityGroups/*",
+        "Microsoft.Network/natGateways/*",
+        "Microsoft.Network/networkInterfaces/*",
+        "Microsoft.Network/publicIPAddresses/*",
+    }
+)
+
+
+def test_azure_provisioner_actions_in_the_jobs_group_are_exact() -> None:
+    granted = [
+        role
+        for scope, role in role_grants(azure_plan(), "provisioner")
+        if scope == f"{JOBS_GROUP}.id"
+    ]
+
+    assert granted == [JOBS_GROUP_ACTIONS]
+
+
+def test_azure_jobs_role_can_be_assigned_only_in_the_jobs_group() -> None:
+    roles = azure_plan().resources("azurerm_role_definition")
+
+    assert JOBS_ROLE in roles
+    assert roles[JOBS_ROLE]["scope"] == f"{JOBS_GROUP}.id"
+    assert roles[JOBS_ROLE]["assignable_scopes"] == [f"{JOBS_GROUP}.id"]
+
+
+def test_azure_jobs_role_is_deleted_before_the_jobs_group() -> None:
+    plan = azure_plan()
+
+    # Terraform deletes in the reverse of the order it creates in.
+    assert JOBS_ROLE in plan.waits_for("azurerm_role_assignment.provisioner_jobs")
+    assert JOBS_GROUP in plan.waits_for(JOBS_ROLE)
 
 
 def test_azure_module_assigns_no_reader_role() -> None:
@@ -1749,25 +1813,18 @@ def test_azure_provisioner_actions_on_each_job_network_resource_are_exact(
     assert frozenset().union(*granted) == actions
 
 
-# What reads each thing the provisioner may see across the subscription.
-SUBSCRIPTION_READS = {
-    "VM sizes": {
-        "Microsoft.Compute/skus/read",
-        "Microsoft.Compute/locations/vmSizes/read",
-    },
-    "regions": {"Microsoft.Resources/subscriptions/locations/read"},
-    "quota usage": {
-        "Microsoft.Compute/locations/usages/read",
-        "Microsoft.Network/locations/usages/read",
-    },
-    "operation status": {
-        "Microsoft.Compute/locations/operations/read",
+# VM sizes, regions, quota usage, and the status of its own operations.
+SUBSCRIPTION_READS = frozenset(
+    {
         "Microsoft.Compute/locations/diskOperations/read",
-        "Microsoft.Network/locations/operations/read",
+        "Microsoft.Compute/locations/operations/read",
+        "Microsoft.Compute/locations/usages/read",
+        "Microsoft.Compute/skus/read",
         "Microsoft.Network/locations/operationResults/read",
-        "Microsoft.Resources/subscriptions/operationresults/read",
-    },
-}
+        "Microsoft.Network/locations/operations/read",
+        "Microsoft.Resources/subscriptions/locations/read",
+    }
+)
 
 
 def test_azure_provisioner_reads_only_what_it_needs_from_the_subscription() -> None:
@@ -1778,13 +1835,7 @@ def test_azure_provisioner_reads_only_what_it_needs_from_the_subscription() -> N
         in (f"/subscriptions/{SUBSCRIPTION}", "data.azurerm_subscription.current.id")
     ]
 
-    assert len(granted) == 1
-    (actions,) = granted
-    assert isinstance(actions, frozenset), f"{actions} is a built-in role"
-    assert actions <= frozenset().union(*SUBSCRIPTION_READS.values())
-    assert [
-        what for what, any_of in SUBSCRIPTION_READS.items() if not actions & any_of
-    ] == []
+    assert granted == [SUBSCRIPTION_READS]
 
 
 def test_azure_custom_roles_go_only_to_the_provisioner() -> None:
@@ -1807,19 +1858,23 @@ def test_azure_custom_roles_go_only_to_the_provisioner() -> None:
         f"/subscriptions/{SUBSCRIPTION}",
         "data.azurerm_subscription.current.id",
     } == {
-        f"{job_resource(kind, region)}.id"
-        for kind in ("azurerm_subnet", "azurerm_network_security_group")
-        for region in JOB_REGIONS
+        f"{JOBS_GROUP}.id",
+        *(
+            f"{job_resource(kind, region)}.id"
+            for kind in ("azurerm_subnet", "azurerm_network_security_group")
+            for region in JOB_REGIONS
+        ),
     }
 
 
-def test_azure_custom_roles_have_no_wildcard_action() -> None:
-    roles = custom_roles(azure_plan())
+def test_azure_wildcard_actions_are_granted_only_in_the_jobs_group() -> None:
+    scopes = [
+        scope
+        for scope, role in role_grants(azure_plan())
+        if isinstance(role, frozenset) and any("*" in action for action in role)
+    ]
 
-    assert roles
-    assert [
-        action for actions in roles.values() for action in actions if "*" in action
-    ] == []
+    assert scopes == [f"{JOBS_GROUP}.id"]
 
 
 def test_azure_cluster_creator_stays_its_admin_when_someone_else_applies() -> None:

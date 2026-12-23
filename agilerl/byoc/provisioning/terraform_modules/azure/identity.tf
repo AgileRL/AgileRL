@@ -62,11 +62,33 @@ resource "azurerm_user_assigned_identity" "job" {
   tags                = local.tags
 }
 
+# The job resources the provisioner creates and cleans up in the jobs group.
+resource "azurerm_role_definition" "provisioner_jobs" {
+  name        = "Arena provisioner jobs (${var.cluster_name})"
+  scope       = azurerm_resource_group.jobs.id
+  description = "Job VM, disk, NIC, security group and NAT gateway permissions in the jobs group of ${var.cluster_name}"
+
+  permissions {
+    actions = [
+      "Microsoft.Compute/availabilitySets/*",
+      "Microsoft.Compute/capacityReservationGroups/*",
+      "Microsoft.Compute/disks/*",
+      "Microsoft.Compute/virtualMachines/*",
+      "Microsoft.Network/applicationSecurityGroups/*",
+      "Microsoft.Network/natGateways/*",
+      "Microsoft.Network/networkInterfaces/*",
+      "Microsoft.Network/publicIPAddresses/*",
+    ]
+  }
+
+  assignable_scopes = [azurerm_resource_group.jobs.id]
+}
+
 resource "azurerm_role_assignment" "provisioner_jobs" {
-  scope                = azurerm_resource_group.jobs.id
-  role_definition_name = "Contributor"
-  principal_id         = azurerm_user_assigned_identity.provisioner.principal_id
-  principal_type       = "ServicePrincipal"
+  scope              = azurerm_resource_group.jobs.id
+  role_definition_id = azurerm_role_definition.provisioner_jobs.role_definition_resource_id
+  principal_id       = azurerm_user_assigned_identity.provisioner.principal_id
+  principal_type     = "ServicePrincipal"
 }
 
 # What the provisioner reads in the rest of the subscription, as GCP's read
