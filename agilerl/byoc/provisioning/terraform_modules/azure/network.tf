@@ -1,10 +1,11 @@
 # Network: network_cidr is 16 /16s. The last is the host VNet: the host
 # subnet in its first /20, the edge subnet in the /24 after it, and the home
 # job subnet in its upper /17. The one before is the AKS pod range and the
-# first /20 of the one before that the service range. The kth job region
-# other than the home one, in regions order, gets /16 number k-1 as a VNet of
-# its own, peered both ways with the host VNet, and its upper /17 as the job
-# subnet. Arena only appends regions, so no range ever moves.
+# first /20 of the one before that the service range. The other 13 hold 52
+# /18s: the nth job region other than the home one, in regions order, gets
+# the nth /18 as a VNet of its own, peered both ways with the host VNet, and
+# its upper /19 as the job subnet. Arena only appends regions, so no range
+# ever moves.
 #
 # No subnet has Azure's default outbound access: egress leaves only through
 # a NAT gateway. Job subnets are closed, as on AWS and GCP, and job VMs reach
@@ -18,7 +19,7 @@ locals {
   other_regions  = [for region in var.regions : region if region != var.region]
   job_vnet_cidrs = merge(
     { (var.region) = local.host_vnet_cidr },
-    { for index, region in local.other_regions : region => cidrsubnet(var.network_cidr, 4, index) },
+    { for index, region in local.other_regions : region => cidrsubnet(var.network_cidr, 6, index) },
   )
   job_subnet_cidrs = { for region, cidr in local.job_vnet_cidrs : region => cidrsubnet(cidr, 1, 1) }
   # Where a job VM can send from: the home job subnet, and the whole VNet of

@@ -439,6 +439,20 @@ class Module:
             found += [value] if single else [item for _, item in pairs(value)]
         return {instance.address: instance for instance in found}
 
+    def refusals(self, variable: str) -> list[str]:
+        """Return the message of every validation the variable's value fails."""
+        (body,) = (
+            body
+            for kind, labels, body in self.body.blocks
+            if kind == "variable" and labels == (variable,)
+        )
+        return [
+            evaluate(check.attributes["error_message"], self.scope)
+            for kind, _, check in body.blocks
+            if kind == "validation"
+            and not evaluate(check.attributes["condition"], self.scope)
+        ]
+
     def waits_for(self, address: str) -> set[str]:
         """Return every resource Terraform finishes before it starts this one."""
         reached: set[str] = set()

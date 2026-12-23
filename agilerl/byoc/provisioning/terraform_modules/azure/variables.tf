@@ -50,17 +50,17 @@ variable "region" {
 
 variable "regions" {
   type        = list(string)
-  description = "Regions job VMs may run in, including region. Each other region gets a job VNet, from the /16s of network_cidr in list order, peered with the host VNet. The home region has a NAT gateway from Terraform; the provisioner makes each other region's when its first job lands there. Only append: a region's ranges come from its place in the list."
+  description = "Regions job VMs may run in, including region. Each other region gets a job VNet, from the /18s of network_cidr in list order, peered with the host VNet. The home region has a NAT gateway from Terraform; the provisioner makes each other region's when its first job lands there. Only append: a region's ranges come from its place in the list."
 
   validation {
-    condition     = length(var.regions) > 0 && length(var.regions) <= 14 && length(distinct(var.regions)) == length(var.regions) && contains(var.regions, var.region)
-    error_message = "regions needs 1 to 14 distinct regions, one of them region."
+    condition     = length(var.regions) > 0 && length(var.regions) <= 53 && length(distinct(var.regions)) == length(var.regions) && contains(var.regions, var.region)
+    error_message = "regions needs 1 to 53 distinct regions, one of them region."
   }
 }
 
 variable "network_cidr" {
   type        = string
-  description = "The /12 the cluster's networks take: its last /16 is the host VNet, the one before it the AKS pods, the first /20 of the one before that the AKS services, and the nth job region other than region gets its nth /16. Arena picks one that no other Arena cluster in the subscription and none of Arena's own networks use."
+  description = "The /12 the cluster's networks take: its last /16 is the host VNet, the one before it the AKS pods, the first /20 of the one before that the AKS services, and the nth job region other than region gets its nth /18, with jobs in the upper /19. Arena picks one that no other Arena cluster in the subscription and none of Arena's own networks use."
 
   validation {
     condition     = try(cidrsubnet(var.network_cidr, 0, 0) == var.network_cidr && endswith(var.network_cidr, "/12"), false)

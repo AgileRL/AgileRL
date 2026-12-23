@@ -10,6 +10,8 @@ import io
 import json
 import re
 import tarfile
+from ipaddress import IPv4Network
+from itertools import combinations
 from pathlib import Path
 from typing import TypedDict
 
@@ -421,7 +423,11 @@ AZURE_INPUTS = {
 HOST_SUBNET = "azurerm_subnet.host"
 EDGE_SUBNET = "azurerm_subnet.edge[0]"
 JOB_REGIONS = (HOME, "uksouth", "westus3")
-JOB_RANGES = ["10.128.128.0/17", "10.129.128.0/17", "10.143.128.0/17"]
+JOB_RANGES = ["10.128.32.0/19", "10.128.96.0/19", "10.143.128.0/17"]
+# The 52 other regions the block has room for, region99 to region48: their list
+# order is not their name order, so ranges given out by name show.
+OTHER_REGIONS = [f"region{number}" for number in range(99, 47, -1)]
+MOST_REGIONS = [*OTHER_REGIONS[:20], HOME, *OTHER_REGIONS[20:]]
 
 
 # What an NSG rule matches and does. ``from`` is a keyword, so no class body.
@@ -443,6 +449,26 @@ Rule = TypedDict(
 def azure_plan(**changes: object) -> Module:
     """Return what the bundled Azure module plans for a three-region cluster."""
     return Module(azure_tf_text(), AZURE_INPUTS | changes)
+
+
+def planned_ranges(plan: Module) -> dict[str, IPv4Network]:
+    """Return the one range of every VNet and subnet, by address."""
+    ranges = {}
+    for kind, argument in (
+        ("azurerm_virtual_network", "address_space"),
+        ("azurerm_subnet", "address_prefixes"),
+    ):
+        for address, network in plan.resources(kind).items():
+            (cidr,) = network[argument]
+            ranges[address] = IPv4Network(cidr)
+    return ranges
+
+
+def cluster_ranges(plan: Module) -> dict[str, IPv4Network]:
+    """Return the AKS pod and service ranges."""
+    (cluster,) = plan.resources("azurerm_kubernetes_cluster").values()
+    (network,) = cluster.sections("network_profile")
+    return {name: IPv4Network(network[name]) for name in ("pod_cidr", "service_cidr")}
 
 
 def job_resource(kind: str, region: str) -> str:
@@ -599,7 +625,7 @@ def test_azure_bundled_manifest_declares_v1_release_and_module_files() -> None:
 
     assert manifest.name == "arena-cluster-azure"
     assert manifest.provider == "azure"
-    assert manifest.version == "1.0.0"
+    assert manifest.version == "1.1.0"
     assert manifest.orchestration == "azure.v1"
     assert manifest.terraform_version == ">= 1.10.0"
     assert {"main.tf", "network.tf", "identity.tf", "outputs.tf", "variables.tf"} <= (
@@ -711,9 +737,6 @@ def test_azure_module_declares_design_variables_defaults_and_gcp_parity() -> Non
     assert "^byoc-[a-z][a-z0-9]{2,4}$" in variables["name_prefix"]
     assert "[0-9a-f]{8}" in variables["subscription_id"]
     assert "[0-9a-f]{8}" in variables["tenant_id"]
-    assert "14" in variables["regions"]
-    assert "distinct" in variables["regions"]
-    assert "var.region" in variables["regions"]
     assert '"/12"' in variables["network_cidr"]
     assert "cidrsubnet" in variables["network_cidr"]
     assert "var.host_min_node_count" in variables["host_max_node_count"]
@@ -838,11 +861,40 @@ def test_azure_host_and_edge_subnets_admit_only_the_tunnel_from_job_networks(
         "direction": "Inbound",
         "access": "Deny",
         "protocol": "*",
-        "from": ["10.128.0.0/16", "10.129.0.0/16", "10.143.128.0/17"],
+        "from": ["10.128.0.0/18", "10.128.64.0/18", "10.143.128.0/17"],
         "from_ports": ["*"],
         "to": ["*"],
         "ports": ["*"],
     }
+
+
+@pytest.mark.parametrize("subnet", [HOST_SUBNET, EDGE_SUBNET])
+@pytest.mark.parametrize("regions", [[HOME], MOST_REGIONS], ids=["one", "53"])
+def test_azure_host_and_edge_rules_name_exactly_the_job_ranges_in_use(
+    regions: list[str], subnet: str
+) -> None:
+    plan = azure_plan(regions=regions)
+    ranges = planned_ranges(plan)
+    home_jobs = ranges[job_resource("azurerm_subnet", HOME)]
+    others = [region for region in regions if region != HOME]
+
+    allow, deny = (
+        rule for rule in subnet_rules(plan, subnet) if rule["from"] != EDGE_SOURCES
+    )
+
+    assert (allow["access"], deny["access"]) == ("Allow", "Deny")
+    assert allow["from"] == sorted(
+        str(ranges[job_resource("azurerm_subnet", region)]) for region in regions
+    )
+    assert deny["from"] == sorted(
+        [
+            str(home_jobs),
+            *(
+                str(ranges[f'azurerm_virtual_network.job_region["{region}"]'])
+                for region in others
+            ),
+        ]
+    )
 
 
 def test_azure_edge_denies_job_networks_before_it_admits_edge_source_ranges() -> None:
@@ -1207,7 +1259,20 @@ def test_azure_filesystem_id_is_the_shares_id_or_null(
     assert plan.outputs["filesystem_id"] == filesystem_id
 
 
-def test_azure_job_network_output_describes_every_job_region() -> None:
+@pytest.mark.parametrize(
+    ("regions", "others"),
+    [
+        ([HOME], {}),
+        (
+            ["uksouth", HOME, "westus3"],
+            {"uksouth": "10.128.0.0/18", "westus3": "10.128.64.0/18"},
+        ),
+    ],
+    ids=["home-only", "three-regions"],
+)
+def test_azure_job_network_output_describes_every_job_region(
+    regions: list[str], others: dict[str, str]
+) -> None:
     def network(region: str, vnet: str) -> dict[str, object]:
         nsg = job_resource("azurerm_network_security_group", region)
         return {
@@ -1219,15 +1284,14 @@ def test_azure_job_network_output_describes_every_job_region() -> None:
     egress = {"egress": {"resourceGroup": f"{CLUSTER}-jobs"}}
     identity = "azurerm_user_assigned_identity"
 
-    assert azure_plan().outputs["job_network"] == {
+    assert azure_plan(regions=regions).outputs["job_network"] == {
         "provisionerClientId": f"{identity}.provisioner.client_id",
         "operatorClientId": f"{identity}.operator.client_id",
         "jobIdentityId": f"{identity}.job.id",
         "resourceGroup": f"{CLUSTER}-jobs",
         **network(HOME, "10.143.0.0/16"),
         "regions": {
-            "uksouth": network("uksouth", "10.128.0.0/16") | egress,
-            "westus3": network("westus3", "10.129.0.0/16") | egress,
+            region: network(region, vnet) | egress for region, vnet in others.items()
         },
     }
 
@@ -1242,8 +1306,8 @@ def test_azure_networks_take_their_places_in_network_cidr() -> None:
         for address, vnet in plan.resources("azurerm_virtual_network").items()
     } == {
         "azurerm_virtual_network.host": ["10.143.0.0/16"],
-        'azurerm_virtual_network.job_region["uksouth"]': ["10.128.0.0/16"],
-        'azurerm_virtual_network.job_region["westus3"]': ["10.129.0.0/16"],
+        'azurerm_virtual_network.job_region["uksouth"]': ["10.128.0.0/18"],
+        'azurerm_virtual_network.job_region["westus3"]': ["10.128.64.0/18"],
     }
     assert {
         address: subnet["address_prefixes"]
@@ -1252,12 +1316,127 @@ def test_azure_networks_take_their_places_in_network_cidr() -> None:
         HOST_SUBNET: ["10.143.0.0/20"],
         EDGE_SUBNET: ["10.143.16.0/24"],
         job_resource("azurerm_subnet", HOME): ["10.143.128.0/17"],
-        job_resource("azurerm_subnet", "uksouth"): ["10.128.128.0/17"],
-        job_resource("azurerm_subnet", "westus3"): ["10.129.128.0/17"],
+        job_resource("azurerm_subnet", "uksouth"): ["10.128.32.0/19"],
+        job_resource("azurerm_subnet", "westus3"): ["10.128.96.0/19"],
     }
     assert network["network_plugin_mode"] == "overlay"
     assert network["pod_cidr"] == "10.142.0.0/16"
     assert network["service_cidr"] == "10.141.0.0/20"
+
+
+@pytest.mark.parametrize("regions", [[HOME], MOST_REGIONS], ids=["one", "53"])
+def test_azure_module_accepts_1_to_53_regions(regions: list[str]) -> None:
+    assert azure_plan(regions=regions).refusals("regions") == []
+
+
+@pytest.mark.parametrize(
+    "regions",
+    [[*MOST_REGIONS, "region47"], [HOME, "uksouth", "uksouth"], [], ["uksouth"]],
+    ids=["54", "duplicate", "none", "without-home"],
+)
+def test_azure_module_refuses_other_region_lists_and_gives_the_limit(
+    regions: list[str],
+) -> None:
+    (message,) = azure_plan(regions=regions).refusals("regions")
+
+    assert re.search(r"\b53\b", message), message
+
+
+@pytest.mark.parametrize(
+    "regions",
+    [[HOME], ["uksouth", HOME, "westus3"], MOST_REGIONS],
+    ids=["one", "three", "53"],
+)
+def test_azure_home_layout_is_the_same_for_any_number_of_regions(
+    regions: list[str],
+) -> None:
+    plan = azure_plan(regions=regions)
+    ranges = planned_ranges(plan) | cluster_ranges(plan)
+
+    expected = {
+        "azurerm_virtual_network.host": "10.143.0.0/16",
+        HOST_SUBNET: "10.143.0.0/20",
+        EDGE_SUBNET: "10.143.16.0/24",
+        job_resource("azurerm_subnet", HOME): "10.143.128.0/17",
+        "pod_cidr": "10.142.0.0/16",
+        "service_cidr": "10.141.0.0/20",
+    }
+    assert {name: str(ranges[name]) for name in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("place", "vnet", "jobs"),
+    [
+        (1, "10.128.0.0/18", "10.128.32.0/19"),
+        (27, "10.134.128.0/18", "10.134.160.0/19"),
+        (52, "10.140.192.0/18", "10.140.224.0/19"),
+    ],
+)
+def test_azure_nth_other_region_gets_the_nth_18_and_its_upper_19(
+    place: int, vnet: str, jobs: str
+) -> None:
+    plan = azure_plan(regions=MOST_REGIONS)
+    region = OTHER_REGIONS[place - 1]
+    ranges = planned_ranges(plan)
+
+    assert str(ranges[f'azurerm_virtual_network.job_region["{region}"]']) == vnet
+    assert str(ranges[job_resource("azurerm_subnet", region)]) == jobs
+    assert plan.outputs["job_network"]["regions"][region]["vnetCidr"] == vnet
+
+
+def test_azure_53_regions_fit_inside_network_cidr() -> None:
+    plan = azure_plan(regions=MOST_REGIONS)
+    block = IPv4Network("10.128.0.0/12")
+    ranges = planned_ranges(plan)
+
+    # A VNet per region, and a job subnet per region beside the host and edge.
+    assert len(ranges) == 53 + 55
+    assert [name for name, range_ in ranges.items() if not range_.subnet_of(block)] == (
+        []
+    )
+
+
+def test_azure_53_regions_overlap_nothing() -> None:
+    plan = azure_plan(regions=MOST_REGIONS)
+    ranges = planned_ranges(plan)
+    vnets = {
+        vnet["name"]: address
+        for address, vnet in plan.resources("azurerm_virtual_network").items()
+    }
+    subnets = plan.resources("azurerm_subnet")
+    separate = {address: ranges[address] for address in vnets.values()}
+    separate |= cluster_ranges(plan)
+
+    assert [
+        (one, other)
+        for group in (separate, {address: ranges[address] for address in subnets})
+        for one, other in combinations(group, 2)
+        if group[one].overlaps(group[other])
+    ] == []
+    assert [
+        address
+        for address, subnet in subnets.items()
+        if not ranges[address].subnet_of(ranges[vnets[subnet["virtual_network_name"]]])
+    ] == []
+
+
+@pytest.mark.parametrize(
+    ("regions", "added"),
+    [
+        # Named to sort before every region already there.
+        (["uksouth", HOME, "westus3"], "australiaeast"),
+        (MOST_REGIONS[:-1], MOST_REGIONS[-1]),
+    ],
+    ids=["fourth", "53rd"],
+)
+def test_azure_appending_a_region_moves_no_range(
+    regions: list[str], added: str
+) -> None:
+    before = planned_ranges(azure_plan(regions=regions))
+    after = planned_ranges(azure_plan(regions=[*regions, added]))
+
+    assert job_resource("azurerm_subnet", added) in after.keys() - before.keys()
+    assert {address: after[address] for address in before} == before
 
 
 def test_azure_job_vnets_peer_both_ways_with_the_host_vnet() -> None:
