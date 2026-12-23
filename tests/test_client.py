@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from agilerl.cli_common import find_in_pages
+from agilerl.cli_common import every_row
 from agilerl.client import ArenaClient, response_error, retry_after
 from agilerl.config import store_key
 from agilerl.exceptions import (
@@ -171,9 +171,9 @@ def test_paging_stops_when_the_server_gives_no_new_cursor(cursor: str | None) ->
     }
     pages = Pages([first, stuck])
 
-    row = find_in_pages(pages, "agents", "two", "items", "name", "agent")
+    rows = every_row(pages, "agents")
 
-    assert row["id"] == "b"
+    assert "b" in [row["id"] for row in rows]
     assert pages.requests <= 3
 
 

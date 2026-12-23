@@ -52,6 +52,7 @@ from agilerl.cli_common import (
     Settings,
     arena,
     call,
+    cluster_argument,
     confirm,
     file_option,
     is_interactive,
@@ -205,7 +206,7 @@ def cluster_list(settings: Settings) -> None:
 
 
 @clusters_group.command("show")
-@click.argument("cluster_id")
+@cluster_argument
 @click.pass_obj
 def cluster_show(settings: Settings, cluster_id: str) -> None:
     """Show one cluster."""
@@ -275,7 +276,7 @@ def cluster_register(
 
 
 @clusters_group.command("update")
-@click.argument("cluster_id")
+@cluster_argument
 @manifest_file_option
 @sandbox_registry_option
 @click.pass_obj
@@ -299,7 +300,7 @@ def cluster_update(
 
 
 @clusters_group.command("remove")
-@click.argument("cluster_id")
+@cluster_argument
 @click.option(
     "--abandon-storage",
     is_flag=True,
@@ -354,7 +355,7 @@ def cluster_remove(
 
 
 @clusters_group.command("health")
-@click.argument("cluster_id")
+@cluster_argument
 @click.pass_obj
 def cluster_health(settings: Settings, cluster_id: str) -> None:
     """Show the operator's latest health checks."""
@@ -367,7 +368,7 @@ def cluster_health(settings: Settings, cluster_id: str) -> None:
 
 
 @clusters_group.command("disable")
-@click.argument("cluster_id")
+@cluster_argument
 @yes_option
 @click.pass_obj
 def cluster_disable(settings: Settings, cluster_id: str, yes: bool) -> None:
@@ -377,7 +378,7 @@ def cluster_disable(settings: Settings, cluster_id: str, yes: bool) -> None:
 
 
 @clusters_group.command("enable")
-@click.argument("cluster_id")
+@cluster_argument
 @click.pass_obj
 def cluster_enable(settings: Settings, cluster_id: str) -> None:
     """Send work to a disabled cluster again; then run 'arena clusters reconnect'."""
@@ -390,7 +391,7 @@ def credential_group() -> None:
 
 
 @credential_group.command("renew")
-@click.argument("cluster_id")
+@cluster_argument
 @yes_option
 @click.pass_obj
 def credential_renew(settings: Settings, cluster_id: str, yes: bool) -> None:
@@ -412,7 +413,7 @@ def credential_renew(settings: Settings, cluster_id: str, yes: bool) -> None:
 
 
 @clusters_group.command("rbac")
-@click.argument("cluster_id")
+@cluster_argument
 @click.pass_obj
 def cluster_rbac(settings: Settings, cluster_id: str) -> None:
     """Print the operator's RBAC manifest, to apply with kubectl."""
@@ -429,7 +430,7 @@ def classes_group() -> None:
 
 
 @classes_group.command("list")
-@click.argument("cluster_id")
+@cluster_argument
 @click.pass_obj
 def classes_list(settings: Settings, cluster_id: str) -> None:
     """List a cluster's resource classes."""
@@ -437,7 +438,7 @@ def classes_list(settings: Settings, cluster_id: str) -> None:
 
 
 @classes_group.command("suggested")
-@click.argument("cluster_id")
+@cluster_argument
 @click.pass_obj
 def classes_suggested(settings: Settings, cluster_id: str) -> None:
     """Show the classes Arena suggests from the operator's node report."""
@@ -445,7 +446,7 @@ def classes_suggested(settings: Settings, cluster_id: str) -> None:
 
 
 @classes_group.command("create")
-@click.argument("cluster_id")
+@cluster_argument
 @file_option
 @click.pass_obj
 def classes_create(settings: Settings, cluster_id: str, file: Path) -> None:
@@ -459,7 +460,7 @@ def classes_create(settings: Settings, cluster_id: str, file: Path) -> None:
 
 
 @classes_group.command("update")
-@click.argument("cluster_id")
+@cluster_argument
 @click.argument("class_id")
 @file_option
 @click.pass_obj
@@ -476,7 +477,7 @@ def classes_update(
 
 
 @classes_group.command("archive")
-@click.argument("cluster_id")
+@cluster_argument
 @click.argument("class_id")
 @yes_option
 @click.pass_obj
@@ -509,10 +510,10 @@ def print_regions(view: dict) -> None:
 
 
 @regions_group.command("list")
-@click.argument("cluster_id")
+@cluster_argument
 @click.pass_obj
 def regions_list(settings: Settings, cluster_id: str) -> None:
-    """List CLUSTER_ID's regions and whether each is on.
+    """List CLUSTER's regions and whether each is on.
 
     noQuota marks a region where the cloud account has no quota for the
     cluster's machines: Arena keeps it off until quota appears, unless you
@@ -523,7 +524,7 @@ def regions_list(settings: Settings, cluster_id: str) -> None:
 
 
 @regions_group.command("enable")
-@click.argument("cluster_id")
+@cluster_argument
 @click.argument("region")
 @click.pass_obj
 def regions_enable(settings: Settings, cluster_id: str, region: str) -> None:
@@ -539,7 +540,7 @@ def regions_enable(settings: Settings, cluster_id: str, region: str) -> None:
 
 
 @regions_group.command("disable")
-@click.argument("cluster_id")
+@cluster_argument
 @click.argument("region")
 @click.pass_obj
 def regions_disable(settings: Settings, cluster_id: str, region: str) -> None:
@@ -678,7 +679,7 @@ def cluster_connect(
 
 
 @clusters_group.command("upgrade")
-@click.argument("cluster_id")
+@cluster_argument
 @click.option(
     "--rbac-applied",
     is_flag=True,
@@ -756,7 +757,7 @@ def cluster_upgrade(
 
 
 @clusters_group.command("reconnect")
-@click.argument("cluster_id")
+@cluster_argument
 @kube_target_options
 @registry_override_option
 @wait_option
@@ -827,7 +828,7 @@ def cluster_bootstrap_aws(account_id: str, region: str, yes: bool) -> None:
 
 
 @clusters_group.command("create")
-@click.argument("cluster_id")
+@cluster_argument
 @output_dir_option
 @module_options
 @wait_option
@@ -864,7 +865,7 @@ def cluster_create(
 
 
 @clusters_group.command("outputs")
-@click.argument("cluster_id")
+@cluster_argument
 @click.option(
     "--state-dir",
     type=click.Path(file_okay=False, path_type=Path),
@@ -890,7 +891,7 @@ def cluster_outputs(
 
 
 @clusters_group.command("reservations")
-@click.argument("cluster_id")
+@cluster_argument
 @file_option
 @yes_option
 @click.pass_obj
@@ -912,7 +913,7 @@ def cluster_reservations(
 
 
 @clusters_group.command("destroy")
-@click.argument("cluster_id")
+@cluster_argument
 @click.option(
     "--delete-storage",
     is_flag=True,

@@ -30,6 +30,7 @@ from agilerl.cli_common import (
     agent_command,
     arena,
     call,
+    cluster_id_of,
     confirm,
     live_key_id,
     served_schema,
@@ -249,7 +250,8 @@ def org_use(settings: Settings, org: str) -> None:
     "--cluster",
     "cluster_id",
     default=None,
-    help="Keep new data in this cluster's bucket (its id).",
+    callback=cluster_id_of,
+    help="Keep new data in this cluster's bucket (its name or id).",
 )
 @click.option(
     "--arena",

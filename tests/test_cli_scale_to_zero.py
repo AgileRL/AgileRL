@@ -46,7 +46,16 @@ class Arena(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length)) if length else None
         self.sent.append((self.command, self.path, body))
-        self.reply({"deployment": {"id": DEPLOYMENT}})
+        self.reply(
+            {
+                "deployment": {
+                    "id": DEPLOYMENT,
+                    "revision": 3,
+                    "phase": "Pending",
+                    "compute": "hosted",
+                }
+            }
+        )
 
     do_POST = do_PATCH = record
 

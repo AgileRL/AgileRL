@@ -63,6 +63,11 @@ class RecordingArena(ThreadingHTTPServer):
                     {
                         "id": "01JF8Z5R2M3N4P5Q6R7S8T9V0E",
                         "totalUsd": TOTAL_USD,
+                        "revision": 3,
+                        "live": True,
+                        "suspendedBy": None,
+                        "phase": "Pending",
+                        "compute": "hosted",
                         "gpus": [],
                         "evals": [],
                         "complete": True,

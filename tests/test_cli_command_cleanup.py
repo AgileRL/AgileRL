@@ -68,7 +68,7 @@ class FakeArena(ThreadingHTTPServer):
 
     A route is a body (200), ``204``, a :class:`Stream`, or a function of the
     query returning ``(status, body)``. A path without a route gets
-    ``{"id": ...}`` for a write and an empty page for a read.
+    a deployment's fields for a write and an empty page for a read.
     """
 
     def __init__(self) -> None:
@@ -100,7 +100,15 @@ class FakeArena(ThreadingHTTPServer):
                 elif self.command == "GET":
                     status, reply = 200, page()
                 else:
-                    status, reply = 200, {"id": "01JZ0000000000000000000001"}
+                    status, reply = (
+                        200,
+                        {
+                            "id": "01JZ0000000000000000000001",
+                            "revision": 3,
+                            "phase": "Pending",
+                            "compute": "hosted",
+                        },
+                    )
                 self.send_response(status)
                 if reply is None:
                     self.end_headers()
@@ -332,7 +340,12 @@ def test_deploy_prints_the_servers_warning(arena: FakeArena) -> None:
     """Changed, ``agent deploy``: a swap with no finished eval warns, and the CLI prints it."""
     warning = "No finished eval found for this version."
     arena.routes[("POST", f"{ROOT}/deployments")] = {
-        "deployment": {"id": DEPLOYMENT},
+        "deployment": {
+            "id": DEPLOYMENT,
+            "revision": 3,
+            "phase": "Pending",
+            "compute": "hosted",
+        },
         "warnings": [warning],
     }
 

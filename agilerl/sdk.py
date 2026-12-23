@@ -26,6 +26,7 @@ from urllib.parse import quote
 from typing_extensions import NotRequired, Self
 
 from agilerl.choices import TraceWindow, given
+from agilerl.cli_common import agent_id as find_agent_id
 from agilerl.cli_common import agent_path
 from agilerl.cli_datasets import upload_new_dataset
 from agilerl.client import ArenaClient
@@ -504,10 +505,13 @@ class Agents:
     def get(self, agent_id: str) -> Agent:
         """One agent, with its live deployment.
 
-        :param agent_id: The agent's id.
+        :param agent_id: The agent's id, name or slug; a name or slug is looked up in the agent list.
         :return: The agent.
+        :raises ArenaConfigError: No agent has the name, or several do.
         """
-        return self.client.request("GET", agent_path(agent_id))
+        return self.client.request(
+            "GET", agent_path(find_agent_id(self.client, agent_id))
+        )
 
 
 class TrainingRuns:

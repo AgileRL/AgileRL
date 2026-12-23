@@ -21,11 +21,12 @@ from agilerl.cli_common import (
     agent_path,
     arena,
     call,
-    call_confirming_price,
     confirm,
+    emit_deployment,
     emit_page,
     page_options,
     paged_id,
+    post_confirming_price,
     unshare,
     yes_option,
 )
@@ -791,7 +792,16 @@ def serve_prompt(
         msg = "Name a prompt, or pass --none, not both."
         raise click.UsageError(msg)
     path = agent_path(agent, "deployments", "current", "prompt")
-    call_confirming_price(settings, path, {"prompt": reference}, yes)
+    with arena(settings) as client:
+        served = post_confirming_price(client, path, {"prompt": reference}, yes)
+    # A prompt change starts nothing on the live deployment, or on one the user stopped.
+    if served["suspendedBy"] == "user":
+        follow = f"'arena agent start --agent {agent}' serves it."
+    elif served["live"]:
+        follow = ""
+    else:
+        follow = None
+    emit_deployment(agent, served, follow)
 
 
 harness_config_group = versioned_file_group(

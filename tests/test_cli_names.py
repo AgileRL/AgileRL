@@ -31,6 +31,9 @@ def page(*rows: dict) -> dict:
     return {"items": list(rows), "nextCursor": None, "hasMore": False}
 
 
+DEPLOYMENT = "01JP0000000000000000000009"
+
+
 class FakeArena:
     """Answers the agent's list routes with ``lists`` and records every other request."""
 
@@ -56,6 +59,10 @@ class FakeArena:
         if request.method == "DELETE":
             return httpx.Response(204)
         reply = {
+            "id": DEPLOYMENT,
+            "revision": 3,
+            "phase": "Pending",
+            "compute": "hosted",
             "rows": [],
             "file": "train.parquet",
             "run": {"name": "sft-1"},

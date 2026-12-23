@@ -23,7 +23,7 @@ from tests.test_cli_command_cleanup import (
     FakeArena,
 )
 
-CLUSTER = "01JL0000000000000000000001"
+CLUSTER = "01JF0000000000000000000001"
 SECRET = "OPENAI_API_KEY"
 SECRETS = "organizations/current/secrets"
 SETTINGS = f"{ROOT}/settings"

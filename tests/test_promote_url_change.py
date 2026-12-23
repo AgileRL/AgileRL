@@ -53,7 +53,16 @@ class Swaps(BaseHTTPRequestHandler):
         if self.refusals:
             self.reply(self.refusals.pop(0), 409)
         else:
-            self.reply({"deployment": {"id": "01JDEPLOYMENT000000000000"}})
+            self.reply(
+                {
+                    "deployment": {
+                        "id": "01JDEPLOYMENT000000000000",
+                        "revision": 3,
+                        "phase": "Pending",
+                        "compute": "hosted",
+                    }
+                }
+            )
 
     def do_GET(self) -> None:
         self.reply({})

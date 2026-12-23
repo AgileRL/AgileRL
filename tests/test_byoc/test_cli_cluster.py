@@ -532,10 +532,27 @@ def test_connect_stops_before_installing_when_arena_refuses_the_sandbox_registry
     assert kubernetes.installed == []
 
 
-def test_a_cluster_id_cannot_change_the_route(arena: FakeArena) -> None:
-    run("show", "../agents")
+def test_what_is_no_clusters_name_or_id_reaches_no_route(arena: FakeArena) -> None:
+    arena.routes[("GET", "clusters")] = [
+        {"id": CLUSTER, "name": "GPU east", "slug": "gpu-east"}
+    ]
 
-    assert arena.paths() == [("GET", "clusters/..%2Fagents")]
+    result = run("show", "../agents")
+
+    assert result.exit_code == 1
+    assert "'arena clusters list' lists them" in " ".join(result.output.split())
+    assert arena.paths() == [("GET", "clusters")]
+
+
+@pytest.mark.parametrize("ref", ["GPU east", "gpu-east"], ids=["name", "slug"])
+def test_a_cluster_is_found_by_its_name_or_slug(arena: FakeArena, ref: str) -> None:
+    arena.routes[("GET", "clusters")] = [
+        {"id": CLUSTER, "name": "GPU east", "slug": "gpu-east"}
+    ]
+
+    run("classes", "list", ref)
+
+    assert arena.paths()[-1] == ("GET", f"clusters/{CLUSTER}/resource-classes")
 
 
 def test_health_prints_the_checks(arena: FakeArena) -> None:
@@ -1114,7 +1131,7 @@ def test_outputs_takes_no_spec_file() -> None:
     result = run("outputs", "--help")
 
     assert result.exit_code == 0, result.output
-    assert "CLUSTER_ID" in result.output
+    assert "CLUSTER" in result.output
     assert "--spec" not in result.output
 
 
@@ -1380,7 +1397,7 @@ def test_destroy_takes_the_cluster_id_and_one_storage_flag() -> None:
     result = run("destroy", "--help")
 
     assert result.exit_code == 0, result.output
-    assert "CLUSTER_ID" in result.output
+    assert "CLUSTER" in result.output
     assert "--delete-storage" in result.output
     for gone in ("--spec", "--state-dir", "--all", "--delete-storage-project"):
         assert gone not in result.output

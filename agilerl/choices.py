@@ -159,13 +159,22 @@ def live_keys(rows: list[dict], now: datetime) -> list[dict]:
     ]
 
 
-def find_row(ref: str, rows: list[dict], name_key: str, noun: str) -> dict:
-    """The row whose id, else whose one ``name_key`` field, is ``ref``.
+def find_row(
+    ref: str,
+    rows: list[dict],
+    name_key: str,
+    noun: str,
+    alias_key: str | None = None,
+    list_command: str | None = None,
+) -> dict:
+    """The row whose id, else whose one ``name_key`` field, else whose one ``alias_key`` field, is ``ref``.
 
     :param ref: A name or an id.
     :param rows: Rows from a list route.
     :param name_key: The field that holds a row's name.
     :param noun: What a row is, for the error.
+    :param alias_key: A second field that names a row, when no row has the name.
+    :param list_command: The command that lists the rows, for the error.
     :return: The matching row.
     :raises ArenaConfigError: No row matches, or several rows share the name.
     """
@@ -173,8 +182,12 @@ def find_row(ref: str, rows: list[dict], name_key: str, noun: str) -> dict:
         if row["id"] == ref:
             return row
     named = [row for row in rows if row.get(name_key) == ref]
+    if not named and alias_key is not None:
+        named = [row for row in rows if row.get(alias_key) == ref]
     if not named:
         msg = f"No {noun} is named or numbered {ref!r}."
+        if list_command is not None:
+            msg += f" '{list_command}' lists them."
         raise ArenaConfigError(msg)
     if len(named) > 1:
         ids = ", ".join(row["id"] for row in named)

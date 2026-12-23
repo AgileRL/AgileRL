@@ -19,6 +19,7 @@ import click
 import httpx
 import yaml
 from click.core import ParameterSource
+from rich.markup import escape
 
 from agilerl import console, error_console
 from agilerl.choices import (
@@ -412,7 +413,7 @@ def resend_confirming_price(
 def post_confirming_price(
     client: ArenaClient, path: str, body: dict, yes: bool
 ) -> dict:
-    """POST *body*, confirming a URL move and a GPU price as asked; print the reply's warnings and shorter context.
+    """POST *body*, confirming a URL move and a GPU price as asked; print the reply's warnings and what callers lose.
 
     :param client: The client.
     :param path: The route.
@@ -438,22 +439,40 @@ def post_confirming_price(
                 reply = resend_confirming_price(client, path, body, priced, yes, out)
     for warning in reply.get("warnings", []):
         out.print(warning, markup=False)
-    context = shorter_context_line(reply.get("featureCheck"))
+    check = reply.get("featureCheck")
+    if check is not None and "images" in check["warnings"]:
+        out.print("This version doesn't read images; the agent does now.")
+    context = shorter_context_line(check)
     if context is not None:
         out.print(context, markup=False)
     return reply
 
 
-def call_confirming_price(settings: Settings, path: str, body: dict, yes: bool) -> None:
-    """POST *body* with :func:`post_confirming_price` and print the result.
+def follow_deployment(agent: str, deployment_id: str) -> str:
+    """How to see when a deployment serves.
 
-    :param settings: The root options.
-    :param path: Path under ``/api``.
-    :param body: The body, without ``confirmPricePerHourUsd``.
-    :param yes: ``--yes``: confirm without asking.
+    :param agent: The agent's id.
+    :param deployment_id: The deployment's id.
+    :return: The sentence that names the command.
     """
-    with arena(settings) as client:
-        emit_result(post_confirming_price(client, path, body, yes))
+    return f"'arena agent deployments show {deployment_id} --agent {agent}' shows when it serves."
+
+
+def emit_deployment(agent: str, reply: dict, follow: str | None = None) -> None:
+    """Print the deployment revision a deploy, rollback or prompt change started and how to follow it; ``--json`` prints the reply.
+
+    :param agent: The agent's id.
+    :param reply: The new deployment, or a swap that holds it as ``deployment``.
+    :param follow: What to say after it; by default, how to see when it serves.
+    """
+    # A first deploy is the deployment itself; a swap holds it.
+    deployment = reply.get("deployment", reply)
+    if follow is None:
+        follow = follow_deployment(agent, deployment["id"])
+    emit_done(
+        f"Revision {deployment['revision']} is {deployment['phase']} on {deployment['compute']}. {follow}".rstrip(),
+        **reply,
+    )
 
 
 def choose_target(client: ArenaClient, flag: str | None, workload: str) -> str:
@@ -628,36 +647,26 @@ def emit_page(
         console.print(f"More: --cursor {page['nextCursor']}")
 
 
-def find_in_pages(
-    client: ArenaClient,
-    path: str,
-    ref: str,
-    rows_key: str,
-    name_key: str,
-    noun: str,
-    params: dict[str, str | int] | None = None,
-) -> dict:
-    """The row named or numbered ``ref``, walking every page of a list route.
+def every_row(
+    client: ArenaClient, path: str, params: dict[str, str | int] | None = None
+) -> list[dict]:
+    """Every row of a paged list route.
 
     :param client: The client.
     :param path: The list route.
-    :param ref: A name or an id.
-    :param rows_key: The field that holds a page's rows.
-    :param name_key: The field that holds a row's name.
-    :param noun: What a row is, for the error.
     :param params: The list route's filters, if any.
-    :return: The matching row.
+    :return: The rows.
     """
     rows: list[dict] = []
     params = {**(params or {}), "pageSize": 200}
     seen: set[str] = set()
     while True:
         page = client.request("GET", path, params=params)
-        rows.extend(page[rows_key])
+        rows.extend(page["items"])
         cursor = page.get("nextCursor")
         # A null or repeated cursor would page forever; what was read is all there is.
         if not page.get("hasMore") or cursor is None or cursor in seen:
-            return find_row(ref, rows, name_key, noun)
+            return rows
         seen.add(cursor)
         params["cursor"] = cursor
 
@@ -669,6 +678,7 @@ def paged_id(
     name_key: str,
     noun: str,
     params: dict[str, str | int] | None = None,
+    alias_key: str | None = None,
 ) -> str:
     """The id of the row ``ref`` names on a paged list route; an id is used as given.
 
@@ -678,12 +688,14 @@ def paged_id(
     :param name_key: The field that holds a row's name.
     :param noun: What a row is, for the error.
     :param params: The list route's filters, if any.
+    :param alias_key: A second field that names a row, when no row has the name.
     :return: The id.
     :raises ArenaConfigError: No row has the name, or several do.
     """
     if is_ulid(ref):
         return ref
-    return find_in_pages(client, path, ref, "items", name_key, noun, params)["id"]
+    rows = every_row(client, path, params)
+    return find_row(ref, rows, name_key, noun, alias_key=alias_key)["id"]
 
 
 def live_key_id(client: ArenaClient, path: str, key: str, noun: str) -> str:
@@ -703,18 +715,54 @@ def live_key_id(client: ArenaClient, path: str, key: str, noun: str) -> str:
 
 
 def agent_id(client: ArenaClient, ref: str) -> str:
-    """The id of agent *ref*: an id as given, a name looked up once in the agent list.
+    """The id of agent *ref*: an id as given, a name or slug looked up once in the agent list.
 
     :param client: The client.
-    :param ref: An agent id or name.
+    :param ref: An agent id, name or slug.
     :return: The agent's id.
     :raises ArenaConfigError: No agent or several share the name, or Arena can't list agents yet.
     """
     try:
-        return paged_id(client, "agents", ref, "name", "agent")
+        return paged_id(client, "agents", ref, "name", "agent", alias_key="slug")
     except ArenaRouteMissingError as exc:
         msg = f"This Arena server can't look up agents by name yet; use the agent's id, not {ref!r}."
         raise ArenaConfigError(msg) from exc
+
+
+agent_option = click.option(
+    "--agent",
+    "agent_flag",
+    default=None,
+    help=f"Agent id, or a name or slug looked up once; else {AGENT_ENV}, else the saved agent.",
+)
+
+
+def print_chosen(noun: str, ref: str, found: str) -> None:
+    """Say on stderr which one a command acts on; nothing under ``--json``.
+
+    :param noun: What it is.
+    :param ref: What the user named it.
+    :param found: Its id.
+    """
+    if not json_output_enabled():
+        shown = found if found == ref else f"{escape(ref)} ({found})"
+        error_console.print(f"{noun}: {shown}")
+
+
+def chosen_agent(flag: str | None) -> str:
+    """The id of the agent a command acts on, printed on stderr so the user sees which.
+
+    :param flag: The agent the command line names, if any.
+    :return: The agent's id.
+    """
+    ref = resolve_agent(flag, os.environ.get(AGENT_ENV), saved_agent())
+    agent = ref
+    if not is_ulid(ref):
+        settings = click.get_current_context().find_object(Settings)
+        with arena(settings) as client:
+            agent = agent_id(client, ref)
+    print_chosen("agent", ref, agent)
+    return agent
 
 
 def agent_command(func: F) -> F:
@@ -724,29 +772,42 @@ def agent_command(func: F) -> F:
     :return: The wrapped callback.
     """
 
-    @click.option(
-        "--agent",
-        "agent_flag",
-        default=None,
-        help=f"Agent id, or a name looked up once; else {AGENT_ENV}, else the saved agent.",
-    )
+    @agent_option
     @functools.wraps(func)
     def wrapper(*args: object, agent_flag: str | None, **kwargs: object) -> object:
-        try:
-            ref = resolve_agent(agent_flag, os.environ.get(AGENT_ENV), saved_agent())
-        except ArenaConfigError as exc:
-            handle_error(exc)
-        agent = ref
-        if not is_ulid(ref):
-            settings = click.get_current_context().find_object(Settings)
-            with arena(settings) as client:
-                agent = agent_id(client, ref)
-        if not json_output_enabled():
-            shown = agent if agent == ref else f"{ref} ({agent})"
-            error_console.print(f"agent: {shown}")
-        return func(*args, agent=agent, **kwargs)
+        return func(*args, agent=chosen_agent(agent_flag), **kwargs)
 
     return cast("F", wrapper)
+
+
+def cluster_id_of(
+    ctx: click.Context, _param: click.Parameter, ref: str | None
+) -> str | None:
+    """The id of the cluster an argument or option names: an id as given, a name or slug looked up once.
+
+    :param ctx: The command's context.
+    :param _param: The parameter.
+    :param ref: What the user gave, if anything.
+    :return: The id.
+    """
+    if ref is None or is_ulid(ref):
+        return ref
+    with arena(ctx.find_object(Settings)) as client:
+        found = find_row(
+            ref,
+            client.request("GET", "clusters"),
+            "name",
+            "cluster",
+            alias_key="slug",
+            list_command="arena clusters list",
+        )["id"]
+    print_chosen("cluster", ref, found)
+    return found
+
+
+cluster_argument = click.argument(
+    "cluster_id", metavar="CLUSTER", callback=cluster_id_of
+)
 
 
 class ManifestLoader(yaml.SafeLoader):
@@ -854,20 +915,27 @@ def manifest_file_option(func: F) -> F:
 
 
 def model_version_id(client: ArenaClient, agent: str, version: str) -> str:
-    """The id of one of the agent's model versions, from its id or label.
+    """The id of one of the agent's model versions, from its id, label or the name lists show.
 
     :param client: The client.
     :param agent: The agent's id.
-    :param version: The version's id or label.
+    :param version: The version's id, label or display name.
     :return: The id.
-    :raises ArenaConfigError: No version has the label.
+    :raises ArenaConfigError: No version has the name, or several do.
     """
-    # q narrows the pages to versions whose label holds it; the match is exact.
-    return paged_id(
-        client,
-        agent_path(agent, "model-versions"),
+    if is_ulid(version):
+        return version
+    path = agent_path(agent, "model-versions")
+    everything: dict[str, str | int] = {"include": "all"}
+    # q narrows the pages to versions whose label holds it, but doesn't look at display names.
+    rows = every_row(client, path, {**everything, "q": version})
+    if not any(row.get("label") == version for row in rows):
+        rows = every_row(client, path, everything)
+    return find_row(
         version,
+        rows,
         "label",
         "model version",
-        {"include": "all", "q": version},
-    )
+        alias_key="displayName",
+        list_command="arena agent model-versions list",
+    )["id"]

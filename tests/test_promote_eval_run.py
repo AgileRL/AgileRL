@@ -62,7 +62,12 @@ class Promotes(BaseHTTPRequestHandler):
         else:
             self.reply(
                 {
-                    "deployment": {"id": "01JDEPLOYMENT000000000000"},
+                    "deployment": {
+                        "id": "01JDEPLOYMENT000000000000",
+                        "revision": 3,
+                        "phase": "Pending",
+                        "compute": "hosted",
+                    },
                     "warnings": [WARNING],
                     **self.accepted,
                 }

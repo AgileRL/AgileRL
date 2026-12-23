@@ -39,13 +39,16 @@ from agilerl.cli_common import (
     Settings,
     agent_command,
     agent_id,
+    agent_option,
     agent_path,
     arena,
     call,
-    call_confirming_price,
+    chosen_agent,
     confirm,
+    emit_deployment,
     emit_page,
     file_option,
+    follow_deployment,
     model_version_id,
     page_options,
     post_confirming_price,
@@ -331,11 +334,15 @@ def summary_row(row: dict) -> dict:
 
 
 @agent_group.command("show")
-@agent_command
+@click.argument("agent", required=False)
+@agent_option
 @click.pass_obj
-def agent_show(settings: Settings, agent: str) -> None:
-    """Show the agent and its live deployment: version, compute and state."""
-    call(settings, "GET", agent_path(agent))
+def agent_show(settings: Settings, agent: str | None, agent_flag: str | None) -> None:
+    """Show AGENT, else the current agent, and its live deployment: version, compute and state."""
+    if agent is not None and agent_flag is not None:
+        msg = "Give AGENT or --agent, not both."
+        raise click.UsageError(msg)
+    call(settings, "GET", agent_path(chosen_agent(agent or agent_flag)))
 
 
 @agent_group.command("settings")
@@ -505,7 +512,12 @@ def serving_url(client: ArenaClient, view: dict) -> str:
     :param client: The client.
     :param view: ``GET agents/{id}``.
     :return: The URL ``/v1/chat/completions`` hangs off.
+    :raises ArenaConfigError: The agent has no deployment, so nothing answers for it.
     """
+    # currentDeploymentId stays null until a first deployment serves; the phase is null only without one.
+    if view["deploymentPhase"] is None:
+        msg = "This agent has no deployment, so nothing answers its calls. Run 'arena agent deploy' first."
+        raise ArenaConfigError(msg)
     return view.get("url") or client.base_url
 
 
@@ -846,7 +858,7 @@ def deploy(
         reply = post_confirming_price(
             client, agent_path(agent, "deployments"), body, yes
         )
-    emit_result(reply)
+    emit_deployment(agent, reply)
 
 
 @agent_group.command("stop")
@@ -856,7 +868,14 @@ def deploy(
 def stop(settings: Settings, agent: str, yes: bool) -> None:
     """Stop serving. The URL answers again after 'arena agent start'."""
     confirm(f"Stop serving agent {agent}?", yes)
-    call(settings, "POST", agent_path(agent, "deployments", "current", "stop"))
+    with arena(settings) as client:
+        stopping = client.request(
+            "POST", agent_path(agent, "deployments", "current", "stop")
+        )
+    emit_done(
+        f"Stopping revision {stopping['revision']}. 'arena agent start --agent {agent}' serves it again.",
+        **stopping,
+    )
 
 
 @agent_group.command("start")
@@ -866,7 +885,12 @@ def stop(settings: Settings, agent: str, yes: bool) -> None:
 def start(settings: Settings, agent: str, yes: bool) -> None:
     """Serve the stopped deployment again. On GPUs, confirm the hourly price it bills."""
     path = agent_path(agent, "deployments", "current", "start")
-    call_confirming_price(settings, path, {}, yes)
+    with arena(settings) as client:
+        starting = post_confirming_price(client, path, {}, yes)
+    emit_done(
+        f"Starting revision {starting['revision']}. {follow_deployment(agent, starting['id'])}",
+        **starting,
+    )
 
 
 @agent_group.group("deployments")
@@ -1077,7 +1101,10 @@ def managed_usage(settings: Settings, agent: str, window: str | None) -> None:
 def rollback(settings: Settings, agent: str, yes: bool) -> None:
     """Serve the previous deployment revision again, with its model and prompt."""
     confirm(f"Roll agent {agent} back?", yes)
-    call_confirming_price(settings, agent_path(agent, "rollback"), {}, yes)
+    with arena(settings) as client:
+        emit_deployment(
+            agent, post_confirming_price(client, agent_path(agent, "rollback"), {}, yes)
+        )
 
 
 @agent_group.group("traces")
