@@ -809,6 +809,59 @@ def test_an_aws_cluster_behind_on_cilium_signs_in_and_upgrades_it_first(
     assert arena.paths()[-1] == ("POST", f"clusters/{CLUSTER}/operator-upgrade")
 
 
+def test_cilium_upgrade_refuses_when_work_is_live(
+    arena: FakeArena,
+    aws_cluster: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}/operator-upgrade")] = {
+        **OPERATOR_UPGRADE,
+        "liveWork": True,
+    }
+    report_cilium(arena, {"agentVersions": ["v1.20.2"], "mixedRevisions": False})
+    cluster = FakeHelmCluster({"node-a": (OLD, OLD)}, "1.20.2")
+    monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
+    monkeypatch.setattr(aws_provider, "resolve_aws_executable", lambda: "aws")
+    monkeypatch.setattr(
+        aws_provider,
+        "write_eks_kubeconfig",
+        lambda _name, _region, path: path.write_text(
+            yaml.safe_dump({"clusters": [{"cluster": {"server": "https://eks.test"}}]})
+        ),
+    )
+    monkeypatch.setattr(
+        aws_provider,
+        "upgrade_cilium",
+        lambda **kwargs: upgrade_cilium(**kwargs, run=cluster, sleep=lambda _: None),
+    )
+
+    result = run("upgrade", CLUSTER, "--yes")
+
+    assert result.exit_code != 0
+    assert (
+        "Training runs, evaluations, deployments or dataset imports are live on this "
+        "cluster. Upgrade its Cilium and operator once they have ended."
+    ) in " ".join(result.output.split())
+    assert cluster.steps == []
+    assert ("POST", f"clusters/{CLUSTER}/operator-upgrade") not in arena.paths()
+
+
+def test_upgrade_live_work_notice_names_dataset_imports(arena: FakeArena) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = CLUSTER_VIEW
+    arena.routes[("GET", f"clusters/{CLUSTER}/operator-upgrade")] = {
+        **OPERATOR_UPGRADE,
+        "liveWork": True,
+    }
+    arena.routes[("POST", f"clusters/{CLUSTER}/operator-upgrade")] = OPERATOR_UPGRADE
+
+    result = run("upgrade", CLUSTER, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "training runs, evaluations, deployments and dataset imports end."
+    ) in " ".join(result.output.split())
+
+
 @pytest.mark.parametrize(
     ("outcome", "says"),
     [("deregistering", "removing its job namespaces"), ("archived", "helm uninstall")],
@@ -1627,8 +1680,9 @@ def test_destroy_goes_on_when_the_cluster_is_already_disabled_or_removed_in_aren
 
 
 LIVE_WORK = (
-    "Training runs, evaluations or deployments are still live on this cluster. "
-    "Stop them and wait for their machines to be released, then disable it."
+    "Training runs, evaluations, deployments or dataset imports are still live on "
+    "this cluster. Stop them and wait for their machines to be released, then "
+    "disable it."
 )
 
 

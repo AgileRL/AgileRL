@@ -93,8 +93,8 @@ CLUSTER_SECTIONS = (
 )
 DEFAULT_WAIT_SECONDS = 900.0
 CILIUM_LIVE_WORK = (
-    "Training runs, evaluations or deployments are live on this cluster. Upgrade "
-    "its Cilium and operator once they have ended."
+    "Training runs, evaluations, deployments or dataset imports are live on this "
+    "cluster. Upgrade its Cilium and operator once they have ended."
 )
 
 
@@ -832,7 +832,7 @@ def cluster_upgrade(
         if view.get("liveWork") and not json_output_enabled():
             console.print(
                 "Work is live on the cluster: Arena refuses the upgrade until its "
-                "training runs, evaluations and deployments end."
+                "training runs, evaluations, deployments and dataset imports end."
             )
         confirm(f"Upgrade the operator on cluster {cluster_id}?", yes)
         body = {"rbacApplied": True} if rbac_applied else {}
