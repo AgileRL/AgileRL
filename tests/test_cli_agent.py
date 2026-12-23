@@ -1,18 +1,27 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
-"""`arena agent deploy` sends main's `PromoteBody`, and shows Arena's refusal of a retired model."""
+"""`arena agent deploy` sends main's `PromoteBody`, and shows Arena's refusal of a retired model.
+
+`arena agent create -f` creates an agent on a cluster's own provider account.
+"""
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import httpx
 import pytest
-from click.testing import CliRunner
+import yaml
+from click.testing import CliRunner, Result
 
 from agilerl.cli import main, serving_fit_rows
 from agilerl.cli_agent import deploy_body, deploy_target
@@ -234,3 +243,147 @@ def test_sdk_deploy_of_a_retired_model_raises_arenas_refusal() -> None:
 
     with pytest.raises(ArenaError, match=re.escape(RETIRED_REFUSAL["description"])):
         Arena(client).deployments.deploy(AGENT, base_model=RETIRED)
+
+
+class RecordingArena(ThreadingHTTPServer):
+    """Arena on loopback: lists ``TARGETS`` as compute, creates every agent, and records each request."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, object]] = []
+        arena = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self) -> None:
+                length = int(self.headers.get("Content-Length", 0))
+                sent = json.loads(self.rfile.read(length)) if length else None
+                arena.requests.append((self.command, self.path, sent))
+                created = {"id": "01JAGENT000000000000000000", "name": "support-bot"}
+                body = json.dumps(
+                    TARGETS if self.path == "/api/compute" else created
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = answer
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+
+
+@contextmanager
+def listening() -> Iterator[RecordingArena]:
+    server = RecordingArena()
+    # A short poll, so shutdown returns at once.
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def recording_arena() -> Iterator[RecordingArena]:
+    with listening() as server:
+        yield server
+
+
+def create(arena: RecordingArena, directory: Path, serving: dict) -> Result:
+    """Run ``arena agent create -f`` on a manifest with *serving*, saved in *directory*."""
+    manifest = directory / "agent.yaml"
+    manifest.write_text(
+        yaml.safe_dump(
+            {
+                "name": "support-bot",
+                "model": {"base": "openai/gpt-oss-120b"},
+                "serving": serving,
+            }
+        )
+    )
+    url = f"http://127.0.0.1:{arena.server_address[1]}"
+    options = ["--api-key", "cli-key", "--base-url", url]
+    return CliRunner().invoke(main, [*options, "agent", "create", "-f", str(manifest)])
+
+
+def warm_cli() -> None:
+    """Run one refused create: the first command in a process loads the CLI's commands and its HTTP client.
+
+    Called at import, so collection pays for it and no test's timing does.
+    """
+    with listening() as server, TemporaryDirectory() as directory:
+        create(server, Path(directory), {"mode": "spot"})
+
+
+warm_cli()
+
+
+def test_create_on_a_clusters_own_provider_account_posts_the_agent_once(
+    recording_arena: RecordingArena, tmp_path: Path
+) -> None:
+    result = create(
+        recording_arena, tmp_path, {"compute": "edge-serve", "cluster_llm": True}
+    )
+
+    assert result.exit_code == 0, result.output
+    posts = [
+        (path, body)
+        for method, path, body in recording_arena.requests
+        if method == "POST"
+    ]
+    assert posts == [
+        (
+            "/api/agents",
+            {
+                "name": "support-bot",
+                "baseModel": "openai/gpt-oss-120b",
+                "deploymentType": "byoc",
+                "clusterId": DEPLOY_CLUSTER["id"],
+                "clusterLlm": True,
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "serving",
+    [
+        pytest.param({}, id="no-compute"),
+        pytest.param({"compute": "hosted"}, id="hosted"),
+        pytest.param({"compute": "edge-serve", "mode": "dedicated"}, id="mode"),
+        pytest.param({"mode": "managed"}, id="managed-without-compute"),
+        pytest.param(
+            {"compute": "edge-serve", "resource_class": "l4"}, id="resource-class"
+        ),
+        pytest.param({"compute": "edge-serve", "gpu_type": "l4"}, id="gpu-type"),
+    ],
+)
+def test_create_with_cluster_llm_and_other_serving_choices_stops_before_any_request(
+    recording_arena: RecordingArena, tmp_path: Path, serving: dict[str, str]
+) -> None:
+    result = create(recording_arena, tmp_path, {**serving, "cluster_llm": True})
+
+    assert result.exit_code == 2, result.output
+    assert (
+        "serving.cluster_llm needs compute, the name of one of your clusters, and takes no mode, resource_class or gpu_type."
+        in result.stderr
+    )
+    assert recording_arena.requests == []
+
+
+@pytest.mark.parametrize("value", ["true", 1, None], ids=["text", "number", "empty"])
+def test_create_with_cluster_llm_neither_true_nor_false_stops_before_any_request(
+    recording_arena: RecordingArena, tmp_path: Path, value: object
+) -> None:
+    result = create(
+        recording_arena, tmp_path, {"compute": "edge-serve", "cluster_llm": value}
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "serving.cluster_llm must be true or false." in result.stderr
+    assert recording_arena.requests == []

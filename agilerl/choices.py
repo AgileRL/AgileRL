@@ -386,7 +386,7 @@ MODEL_FIELDS_SET_ELSEWHERE = {
 
 
 def serving_fields(serving: object, checkpoint: bool) -> dict[str, Any]:
-    """The create route's ``deploymentType``, ``resourceClassName`` and ``gpuType`` for a manifest's ``serving`` block.
+    """The create route's deployment fields for a manifest's ``serving`` block.
 
     Compute on a cluster is ``byoc``; the command looks up its ``clusterId`` by name.
 
@@ -400,12 +400,22 @@ def serving_fields(serving: object, checkpoint: bool) -> dict[str, Any]:
     if not isinstance(serving, dict):
         msg = "serving must be a mapping of fields."
         raise click.UsageError(msg)
-    unknown = sorted(set(serving) - {"mode", "compute", "resource_class", "gpu_type"})
+    gpu_fields = {"mode", "resource_class", "gpu_type"}
+    unknown = sorted(set(serving) - gpu_fields - {"compute", "cluster_llm"})
     if unknown:
-        msg = f"serving.{unknown[0]} can't be set by create; serving takes compute, mode, resource_class and gpu_type."
+        msg = f"serving.{unknown[0]} can't be set by create; serving takes compute, mode, resource_class, gpu_type and cluster_llm."
         raise click.UsageError(msg)
-    mode = serving.get("mode")
     on_hosted = serving.get("compute") in (None, HOSTED)
+    cluster_llm = serving.get("cluster_llm", False)
+    if not isinstance(cluster_llm, bool):
+        msg = "serving.cluster_llm must be true or false."
+        raise click.UsageError(msg)
+    if cluster_llm:
+        if on_hosted or gpu_fields & set(serving):
+            msg = "serving.cluster_llm needs compute, the name of one of your clusters, and takes no mode, resource_class or gpu_type."
+            raise click.UsageError(msg)
+        return {"deploymentType": "byoc", "clusterLlm": True}
+    mode = serving.get("mode")
     if mode == "managed":
         if not on_hosted or "resource_class" in serving or "gpu_type" in serving:
             msg = "serving mode managed runs on hosted and takes no resource_class or gpu_type."

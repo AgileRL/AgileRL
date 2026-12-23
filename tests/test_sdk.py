@@ -133,6 +133,54 @@ def test_create_by_gpu_type_sends_the_type() -> None:
     }
 
 
+def test_create_on_a_clusters_own_provider_account_sends_cluster_llm() -> None:
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).agents.create(
+        "support-bot",
+        base_model="openai/gpt-oss-120b",
+        deployment_type="byoc",
+        cluster_id="01JC0000000000000000000001",
+        cluster_llm=True,
+    )
+
+    body = json.loads(sent[0].content)
+    assert body == {
+        "name": "support-bot",
+        "description": None,
+        "baseModel": "openai/gpt-oss-120b",
+        "deploymentType": "byoc",
+        "clusterId": "01JC0000000000000000000001",
+        "clusterLlm": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "choice", [{}, {"cluster_llm": False}], ids=["left-out", "false"]
+)
+def test_create_on_a_cluster_without_cluster_llm_leaves_it_out(
+    choice: dict[str, bool],
+) -> None:
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).agents.create(
+        "support-bot",
+        base_model="Qwen/Qwen3.5-4B",
+        deployment_type="byoc",
+        cluster_id="01JC0000000000000000000001",
+        **choice,
+    )
+
+    body = json.loads(sent[0].content)
+    assert body == {
+        "name": "support-bot",
+        "description": None,
+        "baseModel": "Qwen/Qwen3.5-4B",
+        "deploymentType": "byoc",
+        "clusterId": "01JC0000000000000000000001",
+    }
+
+
 def test_a_run_created_to_replace_another_names_it_and_a_plain_one_does_not() -> None:
     sent: list[httpx.Request] = []
     arena = arena_recording(sent)

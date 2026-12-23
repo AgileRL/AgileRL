@@ -636,6 +636,49 @@ def test_manifest_create_serving_on_a_cluster_sends_deployment_type_byoc() -> No
     assert body == {"baseModel": "Qwen/Qwen3.5-9B", "deploymentType": "byoc"}
 
 
+def test_manifest_create_cluster_llm_sends_deployment_type_byoc_and_cluster_llm() -> (
+    None
+):
+    manifest = {
+        "name": "support-bot",
+        "model": {"base": "openai/gpt-oss-120b"},
+        "serving": {"compute": "my-cluster", "cluster_llm": True},
+    }
+
+    body, _ = manifest_create(manifest)
+
+    assert body == {
+        "name": "support-bot",
+        "baseModel": "openai/gpt-oss-120b",
+        "deploymentType": "byoc",
+        "clusterLlm": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("serving", "sent"),
+    [
+        (
+            {"compute": "gpu-cluster-1", "gpu_type": "l4"},
+            {"deploymentType": "byoc", "gpuType": "l4"},
+        ),
+        ({"mode": "managed"}, {"deploymentType": "managed"}),
+    ],
+    ids=["cluster", "managed"],
+)
+def test_manifest_create_cluster_llm_false_is_the_same_as_leaving_it_out(
+    serving: dict[str, str], sent: dict[str, str]
+) -> None:
+    manifest = {
+        "model": {"base": "Qwen/Qwen3.5-9B"},
+        "serving": {**serving, "cluster_llm": False},
+    }
+
+    body, _ = manifest_create(manifest)
+
+    assert body == {"baseModel": "Qwen/Qwen3.5-9B", **sent}
+
+
 @pytest.mark.parametrize(
     "serving",
     [
@@ -717,6 +760,18 @@ def test_manifest_create_unknown_serving_field_is_named() -> None:
     }
 
     with pytest.raises(click.UsageError, match="replicas"):
+        manifest_create(manifest)
+
+
+def test_manifest_create_unknown_serving_field_lists_cluster_llm_among_the_fields() -> (
+    None
+):
+    manifest = {
+        "model": {"base": "Qwen/Qwen3.5-9B"},
+        "serving": {"mode": "managed", "replicas": 2},
+    }
+
+    with pytest.raises(click.UsageError, match=r"serving takes .*\bcluster_llm\b"):
         manifest_create(manifest)
 
 

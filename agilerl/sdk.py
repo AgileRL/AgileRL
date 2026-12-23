@@ -438,6 +438,7 @@ class Agents:
         resource_class_name: str | None = None,
         confirm_price_per_hour_usd: float | None = None,
         gpu_type: str | None = None,
+        cluster_llm: bool = False,
     ) -> Agent:
         """Create an agent on a model or a checkpoint; give at most one of the three, or none for Arena's default model.
 
@@ -454,6 +455,7 @@ class Agents:
         :param gpu_type: A GPU type instead of a class, e.g. ``l4``: Arena picks the fewest GPUs of it that fit.
         :param confirm_price_per_hour_usd: The hourly price a GPU first deployment bills, as Arena's
             409 ``PriceNotConfirmed`` names it.
+        :param cluster_llm: Serve a ``byoc`` agent through the cluster's own model provider account, on no GPUs.
         :return: The agent, with its first deployment, or None when it has none.
         :raises ValueError: When more than one of base_model, managed_model and model_version_id is given.
         """
@@ -474,6 +476,7 @@ class Agents:
                 resourceClassName=resource_class_name,
                 gpuType=gpu_type,
                 confirmPricePerHourUsd=confirm_price_per_hour_usd,
+                clusterLlm=cluster_llm or None,
             ),
         }
         return self.client.request("POST", "agents", json=body)

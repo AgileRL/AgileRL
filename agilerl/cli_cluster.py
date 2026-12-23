@@ -296,7 +296,16 @@ def cluster_update(
     body = merge(
         read_manifest(file) if file else {}, {"sandboxRegistry": sandbox_registry}
     )
-    call(settings, "PATCH", cluster_path(cluster_id), json=body)
+    with arena(settings) as client:
+        updated = client.request("PATCH", cluster_path(cluster_id), json=body)
+    emit_result(updated)
+    # Older APIs send no llmUpgradePending.
+    if "ownLlm" in body and updated.get("operator", {}).get("llmUpgradePending"):
+        error_console.print(
+            f"Run 'arena clusters upgrade {cluster_id}' to apply the change to ownLlm.",
+            markup=False,
+            soft_wrap=True,
+        )
 
 
 @clusters_group.command("remove")
