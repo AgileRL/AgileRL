@@ -760,6 +760,62 @@ def test_quote_shows_an_estimated_held_out_count_as_about_that_many(
     assert json.loads(raw.output)["evals"][0]["heldOutRowsEstimated"] is True
 
 
+def quoting_judges(judges: list[dict[str, Any] | None]) -> dict[str, Any]:
+    """``QUOTE`` with one eval line per judge in ``judges``, as Arena sends it."""
+    refunds = QUOTE["evals"][0]
+    lines = [
+        {**refunds, "name": f"eval-{index}", "judge": judge}
+        for index, judge in enumerate(judges)
+    ]
+    return {**QUOTE, "evals": lines}
+
+
+@pytest.mark.parametrize("json_flag", [(), ("--json",)], ids=["default", "json"])
+def test_quote_prints_each_lines_judge(
+    fake_arena: FakeArena, json_flag: tuple[str, ...]
+) -> None:
+    """``arena agent eval --quote`` prints each eval line's judge as Arena returns it."""
+    judges = [
+        {
+            "model": "moonshotai/Kimi-K3.1-Pro",
+            "inputUsdPerMtok": 2.4,
+            "outputUsdPerMtok": 12.0,
+        },
+        {"model": "gpt-5-mini", "inputUsdPerMtok": 0.0, "outputUsdPerMtok": 0.0},
+        None,
+    ]
+    fake_arena.quote = quoting_judges(judges)
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *json_flag,
+            *("agent", "eval", "--suite", "release", "--version", MODEL),
+            *("--quote", "--agent", AGENT),
+        ],
+        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": fake_arena.url},
+    )
+
+    assert result.exit_code == 0, result.output
+    for judge in judges:
+        assert f'"judge": {json.dumps(judge)}' in result.output
+
+
+def test_quote_from_an_arena_that_sends_no_judge_per_line_still_prints(
+    fake_arena: FakeArena,
+) -> None:
+    """``arena agent eval --quote`` still prints a quote whose eval lines carry no ``judge`` field."""
+    assert all("judge" not in line for line in fake_arena.quote["evals"])
+
+    result = run(
+        fake_arena, "eval", "--suite", "release", "--version", MODEL, "--quote"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "refunds" in result.output
+    assert "4.65" in result.output
+
+
 def test_eval_runs_list_with_no_flags_prints_the_runs(fake_arena: FakeArena) -> None:
     """L2: with no --page-size or --cursor the list still asks for a page, not Arena's bare array."""
     result = run(fake_arena, "eval-runs", "list")

@@ -1203,7 +1203,7 @@ class EvalSuiteRuns:
         :param harness: The harness environment evals play, ``NAME`` or ``NAME@VERSION``; ``None`` plays none unless ``harness_config`` names one.
         :param harness_config: ``NAME``, ``NAME:vN`` or ``NAME:v0``.
         :param prompt: The system prompt its evals on prompt-and-answer datasets send, ``NAME`` or ``NAME:vN``; ``"none"`` sends none, ``None`` is Arena's default.
-        :return: Each eval's line, each scored model version's GPU price, the judge's prices and the total.
+        :return: Each eval's line with the judge that scores it and that judge's prices, each scored model version's GPU price, and the total.
         """
         body = suite_run_body(
             model_version_id,
