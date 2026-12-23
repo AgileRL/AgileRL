@@ -8,6 +8,7 @@
   "min_kubernetes_version": "1.30",
   "providers": {
     "nebius": {
+      "offered": true,
       "host_machine": "cpu-d3/2vcpu-8gb",
       "shared_filesystem": {
         "provision": false,
@@ -38,6 +39,7 @@
       ]
     },
     "aws": {
+      "offered": true,
       "host_machine": "t3.xlarge",
       "network_blocks": [
         "10.128.0.0/12",
@@ -76,6 +78,7 @@
       ]
     },
     "gcp": {
+      "offered": true,
       "host_machine": "e2-standard-4",
       "network_blocks": [
         "10.64.0.0/15",
@@ -148,6 +151,7 @@
       ]
     },
     "azure": {
+      "offered": false,
       "host_machine": "Standard_D4s_v5",
       "network_blocks": [
         "10.128.0.0/12",
@@ -161,9 +165,19 @@
       "shared_filesystem": {
         "provision": false
       },
-      "regions": [],
+      "regions": [
+        {"name": "eastus2", "default_gpu_type": "Standard_NC40ads_H100_v5"},
+        {"name": "westus3", "default_gpu_type": "Standard_NC40ads_H100_v5"},
+        {"name": "swedencentral", "default_gpu_type": "Standard_NC40ads_H100_v5"},
+        {"name": "uksouth", "default_gpu_type": "Standard_NC40ads_H100_v5"}
+      ],
       "default_gpu_type": null,
-      "gpu_types": []
+      "gpu_types": [
+        {"name": "Standard_NC40ads_H100_v5", "gpu": "nvidia-h100-nvl", "gpus": 1, "cpus": 40, "memory_gib": 320, "vram_gib": 94, "regions": ["eastus2", "westus3", "swedencentral", "uksouth"]},
+        {"name": "Standard_ND96isr_H100_v5", "gpu": "nvidia-h100-80gb", "gpus": 8, "cpus": 96, "memory_gib": 1900, "vram_gib": 80, "regions": ["eastus2", "westus3", "swedencentral", "uksouth"]},
+        {"name": "Standard_ND96isr_H200_v5", "gpu": "nvidia-h200", "gpus": 8, "cpus": 96, "memory_gib": 1850, "vram_gib": 141, "regions": ["eastus2", "westus3", "swedencentral", "uksouth"]},
+        {"name": "Standard_NC24ads_A100_v4", "gpu": "nvidia-a100-80gb", "gpus": 1, "cpus": 24, "memory_gib": 220, "vram_gib": 80, "regions": ["eastus2", "westus3", "swedencentral", "uksouth"]}
+      ]
     }
   }
 }

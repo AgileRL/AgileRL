@@ -2359,3 +2359,27 @@ def test_a_failed_plan_keeps_its_error_and_says_nothing_about_billing(
     assert "billing" not in output
     assert "partly built" not in output
     assert "apply" not in ran, "nothing is applied after a failed plan"
+
+
+def test_providers_prints_every_cloud_the_api_lists(arena: FakeArena) -> None:
+    listed = [
+        {
+            "provider": provider,
+            "regions": [{"name": region, "defaultGpuInstanceType": machine}],
+            "gpuInstanceTypes": [],
+            "defaultGpuInstanceType": None,
+            "jobVmCacheDiskGib": 750,
+        }
+        for provider, region, machine in [
+            ("nebius", "eu-north1", "gpu-h100-sxm/1gpu-16vcpu-200gb"),
+            ("aws", "eu-west-2", "g6.12xlarge"),
+            ("gcp", "europe-west4", "g2-standard-8"),
+            ("azure", "eastus2", "Standard_NC40ads_H100_v5"),
+        ]
+    ]
+    arena.routes[("GET", "clusters/providers")] = listed
+
+    result = CliRunner().invoke(main, ["--json", "clusters", "providers"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == listed

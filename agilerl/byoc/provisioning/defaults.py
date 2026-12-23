@@ -62,6 +62,8 @@ class RegionDefaults(Record):
 class ProviderDefaults(Record):
     """What one cloud's clusters default to."""
 
+    # Whether Arena lists the provider and registers clusters on it.
+    offered: bool
     regions: tuple[RegionDefaults, ...]
     default_gpu_type: str | None
     gpu_types: tuple[GpuType, ...]
