@@ -1,17 +1,26 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
-"""`arena agent deploy` sends main's `PromoteBody`."""
+"""`arena agent deploy` sends main's `PromoteBody`, and shows Arena's refusal of a retired model."""
 
 from __future__ import annotations
 
+import re
+import threading
+from collections.abc import Iterator
+from typing import Any
+
+import httpx
 import pytest
 from click.testing import CliRunner
 
 from agilerl.cli import main, serving_fit_rows
 from agilerl.cli_agent import deploy_body, deploy_target
 from agilerl.cli_common import confirmed
-from agilerl.exceptions import ArenaConfigError
+from agilerl.client import ArenaClient
+from agilerl.exceptions import ArenaConfigError, ArenaError
+from agilerl.sdk import Arena
+from tests.test_cli_command_cleanup import AGENT, ROOT, FakeArena
 
 VERSION = "01JEXAMPLEVERSION000000000"
 HOSTED = {
@@ -37,6 +46,33 @@ DEPLOY_CLUSTER = {
 }
 TARGETS = [HOSTED, TRAIN_CLUSTER, DEPLOY_CLUSTER]
 CLUSTER_TARGET = {"kind": "cluster", "clusterId": DEPLOY_CLUSTER["id"]}
+RETIRED = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+# Arena's 400 for a switch to a retired managed model (AF14.880 D2), word for word.
+RETIRED_REFUSAL = {
+    "error": "Bad Request",
+    "description": (
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017 is retired. "
+        "Use deepseek-ai/DeepSeek-V4.1-Flash-1214 instead."
+    ),
+}
+
+
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    server = FakeArena()
+    # A short poll, so shutdown returns at once.
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def refuse_retired(_query: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    """Arena's answer to a deploy, or its check, naming ``RETIRED``."""
+    return 400, RETIRED_REFUSAL
 
 
 def test_the_hosted_flag_is_the_hosted_target() -> None:
@@ -170,3 +206,31 @@ def test_deploy_help_explains_gpu_class_and_context_defaults() -> None:
     assert "sizes the engine for the base model's full context" in words
     assert "a smaller limit" in words
     assert "A swap can reuse the live engine" in words
+
+
+def test_deploy_of_a_retired_model_exits_non_zero_printing_arenas_refusal(
+    arena: FakeArena,
+) -> None:
+    """AF14.880 promise 10: the CLI shows Arena's refusal word for word."""
+    arena.routes[("POST", f"{ROOT}/deployments")] = refuse_retired
+    arena.routes[("POST", f"{ROOT}/deployments/check")] = refuse_retired
+
+    result = arena.agent("deploy", "--base-model", RETIRED, "--yes")
+
+    assert result.exit_code != 0, result.output
+    assert RETIRED_REFUSAL["description"] in " ".join(result.output.split())
+
+
+def test_sdk_deploy_of_a_retired_model_raises_arenas_refusal() -> None:
+    """AF14.880 promise 10: the SDK raises ``ArenaError`` with Arena's refusal."""
+
+    def answer(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json=RETIRED_REFUSAL)
+
+    client = ArenaClient(api_key="test-key", base_url="https://arena.test")
+    client.http = httpx.Client(
+        base_url="https://arena.test/api", transport=httpx.MockTransport(answer)
+    )
+
+    with pytest.raises(ArenaError, match=re.escape(RETIRED_REFUSAL["description"])):
+        Arena(client).deployments.deploy(AGENT, base_model=RETIRED)
