@@ -406,7 +406,7 @@ class BaseModels:
     def get(self, hub_id: str) -> BaseModel:
         """One base model.
 
-        :param hub_id: Its Hugging Face id, e.g. ``Qwen/Qwen3-8B``.
+        :param hub_id: Its Hugging Face id, e.g. ``Qwen/Qwen3.6-35B-A3B``.
         :return: The model.
         """
         # The route takes the hub id's slash as a path separator.

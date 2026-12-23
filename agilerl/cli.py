@@ -523,7 +523,7 @@ def schema(settings: Settings, name: str) -> None:
 @click.argument("training_type")
 @click.pass_obj
 def template(settings: Settings, training_type: str) -> None:
-    """Print a starting training manifest: TRAINING_TYPE (supervised, preference, reinforcement or distillation) set, every other field commented."""
+    """Print a starting training manifest: TRAINING_TYPE (supervised, preference, reinforcement or distillation) set, the other top-level fields commented."""
     schema = served_schema(settings, "training", offline_ok=True)
     kinds = schema["properties"]["training_type"]["enum"]
     if training_type not in kinds:
@@ -575,7 +575,7 @@ def base_models_list(settings: Settings) -> None:
 @click.argument("hub_id")
 @click.pass_obj
 def base_models_show(settings: Settings, hub_id: str) -> None:
-    """Show base model HUB_ID (e.g. Qwen/Qwen3-8B), how it can be served, and what a dedicated deploy gets."""
+    """Show base model HUB_ID (e.g. Qwen/Qwen3.6-35B-A3B), how it can be served, and what a dedicated deploy gets."""
     with arena(settings) as client:
         # The route takes the hub id's slash as a path separator.
         model = client.request("GET", f"base-models/{quote(hub_id, safe='/')}")

@@ -24,9 +24,9 @@ It's fast, too: in our [benchmarks](https://agilerl.com/blog/arena-finishes-awm-
 ## What the CLI gives you
 
 - **Agents as the unit of work.** Each agent has one URL, its keys, its datasets, its training runs and its evals. `arena agent use NAME` picks the one later commands act on.
-- **Training from a short manifest.** Write the kind of training (`training_type`: supervised, preference, reinforcement or distillation), a dataset or environment, and a rubric for reinforcement; Arena chooses every hyperparameter. Every manifest field is also a flag of `arena agent train`, and `--dry-run` checks it before anything runs.
+- **Training from a short manifest.** Write the kind of training (`training_type`: supervised, preference, reinforcement or distillation), a dataset or environment, and a rubric for reinforcement; Arena chooses every hyperparameter. Every manifest field is also a flag of `arena agent train`, and `--quote` checks it before anything runs.
 - **Serve, evaluate, promote.** Deploy the agent, evaluate a trained version against what it serves, and promote or roll back behind the same URL.
-- **Your own clusters.** Run training, evals and dedicated serving on a cluster in your cloud: `arena targets` lists where work can go.
+- **Your own clusters.** Run training, evals and dedicated serving on a cluster in your cloud: `arena compute list` shows where work can go.
 - **A Python SDK.** Use `from agilerl import ArenaClient` in scripts, notebooks and CI.
 
 ## Install
@@ -46,7 +46,7 @@ Log in once, pick an agent, then train it:
 ```bash
 arena login
 arena agent use support-bot
-arena agent train --training-type supervised --dataset support-chats --dry-run
+arena agent train --training-type supervised --dataset support-chats --quote
 arena agent train --training-type supervised --dataset support-chats
 ```
 

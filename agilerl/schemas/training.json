@@ -261,7 +261,7 @@
         }
       ],
       "default": null,
-      "description": "The GPU shape to run on, e.g. a100-80x4. Default: the cheapest one on the compute that fits.",
+      "description": "The GPU shape to run on, e.g. l40sx4. Default: the cheapest one on the compute that fits.",
       "title": "Resource Class"
     },
     "gpus": {

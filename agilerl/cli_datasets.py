@@ -48,6 +48,13 @@ from agilerl.output import emit_result, held_out_shown, json_output_enabled
 logger = logging.getLogger(__name__)
 
 DATASET_KINDS = ("traces", "sft", "preference", "reasoning")
+COLUMNS_HELP = (
+    "Column roles as JSON: Arena's role names to your column names. "
+    'sft: \'{"format": "prompt_target", "prompt": "COLUMN", "target": "COLUMN"}\' '
+    'or \'{"format": "conversation", "messages": "COLUMN"}\'; '
+    'preference: \'{"prompt": "COLUMN", "chosen": "COLUMN", "rejected": "COLUMN"}\'; '
+    'reasoning: \'{"question": "COLUMN", "answer": "COLUMN"}\'; not for traces.'
+)
 # The largest file one request takes; a larger one goes in parts.
 SINGLE_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024
 # Part URLs asked for at once, as many as an upload's start gives.
@@ -127,7 +134,7 @@ def datasets_show(settings: Settings, agent: str, dataset: str) -> None:
 @click.option(
     "--columns",
     default=None,
-    help='Column roles as JSON, e.g. \'{"prompt": "question"}\'; not for traces.',
+    help=COLUMNS_HELP,
 )
 @click.option("--description", default=None, help="What the dataset holds.")
 @agent_command
@@ -686,7 +693,7 @@ def put_to_store(client: ArenaClient, url: str, body: bytes) -> httpx.Response:
 )
 @click.option("--config", "hf_config", default=None, help="The Hugging Face config.")
 @click.option("--split", default=None, help="One split; default: all of them.")
-@click.option("--columns", default=None, help="Column roles as JSON; not for traces.")
+@click.option("--columns", default=None, help=COLUMNS_HELP)
 @click.option("--description", default=None, help="What the dataset holds.")
 @agent_command
 @click.pass_obj
@@ -1201,7 +1208,7 @@ def datasets_rows(
 
     A traces dataset's rows show in the columns Arena gives it, the same as
     the web app's: Received, Conversation, Response, Model, Session, Split,
-    and Score when it has scores. The stored rows are in its export.
+    and Score when it has scores.
 
     A row of the live traces not yet saved to a file has a state: open while
     its conversation goes on, closed once it has ended. Training and evals
@@ -1338,7 +1345,7 @@ def datasets_pin(
     "--fraction",
     type=click.FloatRange(0, 1, max_open=True),
     default=None,
-    help="The fraction held out for evals (0.2 holds out 20%, training on 80%).",
+    help="The fraction held out for evals, from 0 up to but not including 1 (0.2 holds out 20%, training on 80%).",
 )
 @click.option("--reshuffle", is_flag=True, help="Pick a new seed: rows change sides.")
 @click.option(
