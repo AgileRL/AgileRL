@@ -40,10 +40,26 @@ from agilerl.exceptions import (
 
 API_KEY_ENV = "ARENA_API_KEY"
 BASE_URL_ENV = "ARENA_BASE_URL"
+# Longer than Arena's own 60 s, so its answer arrives before the client gives up.
+DEFAULT_TIMEOUT_SECONDS = 75
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 30
 MAX_RATE_LIMIT_RETRIES = 5
 VALIDATION_STATUSES = frozenset({400, 422})
 # A parsed JSON body: whatever shape the route returns.
 JsonValue: TypeAlias = Any
+
+
+def http_timeout(seconds: float | None) -> httpx.Timeout:
+    """Turn a timeout setting into httpx's limits; httpx itself reads ``None`` as no limit.
+
+    :param seconds: The limit for connecting and for answering, or ``None`` for the defaults.
+    :return: The limits to pass to httpx.
+    """
+    if seconds is None:
+        return httpx.Timeout(
+            DEFAULT_TIMEOUT_SECONDS, connect=DEFAULT_CONNECT_TIMEOUT_SECONDS
+        )
+    return httpx.Timeout(seconds)
 
 
 def segment(value: str) -> str:
@@ -141,14 +157,15 @@ class ArenaClient:
         *,
         api_key: str | None = None,
         base_url: str | None = None,
-        timeout: float = 30,
+        timeout: float | None = None,
     ) -> None:
         """Build a client.
 
         :param api_key: A CLI key; else ``ARENA_API_KEY``, else the stored key.
         :param base_url: Arena's URL; else ``ARENA_BASE_URL``, else the stored
             key's, else Arena's.
-        :param timeout: Seconds per request.
+        :param timeout: Seconds to wait for a connection, and for an answer; else
+            ``DEFAULT_CONNECT_TIMEOUT_SECONDS`` and ``DEFAULT_TIMEOUT_SECONDS``.
         """
         stored = stored_key()
         self.base_url = (
@@ -162,10 +179,10 @@ class ArenaClient:
             stored.get("token") if stored.get("base_url") == self.base_url else None
         )
         self.api_key = api_key or os.environ.get(API_KEY_ENV) or own_key
-        self.timeout = timeout
+        self.timeout = DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
         self.http = httpx.Client(
             base_url=f"{self.base_url}/api",
-            timeout=timeout,
+            timeout=http_timeout(timeout),
             follow_redirects=True,
             headers={CLIENT_VERSION_HEADER: __version__},
         )
@@ -210,11 +227,12 @@ class ArenaClient:
         :param data: Multipart form fields sent with ``files``.
         :param headers: Extra headers, sent on every attempt (an ``Idempotency-Key``).
         :param bearer: A Keycloak access token to send instead of the CLI key.
-        :param min_timeout: Seconds this request waits at least, when longer than the
-            client's own timeout.
+        :param min_timeout: The least time, in seconds, to wait for an answer, even if
+            the client's own timeout is shorter.
         :return: The parsed JSON body, the text of a non-JSON one, or ``None``.
         :raises ArenaAuthError: If there is no key to send.
-        :raises ArenaAPIError: If Arena refuses the request or can't be reached.
+        :raises ArenaAPIError: If Arena refuses the request, can't be reached or
+            doesn't answer in time.
         """
         response = self.send(
             method,
@@ -293,17 +311,15 @@ class ArenaClient:
         :param data: Multipart form fields sent with ``files``.
         :param headers: Extra headers, sent on every attempt.
         :param bearer: A token to send instead of the CLI key.
-        :param min_timeout: Seconds this request waits at least, when longer than the
-            client's own timeout.
+        :param min_timeout: The least time, in seconds, to wait for an answer, even if
+            the client's own timeout is shorter.
         :return: The response.
         :raises ArenaAuthError: If there is no key to send.
-        :raises ArenaAPIError: If Arena refuses the request or can't be reached.
+        :raises ArenaAPIError: If Arena refuses the request, can't be reached or
+            doesn't answer in time.
         """
-        timeout = (
-            httpx.USE_CLIENT_DEFAULT
-            if min_timeout is None
-            else max(min_timeout, self.timeout)
-        )
+        wait = max(min_timeout or 0, self.timeout)
+        timeout = httpx.Timeout(wait, connect=self.http.timeout.connect)
         query = {k: v for k, v in (params or {}).items() if v is not None}
         headers = {**(headers or {}), **auth_header(bearer or self.api_key)}
         for attempt in range(MAX_RATE_LIMIT_RETRIES):
@@ -319,6 +335,9 @@ class ArenaClient:
                     headers=headers,
                     timeout=timeout,
                 )
+            except httpx.ReadTimeout as exc:
+                msg = f"Arena at {self.base_url} did not answer within {wait:g} s."
+                raise ArenaAPIError(msg) from exc
             except httpx.HTTPError as exc:
                 msg = f"Could not reach Arena at {self.base_url}: {exc}"
                 raise ArenaAPIError(msg) from exc

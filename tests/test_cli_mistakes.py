@@ -6,12 +6,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
+import click
+import httpx
 import pytest
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 
 from agilerl.cli import main
+from agilerl.cli_common import Settings
+from agilerl.cli_common import arena as arena_client
 from tests.test_cli_command_cleanup import (
     AGENT,
     ENV,
@@ -180,3 +184,89 @@ def test_stopping_a_run_accepts_yes(arena: FakeArena, command: tuple[str, str]) 
     assert result.exit_code == 0, result.output
     [(method, path, _)] = arena.writes()
     assert (method, path.endswith(f"{run}/stop")) == ("POST", True)
+
+
+def run_cli_with_transport(
+    arena: FakeArena,
+    args: tuple[str, ...],
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> Result:
+    """Invoke the CLI with ``args`` and run one request through ``arena`` using ``handler``."""
+
+    @click.command("timeout-probe")
+    @click.pass_obj
+    def probe(settings: Settings) -> None:
+        with arena_client(settings) as client:
+            old = client.http
+            client.http = httpx.Client(
+                base_url=old.base_url,
+                timeout=old.timeout,
+                headers=old.headers,
+                follow_redirects=old.follow_redirects,
+                transport=httpx.MockTransport(handler),
+            )
+            old.close()
+            client.request("GET", "users/me")
+
+    main.add_command(probe)
+    try:
+        return arena.cli(*args, "timeout-probe")
+    finally:
+        main.commands.pop("timeout-probe", None)
+
+
+def cli_request_limits(arena: FakeArena, *args: str) -> dict[str, float | None]:
+    """Run one CLI request with ``args`` and return its ``httpx`` timeout limits."""
+    seen: list[dict[str, float | None]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.extensions["timeout"]))
+        return httpx.Response(200, json={})
+
+    result = run_cli_with_transport(arena, args, record)
+    assert result.exit_code == 0, result.output
+    [limits] = seen
+    return limits
+
+
+def test_cli_waits_75_seconds_for_an_answer_and_30_seconds_to_connect_by_default(
+    arena: FakeArena,
+) -> None:
+    limits = cli_request_limits(arena)
+
+    assert limits["read"] == 75
+    assert limits["connect"] == 30
+
+
+def test_cli_timeout_flag_applies_to_both_connecting_and_answering(
+    arena: FakeArena,
+) -> None:
+    limits = cli_request_limits(arena, "--timeout", "5")
+
+    assert limits["read"] == 5
+    assert limits["connect"] == 5
+
+
+def test_cli_explicit_timeout_75_sets_both_connecting_and_answering(
+    arena: FakeArena,
+) -> None:
+    limits = cli_request_limits(arena, "--timeout", "75")
+
+    assert limits["connect"] == 75
+    assert limits["read"] == 75
+
+
+def test_cli_read_timeout_exits_1_and_keeps_arena_api_error_in_json(
+    arena: FakeArena,
+) -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        msg = "timed out"
+        raise httpx.ReadTimeout(msg, request=request)
+
+    result = run_cli_with_transport(arena, ("--json",), fail)
+
+    assert result.exit_code == 1
+    payload = json.loads(result.stderr)
+    assert payload["type"] == "ArenaAPIError"
+    assert f"Arena at {arena.url} did not answer within 75 s." in payload["error"]
+    assert "Could not reach" not in payload["error"]

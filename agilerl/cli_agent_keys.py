@@ -22,7 +22,7 @@ from agilerl.cli_common import (
     confirm,
     yes_option,
 )
-from agilerl.client import ArenaClient, response_error
+from agilerl.client import ArenaClient, http_timeout, response_error
 from agilerl.exceptions import (
     ArenaAPIError,
     ArenaAuthError,
@@ -43,13 +43,13 @@ timeout_option = click.option(
 )
 
 
-def check_agent_key(url: str, key: str, harness: str, timeout: float) -> None:
+def check_agent_key(url: str, key: str, harness: str, timeout: float | None) -> None:
     """Ask the agent's ``/v1/models`` whether it takes *key*.
 
     :param url: The agent's URL.
     :param key: The agent key.
     :param harness: The harness, named in the fix for a refused key.
-    :param timeout: Seconds to wait.
+    :param timeout: Seconds to wait, or ``None`` for the defaults.
     :raises ArenaAuthError: The key is refused (401) or not this agent's (403).
     :raises ArenaAPIError: The agent can't be reached or isn't serving.
     """
@@ -57,7 +57,7 @@ def check_agent_key(url: str, key: str, harness: str, timeout: float) -> None:
         response = httpx.get(
             f"{url}/v1/models",
             headers={"Authorization": f"Bearer {key}"},
-            timeout=timeout,
+            timeout=http_timeout(timeout),
         )
     except httpx.HTTPError as exc:
         msg = f"Could not reach the agent at {url}: {exc}. An agent on your own cluster answers only inside your network."

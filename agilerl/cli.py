@@ -53,7 +53,12 @@ from agilerl.cli_views import (
     dedicated_price,
     usage_rows,
 )
-from agilerl.client import BASE_URL_ENV, segment
+from agilerl.client import (
+    BASE_URL_ENV,
+    DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_TIMEOUT_SECONDS,
+    segment,
+)
 from agilerl.client_version import __version__
 from agilerl.config import BASE_URL, forget_key, save_agent, store_key, stored_key
 from agilerl.exceptions import (
@@ -131,9 +136,8 @@ ROOT_SECTIONS = (
 @click.option(
     "--timeout",
     type=click.FloatRange(min=1),
-    default=30,
-    show_default=True,
-    help="Seconds per request.",
+    default=None,
+    help=f"Seconds to wait to connect, and then for an answer; default: {DEFAULT_CONNECT_TIMEOUT_SECONDS} and {DEFAULT_TIMEOUT_SECONDS}.",
 )
 @click.pass_context
 def main(
@@ -143,7 +147,7 @@ def main(
     api_key: str | None,
     base_url: str | None,
     keycloak_url: str | None,
-    timeout: float,
+    timeout: float | None,
 ) -> None:
     """Arena: serve, train and evaluate agents from the command line. Alone, it shows where you are and what to run next."""
     json_flag, output_flag = (

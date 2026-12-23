@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+import httpx
 import pytest
 from click.testing import CliRunner, Result
 
@@ -1663,3 +1664,65 @@ def test_model_versions_remove_of_an_unknown_name_is_refused_without_asking(
     )
     assert "[y/N]" not in result.output
     assert arena.writes() == []
+
+
+@pytest.mark.parametrize(
+    ("args", "endpoint"),
+    [
+        (("chat", "hello", "--key", "arena_agt_test"), "/agent/v1/chat/completions"),
+        (
+            ("connect", "opencode", "--key", "arena_agt_test", "--shell", "sh"),
+            "/agent/v1/models",
+        ),
+    ],
+    ids=["chat", "connect"],
+)
+def test_agent_chat_and_connect_keep_default_connect_and_read_limits(
+    arena: FakeArena,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+    endpoint: str,
+) -> None:
+    arena.routes[("GET", ROOT)] = {
+        "id": AGENT,
+        "name": "Support",
+        "slug": "support",
+        "url": f"{arena.url}/agent",
+        "currentDeploymentId": DEPLOYMENT,
+        "deploymentPhase": "Running",
+        "deployment": {
+            "id": DEPLOYMENT,
+            "servingMode": "managed",
+            "phase": "Running",
+        },
+    }
+    arena.routes[("GET", "harnesses")] = [
+        {"name": "opencode", "description": "opencode"}
+    ]
+    arena.routes[("POST", "/agent/v1/chat/completions")] = {
+        "choices": [{"message": {"content": "hello"}}]
+    }
+    arena.routes[("GET", "/agent/v1/models")] = {
+        "object": "list",
+        "data": [{"id": "agent"}],
+    }
+    seen: list[tuple[str, dict[str, float | None]]] = []
+    real_handle = httpx.HTTPTransport.handle_request
+
+    def record(
+        transport: httpx.HTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        seen.append((request.url.path, dict(request.extensions["timeout"])))
+        return real_handle(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", record)
+
+    result = arena.agent(*args)
+
+    assert result.exit_code == 0, result.output
+    [endpoint_limits] = [limits for path, limits in seen if path == endpoint]
+    assert endpoint_limits["connect"] == 30
+    assert endpoint_limits["read"] == 75
+    assert all(
+        limits["connect"] == 30 and limits["read"] == 75 for _, limits in seen
+    ), seen

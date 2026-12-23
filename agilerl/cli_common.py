@@ -155,7 +155,8 @@ class Settings:
     api_key: str | None
     base_url: str | None
     keycloak_url: str | None
-    timeout: float
+    # Pass it to httpx through http_timeout: a bare None there means no limit.
+    timeout: float | None
 
 
 @contextmanager

@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 
 from agilerl.cli_common import every_row
@@ -291,3 +293,259 @@ def test_request_headers_go_out_again_on_a_rate_limited_retry(
         )
 
     assert keys == ["run-1", "run-1"]
+
+
+def use_transport(
+    client: ArenaClient, handler: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    """Attach ``handler`` to ``client`` while keeping the limits it was built with."""
+    old = client.http
+    client.http = httpx.Client(
+        base_url=old.base_url,
+        timeout=old.timeout,
+        headers=old.headers,
+        follow_redirects=old.follow_redirects,
+        transport=httpx.MockTransport(handler),
+    )
+    old.close()
+
+
+def capture_limits(client: ArenaClient) -> list[dict[str, float | None]]:
+    """Record the timeout limits each request leaves ``client`` with."""
+    seen: list[dict[str, float | None]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.extensions["timeout"]))
+        if request.url.path.endswith("/events"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b"event: updated\ndata: {}\n\n",
+            )
+        return httpx.Response(200, json={})
+
+    use_transport(client, record)
+    return seen
+
+
+def test_answers_after_30_s_reach_the_caller() -> None:
+    with ArenaClient(api_key="cli-key", base_url="https://arena.test") as client:
+        seen = capture_limits(client)
+        client.request("GET", "users/me")
+
+    [limits] = seen
+    assert limits["read"] == 75
+    assert limits["connect"] == 30
+
+
+def test_own_timeout_applies_to_connect_and_read() -> None:
+    with ArenaClient(
+        api_key="cli-key", base_url="https://arena.test", timeout=5
+    ) as client:
+        seen = capture_limits(client)
+        client.request("GET", "users/me")
+        client.request("GET", "users/me", min_timeout=120)
+        client.request("GET", "users/me", min_timeout=2)
+
+    plain, longer, shorter = seen
+    assert plain["connect"] == 5
+    assert plain["read"] == 5
+    assert longer["connect"] == 5
+    assert longer["read"] == 120
+    assert shorter["connect"] == 5
+    assert shorter["read"] == 5
+
+
+def test_min_timeout_only_lengthens_the_default_wait() -> None:
+    with ArenaClient(api_key="cli-key", base_url="https://arena.test") as client:
+        seen = capture_limits(client)
+        client.request("GET", "users/me", min_timeout=10)
+        client.request("GET", "users/me", min_timeout=120)
+
+    shorter, longer = seen
+    assert shorter["connect"] == 30
+    assert shorter["read"] == 75
+    assert longer["connect"] == 30
+    assert longer["read"] == 120
+
+
+class Silent(BaseHTTPRequestHandler):
+    """Accepts each GET and holds the connection open until ``release`` is set."""
+
+    release: threading.Event
+
+    def do_GET(self) -> None:
+        self.release.wait(timeout=5)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+def test_silent_arena_says_how_long_it_waited(servers: list[HTTPServer]) -> None:
+    release = threading.Event()
+    handler = type("Handler", (Silent,), {"release": release})
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
+    servers.append(server)
+    base = url(server)
+
+    try:
+        with (
+            ArenaClient(api_key="cli-key", base_url=base, timeout=0.2) as client,
+            pytest.raises(ArenaAPIError) as exc_info,
+        ):
+            client.request("GET", "users/me")
+    finally:
+        release.set()
+
+    assert type(exc_info.value) is ArenaAPIError
+    assert str(exc_info.value) == (
+        f"API error: Arena at {base} did not answer within 0.2 s."
+    )
+    assert "Could not reach" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("client_timeout", "min_timeout", "expected_seconds"),
+    [
+        (None, None, "75"),
+        (5.0, 120.0, "120"),
+    ],
+    ids=["default-wait", "longer-min-timeout"],
+)
+def test_read_timeout_formats_whole_seconds_and_reports_min_timeout(
+    client_timeout: float | None,
+    min_timeout: float | None,
+    expected_seconds: str,
+) -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        msg = "timed out"
+        raise httpx.ReadTimeout(msg, request=request)
+
+    kwargs = {} if client_timeout is None else {"timeout": client_timeout}
+    with ArenaClient(
+        api_key="cli-key", base_url="https://arena.test", **kwargs
+    ) as client:
+        use_transport(client, fail)
+        with pytest.raises(ArenaAPIError) as exc_info:
+            client.request("GET", "users/me", min_timeout=min_timeout)
+
+    assert type(exc_info.value) is ArenaAPIError
+    assert str(exc_info.value) == (
+        f"API error: Arena at https://arena.test did not answer within {expected_seconds} s."
+    )
+    assert "Could not reach" not in str(exc_info.value)
+
+
+def test_refused_and_connect_timeout_still_say_could_not_reach() -> None:
+    closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    closed.bind(("127.0.0.1", 0))
+    dead_port = closed.getsockname()[1]
+    closed.close()
+    dead_base = f"http://127.0.0.1:{dead_port}"
+
+    with (
+        ArenaClient(api_key="cli-key", base_url=dead_base, timeout=1) as client,
+        pytest.raises(ArenaAPIError) as refused_info,
+    ):
+        client.request("GET", "users/me")
+
+    assert type(refused_info.value) is ArenaAPIError
+    assert f"Could not reach Arena at {dead_base}:" in str(refused_info.value)
+    assert "did not answer within" not in str(refused_info.value)
+
+    def fail_connect(request: httpx.Request) -> httpx.Response:
+        msg = "timed out"
+        raise httpx.ConnectTimeout(msg, request=request)
+
+    with ArenaClient(api_key="cli-key", base_url="https://arena.test") as client:
+        use_transport(client, fail_connect)
+        with pytest.raises(ArenaAPIError) as connect_info:
+            client.request("GET", "users/me")
+
+    assert type(connect_info.value) is ArenaAPIError
+    assert "Could not reach Arena at https://arena.test: timed out" in str(
+        connect_info.value
+    )
+    assert "did not answer within" not in str(connect_info.value)
+
+
+@pytest.mark.parametrize(
+    ("error_type", "detail"),
+    [
+        (
+            httpx.RemoteProtocolError,
+            "Server disconnected without sending a response.",
+        ),
+        (httpx.WriteTimeout, "The write operation timed out"),
+        (httpx.PoolTimeout, "Pool timed out"),
+    ],
+    ids=["dropped-connection", "write-timeout", "pool-timeout"],
+)
+def test_other_transport_failures_still_say_could_not_reach(
+    error_type: type[httpx.HTTPError], detail: str
+) -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise error_type(detail, request=request)
+
+    with ArenaClient(api_key="cli-key", base_url="https://arena.test") as client:
+        use_transport(client, fail)
+        with pytest.raises(ArenaAPIError) as exc_info:
+            client.request("GET", "users/me")
+
+    assert type(exc_info.value) is ArenaAPIError
+    assert f"Could not reach Arena at https://arena.test: {detail}" in str(
+        exc_info.value
+    )
+    assert "did not answer within" not in str(exc_info.value)
+
+
+def test_stream_has_no_read_limit() -> None:
+    with ArenaClient(api_key="cli-key", base_url="https://arena.test") as client:
+        seen = capture_limits(client)
+        events = list(client.events("runs/events"))
+
+    assert events == ["updated"]
+    [limits] = seen
+    assert limits["read"] is None
+    assert limits["connect"] == 30
+
+
+def test_stream_uses_the_callers_timeout_for_connecting_only() -> None:
+    with ArenaClient(
+        api_key="cli-key", base_url="https://arena.test", timeout=5
+    ) as client:
+        seen = capture_limits(client)
+        events = list(client.events("runs/events"))
+
+    assert events == ["updated"]
+    [limits] = seen
+    assert limits["read"] is None
+    assert limits["connect"] == 5
+
+
+def test_default_client_timeout_attribute_is_the_number_75() -> None:
+    with ArenaClient() as client:
+        assert isinstance(client.timeout, (int, float))
+        assert client.timeout == 75
+    with ArenaClient(
+        api_key="cli-key", base_url="https://arena.test", timeout=None
+    ) as explicit_none:
+        assert isinstance(explicit_none.timeout, (int, float))
+        assert explicit_none.timeout == 75
+        seen = capture_limits(explicit_none)
+        explicit_none.request("GET", "users/me")
+
+    [limits] = seen
+    assert limits["read"] == 75
+    assert limits["connect"] == 30
+
+
+def test_client_timeout_attribute_stays_readable() -> None:
+    with ArenaClient(
+        api_key="cli-key", base_url="https://arena.test", timeout=12
+    ) as client:
+        assert isinstance(client.timeout, (int, float))
+        assert client.timeout == 12

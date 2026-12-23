@@ -84,7 +84,7 @@ from agilerl.cli_eval import (
     eval_suite_group,
 )
 from agilerl.cli_train import runs_group, train
-from agilerl.client import ArenaClient, response_error
+from agilerl.client import ArenaClient, http_timeout, response_error
 from agilerl.config import current_agent, save_agent, write_private_text
 from agilerl.exceptions import (
     ArenaAPIError,
@@ -532,7 +532,7 @@ def agent_chat(settings: Settings, agent: str, message: str, key: str | None) ->
                     "messages": [{"role": "user", "content": message}],
                 },
                 headers={"Authorization": f"Bearer {token}"},
-                timeout=settings.timeout,
+                timeout=http_timeout(settings.timeout),
             )
         except httpx.HTTPError as exc:
             msg = f"Could not reach the agent at {url}: {exc}"
