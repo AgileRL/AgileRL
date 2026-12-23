@@ -225,7 +225,29 @@ def eval_runs_latest(settings: Settings, agent: str, model_version: str | None) 
             and model_version_id(client, agent, model_version)
         }
         path = agent_path(agent, "eval-suite-runs", "latest")
-        emit_eval_view(client.request("GET", path, params=params))
+        latest = client.request("GET", path, params=params)
+        if latest is not None or json_output_enabled():
+            emit_eval_view(latest)
+            return
+        # Like latest, count comparison runs only once a version is named.
+        runs = EvalSuiteRuns(client).list(
+            agent,
+            model_version_id=params["modelVersionId"],
+            include_comparison_runs=bool(model_version),
+        )
+    of_version = f" of model version {model_version}" if model_version else ""
+    message = (
+        f"No eval run{of_version} has finished with a result yet."
+        if runs
+        else f"No eval runs{of_version} yet."
+    )
+    going = next((run for run in runs if run["state"] == "running"), None)
+    if going:
+        message += (
+            f" Still going: {going['id']} ({going['suite']['reference']})."
+            f" See it with 'arena agent eval-runs show {going['id']}'."
+        )
+    console.print(message, markup=False, soft_wrap=True)
 
 
 @eval_runs_group.command("show")

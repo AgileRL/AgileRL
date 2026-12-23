@@ -118,13 +118,34 @@ SUITE_RUN = {
 
 
 def answer(
-    method: str, path: str, query: dict[str, list[str]], quote: dict[str, Any]
+    method: str,
+    path: str,
+    query: dict[str, list[str]],
+    quote: dict[str, Any],
+    unscored: list[dict[str, Any]] | None = None,
 ) -> tuple[int, Any]:
     """The suite-run routes' answer to ``method path``, quoting ``quote``; any other path is 404.
 
     Like Arena, the list is a page only when ``pageSize`` or ``cursor`` is sent,
-    else a bare array.
+    else a bare array. With ``unscored``, those are the agent's only runs, newest
+    first: none has a result, so latest is null, and the list filters them as
+    Arena does.
     """
+    if unscored is not None and method == "GET":
+        if path == f"{SUITE_RUNS}/latest":
+            return 200, None
+        if path.rstrip("/") == SUITE_RUNS:
+            version = query.get("modelVersionId", [None])[0]
+            comparisons = query.get("includeComparisonRuns") == ["true"]
+            items = [
+                item
+                for item in unscored
+                if version in (None, item["model"]["id"])
+                and (comparisons or item["forComparisonOf"] is None)
+            ]
+            if "pageSize" in query or "cursor" in query:
+                return 200, {"items": items, "nextCursor": None}
+            return 200, items
     if method == "POST" and path == f"{SUITE_RUNS}/quote":
         return 200, quote
     if method == "POST" and path.rstrip("/") == SUITE_RUNS:
@@ -146,6 +167,7 @@ class FakeArena(ThreadingHTTPServer):
     def __init__(self, quote: dict[str, Any] = QUOTE) -> None:
         self.requests: list[tuple[str, str, Any]] = []
         self.quote = quote
+        self.unscored: list[dict[str, Any]] | None = None
         arena = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -154,7 +176,9 @@ class FakeArena(ThreadingHTTPServer):
                 body = json.loads(self.rfile.read(length)) if length else None
                 path, _, query = self.path.partition("?")
                 arena.requests.append((self.command, path, body))
-                status, data = answer(self.command, path, parse_qs(query), arena.quote)
+                status, data = answer(
+                    self.command, path, parse_qs(query), arena.quote, arena.unscored
+                )
                 payload = json.dumps(data).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -195,6 +219,14 @@ def fake_arena() -> Iterator[FakeArena]:
 def unpriced_arena() -> Iterator[FakeArena]:
     """Arena whose quote is incomplete, so it can't be priced."""
     yield from serve({**QUOTE, "complete": False})
+
+
+@pytest.fixture
+def unscored_arena() -> Iterator[FakeArena]:
+    """Arena where no eval run has a result; a test sets ``unscored`` to the agent's runs."""
+    for server in serve(QUOTE):
+        server.unscored = []
+        yield server
 
 
 def run(arena: FakeArena, *args: str) -> click.testing.Result:
@@ -720,6 +752,97 @@ def test_eval_runs_list_with_no_flags_prints_the_runs(fake_arena: FakeArena) -> 
 
     assert result.exit_code == 0, result.output
     assert RUN in result.output
+
+
+# AF7.24: ``eval-runs latest`` when no run has a result.
+
+
+def suite_run(run_id: str, state: str, **fields: Any) -> dict[str, Any]:
+    """An eval run ``run_id`` in ``state``."""
+    return {**SUITE_RUN, "id": run_id, "state": state, **fields}
+
+
+def test_latest_with_no_result_names_the_newest_run_still_going(
+    unscored_arena: FakeArena,
+) -> None:
+    unscored_arena.unscored = [
+        suite_run("FAILED", "failed"),
+        suite_run(RUN, "running"),
+        suite_run("OLDER", "running"),
+    ]
+
+    result = run(unscored_arena, "eval-runs", "latest")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        "No eval run has finished with a result yet. "
+        f"Still going: {RUN} (release:v1). "
+        f"See it with 'arena agent eval-runs show {RUN}'.\n"
+    )
+
+
+@pytest.mark.parametrize("state", ["failed", "stopped"])
+def test_latest_with_only_ended_runs_says_there_is_no_result(
+    unscored_arena: FakeArena, state: str
+) -> None:
+    unscored_arena.unscored = [suite_run(RUN, state)]
+
+    result = run(unscored_arena, "eval-runs", "latest")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "No eval run has finished with a result yet.\n"
+
+
+def test_latest_with_no_runs_says_so(unscored_arena: FakeArena) -> None:
+    result = run(unscored_arena, "eval-runs", "latest")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "No eval runs yet.\n"
+
+
+def test_latest_with_a_version_ignores_runs_of_other_versions(
+    unscored_arena: FakeArena,
+) -> None:
+    unscored_arena.unscored = [suite_run(RUN, "running")]
+    other = "01JF8Z5R2M3N4P5Q6R7S8T9V0N"
+
+    result = run(unscored_arena, "eval-runs", "latest", "--version", other)
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == f"No eval runs of model version {other} yet.\n"
+
+
+def test_latest_with_a_version_names_its_comparison_run_still_going(
+    unscored_arena: FakeArena,
+) -> None:
+    """Arena's latest counts comparison runs once a version is named."""
+    unscored_arena.unscored = [
+        suite_run(RUN, "running", forComparisonOf="01JF8Z5R2M3N4P5Q6R7S8T9V1B")
+    ]
+
+    result = run(unscored_arena, "eval-runs", "latest", "--version", MODEL)
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        f"No eval run of model version {MODEL} has finished with a result yet. "
+        f"Still going: {RUN} (release:v1). "
+        f"See it with 'arena agent eval-runs show {RUN}'.\n"
+    )
+
+
+def test_latest_with_no_result_prints_null_under_json(
+    unscored_arena: FakeArena,
+) -> None:
+    unscored_arena.unscored = [suite_run(RUN, "running")]
+
+    result = CliRunner().invoke(
+        main,
+        ["--json", "agent", "eval-runs", "latest", "--agent", AGENT],
+        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": unscored_arena.url},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "null\n"
 
 
 # docs/design/cli-terminology.md §2 and §3: --compute and --quote.
