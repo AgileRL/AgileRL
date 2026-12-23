@@ -2027,3 +2027,60 @@ def test_slow_answers_are_waited_for(
     assert list(waited) == steps
     assert all(seconds >= 75 for seconds in waited.values()), waited
     assert result.exit_code == 0, result.output
+
+
+# AF14.440 P5: a live dataset's rows and preview say how many conversations were left out, and why.
+
+LIVE_PREVIEW = {"file": "live", "rows": [], "split": []}
+LIVE_ROWS = {"rows": [], "total": 0, "scanned": 0, "nextCursor": None}
+# Counts no other part of the output holds.
+LEFT_OUT = {"no_content": 11, "side_call": 7}
+# What the CLI may call each reason: Arena's code or its readable words.
+REASON_WORDS = {
+    "no_content": ("no_content", "no usable reply"),
+    "side_call": ("side_call", "side call"),
+}
+
+
+def run_live(
+    monkeypatch: pytest.MonkeyPatch, route: str, body: dict, *flags: str
+) -> Result:
+    """Run ``agent datasets ROUTE traffic`` against an Arena whose dataset ``traffic`` answers ``route`` with ``body``."""
+
+    def fake(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/api/agents/{AGENT}/datasets":
+            return httpx.Response(200, json=[{"id": DATASET, "name": "traffic"}])
+        assert request.url.path == f"{DATASET_PATH}/{route}"
+        return httpx.Response(200, json=body)
+
+    def client(**_: object) -> ArenaClient:
+        built = ArenaClient(api_key="cli-key", base_url="https://arena.test")
+        built.http = httpx.Client(
+            base_url="https://arena.test/api", transport=httpx.MockTransport(fake)
+        )
+        return built
+
+    monkeypatch.setattr(cli_common, "ArenaClient", client)
+    return CliRunner().invoke(
+        main, [*flags, "agent", "datasets", route, "traffic", "--agent", AGENT]
+    )
+
+
+def names_reason(output: str, reason: str) -> bool:
+    lowered = output.lower()
+    return any(word in lowered for word in REASON_WORDS[reason])
+
+
+@pytest.mark.parametrize(
+    ("route", "page"), [("preview", LIVE_PREVIEW), ("rows", LIVE_ROWS)]
+)
+def test_live_skipped_counts_print_each_reason_with_its_count(
+    monkeypatch: pytest.MonkeyPatch, route: str, page: dict
+) -> None:
+    result = run_live(monkeypatch, route, {**page, "skippedByReason": LEFT_OUT})
+
+    assert result.exit_code == 0, result.output
+    assert "11" in result.output
+    assert names_reason(result.output, "no_content"), result.output
+    assert "7" in result.output
+    assert names_reason(result.output, "side_call"), result.output

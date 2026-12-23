@@ -63,6 +63,14 @@ FILE_POLL_SECONDS = 5
 UPLOAD_TIMEOUT_SECONDS = 75.0
 # A range copy of the live traces seals them first, which Arena waits up to 50 s for.
 COPY_TIMEOUT_SECONDS = 75.0
+# What the live traces left out, by Arena's reason; one this CLI has no words for prints with its code.
+LEFT_OUT_REASONS = {
+    "no_content": "conversations with no usable reply",
+    "error_or_cancelled": "conversations that ended in an error or a cancellation",
+    "invalid": "conversations that couldn't be read as a conversation",
+    "with_images": "conversations that included images",
+    "side_call": "side calls your agent's harness made for itself",
+}
 
 
 def columns_option(value: str | None) -> object:
@@ -769,6 +777,7 @@ def datasets_preview(
     if not json_output_enabled():
         console.print(f"From {preview['file']}.")
         print_unsealed_error(preview)
+        print_left_out(preview)
 
 
 def print_unsealed_error(page: dict) -> None:
@@ -779,6 +788,18 @@ def print_unsealed_error(page: dict) -> None:
     # Arena's text, never Rich markup. Older Arenas don't send the field.
     if page.get("unsealedError"):
         error_console.print(escape(page["unsealedError"]))
+
+
+def print_left_out(page: dict) -> None:
+    """Say how many conversations the live traces left out, by reason, when it left some out.
+
+    :param page: A ``preview`` or ``rows`` reply.
+    """
+    # Null when Arena couldn't count them, and older Arenas don't send the field.
+    left_out = page.get("skippedByReason") or {}
+    for reason, count in sorted(left_out.items(), key=lambda item: -item[1]):
+        words = LEFT_OUT_REASONS.get(reason, f"conversations ({reason})")
+        console.print(f"Left out: {count:,} {escape(words)}")
 
 
 @datasets_group.command("skipped")
@@ -1213,6 +1234,7 @@ def datasets_rows(
     if page["nextCursor"] is not None:
         console.print(f"More rows: --cursor {page['nextCursor']}")
     print_unsealed_error(page)
+    print_left_out(page)
 
 
 def print_stored_rows(page: dict) -> None:

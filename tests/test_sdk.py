@@ -380,3 +380,85 @@ def test_model_versions_update_raises_with_arenas_refusal_unchanged(
         arena_refusing(status, text).model_versions.update(AGENT, VERSION, **changes)
 
     assert raised.value.status_code == status
+
+
+# AF14.440 P5: the SDK reads a live dataset's rows and preview, and what it left out.
+
+DATASET = "01JD0000000000000000000001"
+LEFT_OUT = {"no_content": 11, "side_call": 7}
+
+
+def arena_answering(sent: list[httpx.Request], body: dict) -> Arena:
+    """An SDK whose client records each request and answers 200 with ``body``."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=body)
+
+    client = ArenaClient(api_key="test-key", base_url="https://arena.test")
+    client.http = httpx.Client(
+        base_url="https://arena.test/api", transport=httpx.MockTransport(answer)
+    )
+    return Arena(client)
+
+
+def test_datasets_rows_reads_the_rows_route_and_returns_skipped_counts() -> None:
+    sent: list[httpx.Request] = []
+    page = {"rows": [], "total": 0, "nextCursor": None, "skippedByReason": LEFT_OUT}
+
+    found = arena_answering(sent, page).datasets.rows(
+        AGENT, DATASET, limit=5, cursor="c1"
+    )
+
+    assert found == page
+    assert [(r.method, r.url.path, dict(r.url.params)) for r in sent] == [
+        (
+            "GET",
+            f"/api/agents/{AGENT}/datasets/{DATASET}/rows",
+            {"limit": "5", "cursor": "c1"},
+        )
+    ]
+
+
+def test_datasets_preview_reads_the_preview_route_and_returns_skipped_counts() -> None:
+    sent: list[httpx.Request] = []
+    preview = {"file": "live", "rows": [], "split": [], "skippedByReason": None}
+
+    found = arena_answering(sent, preview).datasets.preview(
+        AGENT, DATASET, limit=5, version=2
+    )
+
+    assert found == preview
+    assert [(r.method, r.url.path, dict(r.url.params)) for r in sent] == [
+        (
+            "GET",
+            f"/api/agents/{AGENT}/datasets/{DATASET}/preview",
+            {"limit": "5", "version": "2"},
+        )
+    ]
+
+
+def test_datasets_rows_sends_every_parameter_its_route_takes() -> None:
+    sent: list[httpx.Request] = []
+
+    arena_answering(sent, {"rows": []}).datasets.rows(
+        AGENT,
+        DATASET,
+        version=2,
+        cursor="c1",
+        limit=5,
+        key="row-7",
+        q="booked",
+        since="2026-12-14T17:05:00Z",
+    )
+
+    assert [dict(r.url.params) for r in sent] == [
+        {
+            "version": "2",
+            "cursor": "c1",
+            "limit": "5",
+            "key": "row-7",
+            "q": "booked",
+            "since": "2026-12-14T17:05:00Z",
+        }
+    ]

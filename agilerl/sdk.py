@@ -889,6 +889,66 @@ class Datasets:
         body = {"name": name, "kind": kind, "source": "upload", "columns": columns}
         return upload_new_dataset(self.client, agent_id, body, path)
 
+    def rows(
+        self,
+        agent_id: str,
+        dataset_id: str,
+        version: int | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+        key: str | None = None,
+        q: str | None = None,
+        since: str | None = None,
+    ) -> dict[str, Any]:
+        """One page of a version's rows, each with its side of the split.
+
+        On the live traces' current version the page also has ``skippedByReason``,
+        the conversations left out by reason, or ``None`` when Arena couldn't count them.
+
+        :param agent_id: The agent's id.
+        :param dataset_id: The dataset's id.
+        :param version: The version; the current one when left out.
+        :param cursor: The ``nextCursor`` of the previous page.
+        :param limit: Rows, 1 to 100; Arena's default when left out.
+        :param key: Only the rows of this row key.
+        :param q: Only rows containing this text, ignoring case.
+        :param since: A previous page's ``since``: only the rows that changed after it.
+        :return: The page.
+        """
+        params = {
+            "version": version,
+            "cursor": cursor,
+            "limit": limit,
+            "key": key,
+            "q": q,
+            "since": since,
+        }
+        return self.client.request(
+            "GET", agent_path(agent_id, "datasets", dataset_id, "rows"), params=params
+        )
+
+    def preview(
+        self,
+        agent_id: str,
+        dataset_id: str,
+        limit: int | None = None,
+        version: int | None = None,
+    ) -> dict[str, Any]:
+        """A ready dataset's first rows, with ``skippedByReason`` as :meth:`rows` gives it.
+
+        :param agent_id: The agent's id.
+        :param dataset_id: The dataset's id.
+        :param limit: Rows, 1 to 100; Arena's default when left out.
+        :param version: The version whose split the rows show; the current one when left out.
+        :return: The preview.
+        """
+        params = {"limit": limit, "version": version}
+        return self.client.request(
+            "GET",
+            agent_path(agent_id, "datasets", dataset_id, "preview"),
+            params=params,
+        )
+
     def versions(self, agent_id: str, dataset_id: str) -> list[DatasetVersion]:
         """The dataset's versions, newest first, each with its held-out split.
 
