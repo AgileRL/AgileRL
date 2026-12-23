@@ -58,6 +58,11 @@ def answer(method: str, path: str) -> tuple[int, Any]:
         return 200, [VERSION_VIEW]
     if method in ("PUT", "PATCH"):
         return 200, FILE_VIEW
+    if method == "POST" and rest[1:] == ["archive"]:
+        return 200, {
+            **FILE_VIEW,
+            "currentVersion": {**VERSION_VIEW, "archivedAt": "2026-12-09T11:00:00Z"},
+        }
     if method == "POST" and rest[-1:] == ["archive"]:
         return 200, {**VERSION_VIEW, "archivedAt": "2026-12-09T11:00:00Z"}
     return (201 if method == "POST" else 200), DETAIL_VIEW
@@ -298,6 +303,34 @@ def test_archive_posts_to_the_versions_archive_route(fake_arena: FakeArena) -> N
     assert [(m, p) for m, p, _ in fake_arena.requests] == [
         ("POST", f"{PROMPTS}/support-system/versions/1/archive")
     ]
+
+
+def test_archiving_a_whole_eval_asks_and_sends_nothing_on_no(
+    fake_arena: FakeArena,
+) -> None:
+    """AF7.26, "What the user sees"."""
+    result = CliRunner().invoke(
+        main,
+        ["agent", "evals", "archive", "refunds-tset", "--agent", AGENT],
+        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": fake_arena.url},
+        input="n\n",
+    )
+
+    assert result.exit_code != 0, result.output
+    assert "Archive eval refunds-tset?" in result.output
+    assert fake_arena.requests == []
+
+
+@pytest.mark.parametrize("kind", ["evals", "eval-suites"])
+def test_archiving_a_whole_file_prints_the_archived_file(
+    fake_arena: FakeArena, kind: str
+) -> None:
+    """AF7.26, "What the user sees"."""
+    result = run(fake_arena, kind, "archive", "support-system", "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert FILE_VIEW["id"] in result.output
+    assert "2026-12-09T11:00:00Z" in result.output
 
 
 @pytest.mark.parametrize("kind", ["prompts", "harness-configs"])

@@ -236,7 +236,7 @@ def test_archive_without_a_version_or_yes_asks_and_sends_nothing_on_no(
 
 
 def test_a_prompt_archive_still_needs_a_version(arena_server: FakeArena) -> None:
-    """AF14.378: only rubrics archive as a whole."""
+    """AF14.378, AF7.26: rubrics, evals and eval suites archive as a whole; prompts don't."""
     result = run(arena_server, "prompts", "archive", "support-system")
 
     assert result.exit_code == 2, result.output

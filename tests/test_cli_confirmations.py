@@ -154,6 +154,16 @@ ASKS = {
         )
         for group in ("prompts", "rubrics", "evals", "eval-suites")
     },
+    # docs/design/af7-26-remove-eval.md: with no version, the whole file.
+    **{
+        f"{group} archive with no version": Case(
+            on_agent(group, "archive", "quality"),
+            "POST",
+            f"{ROOT}/{group}/quality/archive",
+            "quality?",
+        )
+        for group in ("evals", "eval-suites")
+    },
     "settings --no-spend-cap": Case(
         on_agent("settings", "--no-spend-cap"),
         "PATCH",

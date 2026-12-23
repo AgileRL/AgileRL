@@ -29,8 +29,8 @@ from agilerl.exceptions import ArenaConfigError
 from agilerl.output import emit_result, held_out_shown, json_output_enabled
 from agilerl.sdk import EvalSuiteRuns
 
-eval_group = versioned_file_group("evals", "eval")
-eval_suite_group = versioned_file_group("eval-suites", "eval suite")
+eval_group = versioned_file_group("evals", "eval", archive_whole=True)
+eval_suite_group = versioned_file_group("eval-suites", "eval suite", archive_whole=True)
 
 
 @eval_suite_group.command("resolve")
