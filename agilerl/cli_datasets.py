@@ -118,7 +118,25 @@ def datasets_list(settings: Settings, agent: str) -> None:
     """List the agent's datasets."""
     with arena(settings) as client:
         datasets = client.request("GET", agent_path(agent, "datasets"))
+    if not json_output_enabled():
+        datasets = [
+            {**dataset, "phase": dataset_phase_text(dataset)} for dataset in datasets
+        ]
     emit_result(datasets, columns=["name", "kind", "source", "phase", "rowCount", "id"])
+
+
+def dataset_phase_text(dataset: dict) -> str:
+    """A dataset's phase as its row shows it, with how far an unfinished one is.
+
+    :param dataset: A ``DatasetView``.
+    :return: The phase, such as ``Validating: Replacing personal data with tags: 1,015 of 15,806 rows``.
+    """
+    if dataset["phase"] not in {"Importing", "Validating"}:
+        return dataset["phase"]
+    ready = next((c for c in dataset["conditions"] if c["type"] == "Ready"), None)
+    if ready is None or not ready["message"]:
+        return dataset["phase"]
+    return f"{dataset['phase']}: {ready['message']}"
 
 
 @datasets_group.command("show")

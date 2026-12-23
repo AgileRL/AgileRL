@@ -456,6 +456,98 @@ def test_deployments_show_prints_the_revisions_change(arena: FakeArena) -> None:
         assert value in shown, value
 
 
+def test_a_revision_made_by_a_prompt_change_shows_the_prompt(
+    arena: FakeArena,
+) -> None:
+    """Walkthrough row 39 (22 Dec regression): ``prompts serve`` made a revision that read ``first deploy``."""
+    revision = {
+        **DEPLOYED,
+        "promptReference": "triage-notes:v3",
+        "change": {
+            **DEPLOYED["change"],
+            "action": "prompt",
+            "fromModelVersionId": None,
+            "fromModelVersionLabel": None,
+            "evalRunId": None,
+            "featureCheck": None,
+        },
+    }
+    arena.routes[("GET", f"{ROOT}/deployments")] = page(revision)
+
+    result = arena.agent("deployments", "list")
+
+    assert result.exit_code == 0, result.output
+    assert "prompt triage-notes:v3" in result.output
+    assert "ada@example.com" in result.output
+    assert "first deploy" not in result.output
+
+
+def test_org_list_marks_an_archived_organization(arena: FakeArena) -> None:
+    """Walkthrough row 54 (22 Dec regression): an archived organization read as a normal one."""
+    live = {
+        "id": "01JZ0000000000000000000001",
+        "name": "Acme",
+        "role": "owner",
+        "organizationType": "byoc",
+        "isCurrent": True,
+        "archivedAt": None,
+    }
+    archived = {
+        **live,
+        "id": "01JZ0000000000000000000002",
+        "name": "Old Acme",
+        "isCurrent": False,
+        "archivedAt": "2026-12-20T10:00:00Z",
+    }
+    arena.routes[("GET", "users/me/orgs")] = [live, archived]
+
+    result = arena.cli("org", "list")
+    as_json = arena.cli("org", "list", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert "Old Acme (archived)" in result.output
+    assert result.output.count("(archived)") == 1
+    assert json.loads(as_json.stdout) == [live, archived]
+
+
+def test_datasets_list_shows_how_far_a_validating_import_is(arena: FakeArena) -> None:
+    """Walkthrough row 75 (22 Dec regression): an import redacted for hours read only ``Validating``."""
+    ready = {
+        "id": DATASET,
+        "name": "helpdesk",
+        "kind": "traces",
+        "source": "upload",
+        "phase": "Ready",
+        "rowCount": 12,
+        "conditions": [
+            {"type": "Ready", "status": "True", "reason": "Ready", "message": "Done."}
+        ],
+    }
+    progress = "Replacing personal data with tags: 1,015 of 15,806 rows"
+    validating = {
+        **ready,
+        "name": "capybara",
+        "phase": "Validating",
+        "conditions": [
+            {
+                "type": "Ready",
+                "status": "False",
+                "reason": "Redacting",
+                "message": progress,
+            }
+        ],
+    }
+    arena.routes[("GET", f"{ROOT}/datasets")] = [validating, ready]
+
+    result = arena.agent("datasets", "list")
+    as_json = arena.agent("datasets", "list", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert f"Validating: {progress}" in result.output
+    assert "Done." not in result.output
+    assert json.loads(as_json.stdout) == [validating, ready]
+
+
 # Promise 6: secrets set is one write, a PUT.
 
 # A SecretView, as GET organizations/current/secrets lists it.

@@ -914,17 +914,21 @@ DEPLOYMENT_COLUMNS = [
 ]
 
 
-def change_fields(change: dict | None) -> dict:
-    """How a deployment revision started, as its row shows it: first deploy, deploy or rollback, who, what it replaced, its eval and feature check.
+def change_fields(deployment: dict) -> dict:
+    """How a deployment revision started, as its row shows it: first deploy, deploy, rollback or prompt change, who, what it replaced, its eval and feature check.
 
-    :param change: The revision's ``change``; ``None`` for a first deploy.
+    :param deployment: The revision; its ``change`` is ``None`` for a first deploy.
     :return: ``started``, and for a change ``by``, ``replaced``, ``evalRun`` and ``featureCheck``.
     """
+    change = deployment["change"]
     if change is None:
         return {"started": "first deploy"}
     check = change["featureCheck"]
+    started = change["action"]
+    if started == "prompt":
+        started = f"prompt {deployment['promptReference'] or 'removed'}"
     return {
-        "started": change["action"],
+        "started": started,
         "by": (change["by"] or {}).get("email"),
         "replaced": change["fromModelVersionLabel"] or change["fromModelVersionId"],
         "evalRun": change["evalRunId"],
@@ -957,7 +961,7 @@ def deployment_row(deployment: dict) -> dict:
         "compute": deployment["compute"],
         "served": deployment["served"],
         "id": deployment["id"],
-        **change_fields(deployment["change"]),
+        **change_fields(deployment),
     }
 
 
@@ -992,7 +996,7 @@ def deployments_show(settings: Settings, agent: str, deployment_id: str) -> None
         emit_result(deployment)
         return
     shown = {key: value for key, value in deployment.items() if key != "change"}
-    emit_result({**shown, **change_fields(deployment["change"])})
+    emit_result({**shown, **change_fields(deployment)})
 
 
 def scale_to_zero_setting(

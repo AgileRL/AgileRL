@@ -220,9 +220,14 @@ def org_group() -> None:
 @org_group.command("list")
 @click.pass_obj
 def org_list(settings: Settings) -> None:
-    """List your organizations and mark the current one."""
+    """List your organizations and mark the current one and any archived one."""
     with arena(settings) as client:
         orgs = client.request("GET", "users/me/orgs")
+    if not json_output_enabled():
+        orgs = [
+            {**org, "name": f"{org['name']} (archived)"} if org["archivedAt"] else org
+            for org in orgs
+        ]
     emit_result(orgs, columns=["name", "role", "organizationType", "isCurrent", "id"])
 
 
