@@ -56,6 +56,8 @@ class RegionDefaults(Record):
 
     name: str
     default_gpu_type: str
+    # Whether the region has availability zones. Absent means it has them.
+    zones: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)

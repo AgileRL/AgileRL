@@ -441,6 +441,7 @@ AZURE_ALL_VARIABLES = AZURE_REQUIRED_VARIABLES | frozenset(
         "edge_node",
         "edge_machine_type",
         "edge_source_ranges",
+        "system_single_zone",
     }
 )
 AZURE_EXPECTED_STORAGE_RESOURCES = frozenset(
@@ -779,7 +780,7 @@ def test_azure_bundled_manifest_declares_v1_release_and_module_files() -> None:
 
     assert manifest.name == "arena-cluster-azure"
     assert manifest.provider == "azure"
-    assert manifest.version == "1.1.2"
+    assert manifest.version == "1.2.0"
     assert manifest.orchestration == "azure.v1"
     assert manifest.terraform_version == ">= 1.10.0"
     assert {"main.tf", "network.tf", "identity.tf", "outputs.tf", "variables.tf"} <= (
@@ -881,6 +882,7 @@ def test_azure_module_declares_design_variables_defaults_and_gcp_parity() -> Non
         "edge_node": True,
         "edge_machine_type": "Standard_D2as_v7",
         "edge_source_ranges": ["0.0.0.0/0"],
+        "system_single_zone": False,
     }
     for name, expected in expected_defaults.items():
         has_default, value = hcl_variable_default(variables[name])

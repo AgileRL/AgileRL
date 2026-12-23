@@ -21,7 +21,8 @@ from typing import Any
 
 STRING = r'"(?:\\.|\$\{[^}]*\}|[^"\\])*"'
 COMMENT = r"\#[^\n]*|//[^\n]*"
-BODY_TOKEN = re.compile(rf"{STRING}|{COMMENT}|.", re.DOTALL)
+HEREDOC = r"<<-?(?P<end>\w+)\n.*?\n[ \t]*(?P=end)(?=\n)"
+BODY_TOKEN = re.compile(rf"{HEREDOC}|{STRING}|{COMMENT}|.", re.DOTALL)
 EXPRESSION_TOKEN = re.compile(
     rf"\s+|{COMMENT}|({STRING}|\d+(?:\.\d+)?|[A-Za-z_][\w-]*"
     r"|=>|==|!=|<=|>=|&&|\|\||.)"
@@ -43,7 +44,8 @@ def statements(text: str) -> list[str]:
     """Split a body, object or list at its own line ends and commas."""
     found = [""]
     depth = 0
-    for token in BODY_TOKEN.findall(text):
+    for match in BODY_TOKEN.finditer(text):
+        token = match[0]
         if token.startswith(("#", "//")):
             continue
         if token in "([{":
@@ -119,10 +121,13 @@ class Section:
     address: str
     body: Body
     scope: Scope
+    answer: Callable[[Section], Mapping[str, Any]] | None = None
 
     def __getitem__(self, name: str) -> Any:
         if name in self.body.attributes:
             return evaluate(self.body.attributes[name], self.scope)
+        if self.answer is not None:
+            return self.answer(self)[name]
         return Address(f"{self.address}.{name}")
 
     def get(self, name: str) -> Any:
@@ -175,18 +180,24 @@ def one(value: Any) -> Any:
 FUNCTIONS: dict[str, Callable[..., Any]] = {
     "cidrhost": lambda prefix, number: str(IPv4Network(prefix)[number]),
     "cidrsubnet": cidrsubnet,
+    "coalesce": lambda *values: next(value for value in values if value is not None),
+    "coalescelist": lambda *lists: next(each for each in lists if each),
     "compact": lambda value: [item for item in value if item],
     "concat": lambda *lists: [item for each in lists for _, item in pairs(each)],
     "contains": lambda value, item: item in [each for _, each in pairs(value)],
     "distinct": lambda value: list(dict.fromkeys(value)),
+    "element": lambda value, index: value[index % len(value)],
     "flatten": flatten,
+    "index": lambda value, item: value.index(item),
     "join": lambda separator, value: separator.join(value),
     "keys": sorted,
     "length": len,
     "lookup": lambda value, key, default: value.get(key, default),
     "merge": lambda *maps: {key: item for each in maps for key, item in each.items()},
     "one": one,
+    "setintersection": lambda *sets: frozenset.intersection(*map(frozenset, sets)),
     "setsubtract": lambda left, right: frozenset(left) - frozenset(right),
+    "slice": lambda value, start, end: value[start:end],
     "sort": sorted,
     "substr": lambda value, start, length: value[start : start + length],
     "tolist": lambda value: [item for _, item in pairs(value)],
@@ -288,17 +299,37 @@ class Parser:
         if token in ("true", "false", "null"):
             return lambda _: json.loads(token)
         if self.accept("("):
+            if token == "try":
+                return self.first_that_works(self.listed(")"))
             arguments = self.items(")")
             assert token in FUNCTIONS, f"no function {token} in {__name__}"
             return lambda scope: FUNCTIONS[token](*arguments(scope))
         return lambda scope: scope[token]
 
-    def items(self, end: str = "]") -> Expression:
+    def listed(self, end: str) -> list[Expression]:
         found = []
         while not self.accept(end):
             found.append(self.expression())
             self.accept(",")
+        return found
+
+    def items(self, end: str = "]") -> Expression:
+        found = self.listed(end)
         return lambda scope: [item(scope) for item in found]
+
+    def first_that_works(self, choices: list[Expression]) -> Expression:
+        first, *others = choices
+        if not others:
+            return first
+        rest = self.first_that_works(others)
+
+        def chosen(scope: Scope) -> Any:
+            try:
+                return first(scope)
+            except (LookupError, TypeError):
+                return rest(scope)
+
+        return chosen
 
     def object(self) -> Expression:
         found: list[tuple[Expression, Expression]] = []
@@ -360,9 +391,18 @@ def evaluate(text: str, scope: Scope) -> Any:
 
 
 class Module:
-    """A module's resources and outputs for one set of variables."""
+    """A module's resources and outputs for one set of variables.
 
-    def __init__(self, text: str, variables: dict[str, Any]) -> None:
+    ``answers`` gives, for a kind of data source, what the cloud returns to one
+    data block. A data source without an answer is its own address.
+    """
+
+    def __init__(
+        self,
+        text: str,
+        variables: dict[str, Any],
+        answers: Mapping[str, Callable[[Section], Mapping[str, Any]]] | None = None,
+    ) -> None:
         self.body = parse_body(text)
         defaults = {
             labels[0]: evaluate(body.attributes["default"], {})
@@ -388,7 +428,7 @@ class Module:
                     for name, expression in self.local_text.items()
                 }
             ),
-            "data": Address("data"),
+            "data": self.data_sources(answers) if answers else Address("data"),
         }
         for kind in {kind for kind, _ in self.resource_bodies}:
             self.scope[kind] = Lazy(
@@ -408,16 +448,41 @@ class Module:
             }
         )
 
+    def data_sources(
+        self, answers: Mapping[str, Callable[[Section], Mapping[str, Any]]]
+    ) -> Lazy:
+        """Return ``data`` as expressions see it, with the cloud's answers."""
+        makers: dict[str, dict[str, Callable[[], Any]]] = {}
+        for block, labels, body in self.body.blocks:
+            if block == "data":
+                kind, name = labels
+                makers.setdefault(kind, {})[name] = (
+                    lambda address=f"data.{kind}.{name}", body=body, kind=kind: (
+                        self.planned(address, body, answers.get(kind))
+                    )
+                )
+        return Lazy(
+            {kind: lambda named=named: Lazy(named) for kind, named in makers.items()}
+        )
+
     def instances(self, kind: str, name: str) -> Any:
         """Return a resource as expressions see it: one, a list or a map."""
-        body = self.resource_bodies[kind, name]
-        address = f"{kind}.{name}"
+        return self.planned(f"{kind}.{name}", self.resource_bodies[kind, name])
+
+    def planned(
+        self,
+        address: str,
+        body: Body,
+        answer: Callable[[Section], Mapping[str, Any]] | None = None,
+    ) -> Any:
+        """Return a block's one instance, or its ``count`` list or ``for_each`` map."""
         if "count" in body.attributes:
             return [
                 Section(
                     f"{address}[{index}]",
                     body,
                     ChainMap({"count": {"index": index}}, self.scope),
+                    answer,
                 )
                 for index in range(evaluate(body.attributes["count"], self.scope))
             ]
@@ -427,12 +492,13 @@ class Module:
                     f'{address}["{key}"]',
                     body,
                     ChainMap({"each": {"key": key, "value": value}}, self.scope),
+                    answer,
                 )
                 for key, value in pairs(
                     evaluate(body.attributes["for_each"], self.scope)
                 )
             }
-        return Section(address, body, self.scope)
+        return Section(address, body, self.scope, answer)
 
     def resources(self, kind: str) -> dict[str, Section]:
         """Return ``{address: instance}`` for every planned instance of a kind."""
@@ -455,6 +521,40 @@ class Module:
             if kind == "validation"
             and not evaluate(check.attributes["condition"], self.scope)
         ]
+
+    def failed_preconditions(self, address: str) -> list[str]:
+        """Return the message of every precondition a resource's instance fails."""
+        kind, name = address.split(".", 1)
+        instance = self.scope[kind][name]
+        return [
+            check["error_message"]
+            for lifecycle in instance.sections("lifecycle")
+            for check in lifecycle.sections("precondition")
+            if not check["condition"]
+        ]
+
+    def changes_since(self, applied: Module, address: str) -> dict[str, Any]:
+        """Return the arguments this plan changes on a resource ``applied`` made.
+
+        Leaves out what its ``ignore_changes`` names, any argument that is a
+        block, such as ``scaling_config``, and ``depends_on``, which only orders.
+        """
+        kind, name = address.split(".", 1)
+        before, after = applied.scope[kind][name], self.scope[kind][name]
+        ignored = {
+            argument
+            for lifecycle in after.sections("lifecycle")
+            for argument in statements(
+                lifecycle.body.attributes.get("ignore_changes", "[]")[1:-1]
+            )
+        }
+        arguments = before.body.attributes.keys() | after.body.attributes.keys()
+        arguments -= {"depends_on"}
+        return {
+            argument: after.get(argument)
+            for argument in sorted(arguments - ignored)
+            if before.get(argument) != after.get(argument)
+        }
 
     def waits_for(self, address: str) -> set[str]:
         """Return every resource Terraform finishes before it starts this one."""

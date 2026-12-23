@@ -45,6 +45,12 @@ variable "arena_instance_type" {
   default = "t3.small"
 }
 
+variable "arena_single_zone" {
+  description = "Keep the arena host node group in one availability zone so single-zone EBS volumes (such as the trace database's) always reattach after a node replacement. False keeps both subnets so existing clusters are not replaced."
+  type        = bool
+  default     = false
+}
+
 variable "provision_shared_filesystem" {
   type    = bool
   default = false

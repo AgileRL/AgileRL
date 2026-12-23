@@ -117,6 +117,10 @@ class AwsSpec(Record):
     # admits TCP 443 and 80 from these only. None: the module's default,
     # anyone.
     edge_source_ranges: list[str] | None = None
+    # Keep the arena host node group in one availability zone so single-zone
+    # EBS volumes always reattach after a node replacement. False omits the
+    # variable so existing clusters are not replaced.
+    arena_single_zone: bool = False
 
     @classmethod
     def prepare(cls, data: Mapping[str, object]) -> Mapping[str, object]:
@@ -189,4 +193,6 @@ class AwsSpec(Record):
             values["network_cidr"] = self.network_cidr
         if self.edge_source_ranges is not None:
             values["edge_source_ranges"] = self.edge_source_ranges
+        if self.arena_single_zone:
+            values["arena_single_zone"] = True
         return values

@@ -119,6 +119,7 @@ resource "azurerm_kubernetes_cluster" "arena" {
     min_count                   = var.host_min_node_count
     max_count                   = var.host_max_node_count
     os_disk_size_gb             = 50
+    zones                       = var.system_single_zone ? ["1"] : null
 
     node_labels = {
       "arena.agilerl.com/pool" = "system"

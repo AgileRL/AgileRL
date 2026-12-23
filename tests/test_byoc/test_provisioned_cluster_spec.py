@@ -289,6 +289,20 @@ def test_an_aws_spec_gives_the_module_the_network_block_arena_picked() -> None:
     assert values["network_cidr"] == "10.128.0.0/12"
 
 
+def test_a_new_aws_clusters_spec_asks_the_module_for_one_host_zone() -> None:
+    aws = {**AWS_SPEC["aws"], "arena_single_zone": True}
+
+    values = ClusterSpec.from_dict({**AWS_SPEC, "aws": aws}).terraform_values()
+
+    assert values["arena_single_zone"] is True
+
+
+def test_an_existing_aws_clusters_spec_does_not_mention_host_zones() -> None:
+    values = ClusterSpec.from_dict(AWS_SPEC).terraform_values()
+
+    assert "arena_single_zone" not in values
+
+
 @pytest.mark.parametrize(("raw", "provider"), [(AWS_SPEC, "aws"), (GCP_SPEC, "gcp")])
 def test_a_spec_from_before_arena_picked_network_blocks_gives_the_module_none(
     raw: dict, provider: str

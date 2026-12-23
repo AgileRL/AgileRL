@@ -167,7 +167,7 @@
       },
       "regions": [
         {"name": "australiaeast", "default_gpu_type": "Standard_NC24ads_A100_v4"},
-        {"name": "australiasoutheast", "default_gpu_type": "Standard_ND96isr_H200_v5"},
+        {"name": "australiasoutheast", "default_gpu_type": "Standard_ND96isr_H200_v5", "zones": false},
         {"name": "brazilsouth", "default_gpu_type": "Standard_NC24ads_A100_v4"},
         {"name": "canadacentral", "default_gpu_type": "Standard_NC24ads_A100_v4"},
         {"name": "centralindia", "default_gpu_type": "Standard_NC24ads_A100_v4"},
@@ -180,7 +180,7 @@
         {"name": "japaneast", "default_gpu_type": "Standard_NC24ads_A100_v4"},
         {"name": "koreacentral", "default_gpu_type": "Standard_NC24ads_A100_v4"},
         {"name": "mexicocentral", "default_gpu_type": "Standard_ND96isr_H200_v5"},
-        {"name": "northcentralus", "default_gpu_type": "Standard_ND96isr_H100_v5"},
+        {"name": "northcentralus", "default_gpu_type": "Standard_ND96isr_H100_v5", "zones": false},
         {"name": "northeurope", "default_gpu_type": "Standard_NC24ads_A100_v4"},
         {"name": "polandcentral", "default_gpu_type": "Standard_NC24ads_A100_v4"},
         {"name": "southafricanorth", "default_gpu_type": "Standard_ND96isr_H100_v5"},
@@ -192,7 +192,7 @@
         {"name": "uaenorth", "default_gpu_type": "Standard_NC40ads_H100_v5"},
         {"name": "uksouth", "default_gpu_type": "Standard_NC24ads_A100_v4"},
         {"name": "westeurope", "default_gpu_type": "Standard_NC24ads_A100_v4"},
-        {"name": "westus", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "westus", "default_gpu_type": "Standard_NC24ads_A100_v4", "zones": false},
         {"name": "westus2", "default_gpu_type": "Standard_NC24ads_A100_v4"},
         {"name": "westus3", "default_gpu_type": "Standard_NC24ads_A100_v4"}
       ],

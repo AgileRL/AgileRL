@@ -158,3 +158,9 @@ variable "edge_source_ranges" {
     error_message = "edge_source_ranges must list at least one IPv4 network with a prefix length and no host bits, such as 203.0.113.0/24."
   }
 }
+
+variable "system_single_zone" {
+  type        = bool
+  description = "Pin the system node pool to availability zone 1 so single-zone LRS Managed Disks (such as the trace database's) always reattach after a node replacement. False leaves zones unset so existing clusters are not rotated."
+  default     = false
+}

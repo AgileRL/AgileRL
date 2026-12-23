@@ -18,8 +18,30 @@ data "aws_availability_zones" "available" {
   state = "available"
 }
 
+data "aws_ec2_instance_type_offerings" "arena" {
+  count         = var.arena_single_zone ? 1 : 0
+  location_type = "availability-zone"
+
+  filter {
+    name   = "instance-type"
+    values = [var.arena_instance_type]
+  }
+
+  filter {
+    name   = "location"
+    values = local.azs
+  }
+}
+
 locals {
   azs = slice(data.aws_availability_zones.available.names, 0, 2)
+  # Subnets whose AZ offers var.arena_instance_type, in aws_subnet.arena order
+  # so arena[0] (which also holds the edge node and home-region job NAT gateway)
+  # is chosen first when both zones offer it.
+  arena_host_subnet_ids = var.arena_single_zone ? [
+    for index, az in local.azs : aws_subnet.arena[index].id
+    if contains(data.aws_ec2_instance_type_offerings.arena[0].locations, az)
+  ] : []
   # Without network_cidr, the ranges every cluster had before Arena picked
   # one: the VPC 10.0.0.0/16 and job regions from 10.64.0.0/10.
   vpc_cidr                  = var.network_cidr == null ? "10.0.0.0/16" : cidrsubnet(var.network_cidr, 4, 15)
@@ -197,7 +219,7 @@ resource "aws_eks_node_group" "arena" {
   cluster_name    = aws_eks_cluster.arena.name
   node_group_name = "arena"
   node_role_arn   = aws_iam_role.node.arn
-  subnet_ids      = aws_subnet.arena[*].id
+  subnet_ids      = var.arena_single_zone ? (length(local.arena_host_subnet_ids) > 0 ? [local.arena_host_subnet_ids[0]] : []) : aws_subnet.arena[*].id
   instance_types  = [var.arena_instance_type]
   disk_size       = local.node_disk_size_gib
 
@@ -213,9 +235,15 @@ resource "aws_eks_node_group" "arena" {
     desired_size = var.arena_min_node_count
   }
 
-  # The node group changes desired size after apply.
+  # The node group changes desired size after apply, and keeps the zone it was
+  # built in so changing EC2 offerings never replace it away from its disks.
   lifecycle {
-    ignore_changes = [scaling_config[0].desired_size]
+    ignore_changes = [scaling_config[0].desired_size, subnet_ids]
+
+    precondition {
+      condition     = !var.arena_single_zone || length(local.arena_host_subnet_ids) > 0
+      error_message = "arena_instance_type (${var.arena_instance_type}) is not offered in either availability zone (${join(", ", local.azs)})."
+    }
   }
 
   depends_on = [aws_iam_role_policy_attachment.node]

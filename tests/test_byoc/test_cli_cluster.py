@@ -1903,6 +1903,34 @@ def test_create_refuses_a_removed_cluster_before_terraform(
     assert arena.paths() == [("GET", f"clusters/{CLUSTER}")]
 
 
+def test_create_asks_for_an_upgrade_when_the_spec_has_a_field_it_does_not_know(
+    arena: FakeArena, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MKT39t (docs/design/mkt39t-trace-disk-zone.md) promise 11."""
+    monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
+    monkeypatch.setattr(
+        cloud,
+        "provisioner_for",
+        lambda *_: pytest.fail("a spec this CLI can't read reaches no cloud"),
+    )
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = {
+        **CLUSTER_VIEW,
+        "provider": "aws",
+        "status": "Pending",
+    }
+    aws = {**AWS_SPEC["aws"], "from_a_later_release": True}
+    serve_spec(arena, {**AWS_SPEC, "aws": aws})
+
+    result = run("create", CLUSTER, "--yes")
+
+    assert result.exit_code == 1
+    assert (
+        "Arena sent a cluster spec this CLI can't read. Upgrade the Arena CLI and run "
+        "the command again."
+    ) in " ".join(result.output.split())
+    assert {method for method, _ in arena.paths()} == {"GET"}
+
+
 @pytest.mark.parametrize(
     ("checks", "code"),
     [

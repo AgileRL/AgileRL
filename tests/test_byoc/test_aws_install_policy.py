@@ -63,6 +63,7 @@ TERRAFORM_CREATE_ACTIONS = {
     "aws_autoscaling_group_tag": ("autoscaling:CreateOrUpdateTags",),
     "aws_availability_zones": ("ec2:DescribeAvailabilityZones",),
     "aws_caller_identity": ("sts:GetCallerIdentity",),
+    "aws_ec2_instance_type_offerings": ("ec2:DescribeInstanceTypeOfferings",),
     "aws_efs_file_system": ("elasticfilesystem:CreateFileSystem",),
     "aws_efs_mount_target": ("elasticfilesystem:CreateMountTarget",),
     "aws_eks_addon": ("eks:CreateAddon",),
