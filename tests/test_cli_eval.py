@@ -4,7 +4,8 @@
 """``arena agent eval`` starts a suite run and ``agent eval-runs`` reads and stops them.
 
 Promises: docs/design/af7-8-eval-suites.md L4, and docs/design/cli-command-cleanup.md 43 to 45
-(AF14.304: ``eval-suite-runs`` became ``eval`` and ``eval-runs``).
+(AF14.304: ``eval-suite-runs`` became ``eval`` and ``eval-runs``). The system prompt:
+docs/design/af7-22-evals-send-the-system-prompt.md.
 
 Arena is a loopback HTTP server that answers the suite-run routes and records each call.
 """
@@ -53,6 +54,9 @@ QUOTE = {
             "forComparison": False,
             "reusedEvalRunId": None,
             "skipped": None,
+            "prompt": "support:v4",
+            "takesPrompt": True,
+            "sourceKind": "promptAndAnswer",
             "heldOutRows": 10,
             "heldOutRowsEstimated": True,
             "gpuHours": 1.0,
@@ -66,6 +70,9 @@ QUOTE = {
             "forComparison": False,
             "reusedEvalRunId": None,
             "skipped": {"reason": "DatasetMissing", "message": "No dataset nowhere."},
+            "prompt": None,
+            "takesPrompt": False,
+            "sourceKind": None,
             "heldOutRows": None,
             "gpuHours": 0.0,
             "gpuUsd": 0.0,
@@ -101,6 +108,8 @@ SUITE_RUN = {
             "passIf": None,
             "phase": "Pending",
             "skipped": None,
+            "prompt": "support:v4",
+            "takesPrompt": True,
             "result": None,
         },
         {
@@ -111,6 +120,8 @@ SUITE_RUN = {
             "passIf": None,
             "phase": None,
             "skipped": {"reason": "DatasetMissing", "message": "No dataset nowhere."},
+            "prompt": None,
+            "takesPrompt": False,
             "result": None,
         },
     ],
@@ -465,12 +476,15 @@ def test_run_on_an_offline_cluster_warns_with_its_reason_and_starts(
 
 
 def test_run_on_an_offline_cluster_with_json_keeps_the_reason_out_of_its_json(
-    fake_arena: FakeArena, monkeypatch: pytest.MonkeyPatch
+    fake_arena: FakeArena,
 ) -> None:
     """Under ``--json`` the offline-cluster note goes to stderr, so stdout stays valid JSON."""
     reason = 'The cluster "lab" has not been in touch for over three minutes.'
-    monkeypatch.setitem(QUOTE, "complete", False)
-    monkeypatch.setitem(QUOTE, "gpus", [{**QUOTE["gpus"][0], "reason": reason}])
+    fake_arena.quote = {
+        **QUOTE,
+        "complete": False,
+        "gpus": [{**QUOTE["gpus"][0], "reason": reason}],
+    }
 
     result = CliRunner().invoke(
         main,
@@ -533,14 +547,14 @@ def test_run_says_each_skipped_eval_and_why_before_asking(
 
 @pytest.mark.parametrize("message", ["not served", "not served."])
 def test_run_ends_a_skip_message_with_one_full_stop(
-    fake_arena: FakeArena, monkeypatch: pytest.MonkeyPatch, message: str
+    fake_arena: FakeArena, message: str
 ) -> None:
     """A skip message ends with one full stop, added when it has none, as in the web app."""
     skipped = {
         **QUOTE["evals"][1],
         "skipped": {"reason": "NotServed", "message": message},
     }
-    monkeypatch.setitem(QUOTE, "evals", [QUOTE["evals"][0], skipped])
+    fake_arena.quote = {**QUOTE, "evals": [QUOTE["evals"][0], skipped]}
 
     result = run(
         fake_arena,
@@ -879,3 +893,107 @@ def test_eval_old_flags_are_no_such_option(
     assert result.exit_code == 2, result.output
     assert "No such option" in result.output
     assert posts(fake_arena) == []
+
+
+# AF7.22 promises 12 and 22, and "CLI and SDK": the system prompt an eval sends.
+
+
+@pytest.mark.parametrize(
+    ("given", "sent"),
+    [("support:v4", "support:v4"), ("none", None), ("none:v2", "none:v2")],
+    ids=["a version", "none", "a prompt named none"],
+)
+def test_eval_quotes_and_creates_with_the_prompt(
+    fake_arena: FakeArena, given: str, sent: str | None
+) -> None:
+    """``--prompt none`` sends null; ``none:v2`` reaches a prompt really named none."""
+    result = run(fake_arena, "eval", "--version", MODEL, "--prompt", given, "--yes")
+
+    assert result.exit_code == 0, result.output
+    body = {"model": MODEL, "prompt": sent}
+    assert posts(fake_arena) == [(f"{SUITE_RUNS}/quote", body), (SUITE_RUNS, body)]
+
+
+@pytest.mark.parametrize("yes", [(), ("--yes",)], ids=["asking", "with --yes"])
+def test_eval_prints_the_system_prompt_each_eval_sends(
+    fake_arena: FakeArena, yes: tuple[str, ...]
+) -> None:
+    """Promise 22: printed before it asks, and with ``--yes`` too."""
+    result = run(fake_arena, "eval", "--version", MODEL, *yes)
+
+    line = "refunds: system prompt support:v4"
+    assert line in result.output
+    if not yes:
+        assert result.output.index(line) < result.output.index("--yes")
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["candidate", "live side"])
+@pytest.mark.parametrize(
+    ("kind", "prompt", "said"),
+    [
+        ("promptAndAnswer", "support:v3", "system prompt support:v3"),
+        ("promptAndAnswer", None, "no system prompt"),
+        ("environment", None, "takes no prompt (environment)"),
+        ("traces", None, "rows sent as recorded (traces)"),
+    ],
+    ids=["a prompt", "no prompt", "environment", "traces"],
+)
+def test_eval_says_what_each_kind_of_eval_sends_and_marks_the_live_side(
+    fake_arena: FakeArena, kind: str, prompt: str | None, said: str, live: bool
+) -> None:
+    """Promise 22: one line per eval, worded from its kind; the live side's ends with ``(live)``."""
+    checkout = {
+        **QUOTE["evals"][0],
+        "name": "checkout",
+        "forComparison": live,
+        "sourceKind": kind,
+        "prompt": prompt,
+        "takesPrompt": kind == "promptAndAnswer",
+    }
+    fake_arena.quote = {**QUOTE, "evals": [QUOTE["evals"][0], checkout]}
+
+    result = run(fake_arena, "eval", "--version", MODEL, "--yes")
+
+    lines = [line for line in result.output.splitlines() if line.startswith("checkout")]
+    assert lines == [f"checkout: {said} (live)" if live else f"checkout: {said}"]
+
+
+def test_eval_prints_only_the_skip_line_of_a_skipped_eval(
+    fake_arena: FakeArena,
+) -> None:
+    """Promise 22."""
+    result = run(fake_arena, "eval", "--version", MODEL, "--yes")
+
+    lines = result.output.splitlines()
+    assert "refunds: system prompt support:v4" in lines
+    assert [line for line in lines if line.startswith("faq")] == [
+        "faq is skipped: No dataset nowhere."
+    ]
+
+
+def test_quote_shows_the_prompt_fields_of_each_line(fake_arena: FakeArena) -> None:
+    """Promise 22."""
+    result = run(fake_arena, "eval", "--version", MODEL, "--quote")
+
+    assert result.exit_code == 0, result.output
+    for shown in (
+        '"prompt": "support:v4"',
+        '"takesPrompt": true',
+        '"sourceKind": "promptAndAnswer"',
+    ):
+        assert shown in result.output
+
+
+def test_eval_with_json_prints_the_system_prompts_on_stderr(
+    fake_arena: FakeArena,
+) -> None:
+    """Promise 22: stdout stays the created run alone."""
+    result = CliRunner().invoke(
+        main,
+        ["--json", "agent", "eval", "--version", MODEL, "--yes", "--agent", AGENT],
+        env={"ARENA_API_KEY": "cli-key", "ARENA_BASE_URL": fake_arena.url},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["id"] == RUN
+    assert "refunds: system prompt support:v4" in result.stderr

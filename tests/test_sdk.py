@@ -341,6 +341,42 @@ def test_eval_suite_run_quote_and_create_without_a_suite_send_no_suite() -> None
     assert [json.loads(request.content) for request in sent] == [{"model": model}] * 2
 
 
+@pytest.mark.parametrize(
+    ("given", "sent_prompt"),
+    [("support", "support"), ("none", None)],
+    ids=["a name", "none"],
+)
+def test_eval_suite_run_quote_and_create_send_the_prompt(
+    given: str, sent_prompt: str | None
+) -> None:
+    """AF7.22: ``"none"`` sends null, which evaluates with no system prompt."""
+    sent: list[httpx.Request] = []
+    arena = arena_recording(sent)
+    agent = "01JA0000000000000000000001"
+    model = "01JA0000000000000000000002"
+
+    arena.eval_suite_runs.quote(agent, model, prompt=given)
+    arena.eval_suite_runs.create(agent, model, prompt=given)
+
+    body = {"model": model, "prompt": sent_prompt}
+    assert [json.loads(request.content) for request in sent] == [body, body]
+
+
+def test_eval_suite_run_quote_and_create_leave_the_prompt_to_arena_unless_given() -> (
+    None
+):
+    """AF7.22: ``prompt=None`` is Arena's default, not no prompt."""
+    sent: list[httpx.Request] = []
+    arena = arena_recording(sent)
+    agent = "01JA0000000000000000000001"
+    model = "01JA0000000000000000000002"
+
+    arena.eval_suite_runs.quote(agent, model, prompt=None)
+    arena.eval_suite_runs.create(agent, model, prompt=None)
+
+    assert [json.loads(request.content) for request in sent] == [{"model": model}] * 2
+
+
 def test_eval_suite_run_stop_posts_the_stop_route() -> None:
     sent: list[httpx.Request] = []
     agent = "01JA0000000000000000000001"

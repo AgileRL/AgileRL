@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import click
 
 from agilerl import console, error_console
@@ -43,6 +45,20 @@ def eval_suite_resolve(settings: Settings, agent: str, reference: str) -> None:
     params = {"version": number} if number else None
     path = agent_path(agent, "eval-suites", name, "resolved")
     call(settings, "GET", path, params=params)
+
+
+def prompt_line(line: dict[str, Any]) -> str | None:
+    """What a quoted eval sends the model as its system prompt, as one line; ``None`` when Arena names no kind this CLI knows."""
+    prompt = line.get("prompt")
+    sent = {
+        "promptAndAnswer": f"system prompt {prompt}" if prompt else "no system prompt",
+        "environment": "takes no prompt (environment)",
+        "traces": "rows sent as recorded (traces)",
+    }.get(line.get("sourceKind"))
+    if sent is None:
+        return None
+    live = " (live)" if line["forComparison"] else ""
+    return f"{line['name']}: {sent}{live}"
 
 
 @click.command("eval")
@@ -84,6 +100,12 @@ def eval_suite_resolve(settings: Settings, agent: str, reference: str) -> None:
     metavar="NAME[:vN]",
     help="The harness config, NAME:v0 for the built-in; default: with --harness, the agent's current config for it, else v0.",
 )
+@click.option(
+    "--prompt",
+    default=None,
+    metavar="NAME[:vN]|none",
+    help="The system prompt evals on prompt-and-answer datasets send, or none; default: the live deployment's, none when it has none.",
+)
 @yes_option
 @agent_command
 @click.pass_obj
@@ -98,6 +120,7 @@ def eval_start(
     window: TraceWindow | None,
     harness: str | None,
     harness_config: str | None,
+    prompt: str | None,
     yes: bool,
 ) -> None:
     """Run an eval suite on a model version: shows what it costs, asks, then starts it. New evals run on GPUs and are billed.
@@ -106,11 +129,13 @@ def eval_start(
     conversations that started in that range. Without them, evals on the live
     traces (traffic) score the last 7 days and other evals all their held-out
     rows. Each quote line shows the range it scores.
+
+    Before it asks, it prints the system prompt each eval sends.
     """
     with arena(settings) as client:
         version = model_version_id(client, agent, model_version)
         suite_runs = EvalSuiteRuns(client)
-        run = (version, suite, compute, rerun, window, harness, harness_config)
+        run = (version, suite, compute, rerun, window, harness, harness_config, prompt)
         quote = suite_runs.quote(agent, *run)
         if quote_only:
             if not json_output_enabled():
@@ -144,6 +169,8 @@ def eval_start(
                     markup=False,
                     soft_wrap=True,
                 )
+            elif said := prompt_line(eval_line):
+                out.print(said, markup=False, soft_wrap=True)
         total = f"~${quote['totalUsd']:.2f}"
         confirm(
             f"Run {suite or 'the default suite'} on {version}: {total}. New evals run on GPUs and are billed. Start it?",

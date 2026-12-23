@@ -1190,6 +1190,7 @@ class EvalSuiteRuns:
         window: TraceWindow | None = None,
         harness: str | None = None,
         harness_config: str | None = None,
+        prompt: str | None = None,
     ) -> dict[str, Any]:
         """What running *suite* on a model version costs, making nothing.
 
@@ -1201,10 +1202,18 @@ class EvalSuiteRuns:
         :param window: The hours, by when each conversation started, that its evals on traces datasets score; Arena's default otherwise.
         :param harness: The harness environment evals play, ``NAME`` or ``NAME@VERSION``; ``None`` plays none unless ``harness_config`` names one.
         :param harness_config: ``NAME``, ``NAME:vN`` or ``NAME:v0``.
+        :param prompt: The system prompt its evals on prompt-and-answer datasets send, ``NAME`` or ``NAME:vN``; ``"none"`` sends none, ``None`` is Arena's default.
         :return: Each eval's line, each scored model version's GPU price, the judge's prices and the total.
         """
         body = suite_run_body(
-            model_version_id, suite, compute, rerun, window, harness, harness_config
+            model_version_id,
+            suite,
+            compute,
+            rerun,
+            window,
+            harness,
+            harness_config,
+            prompt,
         )
         return self.client.request(
             "POST", agent_path(agent_id, "eval-suite-runs", "quote"), json=body
@@ -1220,6 +1229,7 @@ class EvalSuiteRuns:
         window: TraceWindow | None = None,
         harness: str | None = None,
         harness_config: str | None = None,
+        prompt: str | None = None,
     ) -> dict[str, Any]:
         """Start a run of *suite* on a model version, as the Evals page's Run does.
 
@@ -1234,10 +1244,18 @@ class EvalSuiteRuns:
         :param window: The hours, by when each conversation started, that its evals on traces datasets score; Arena's default otherwise.
         :param harness: The harness environment evals play, ``NAME`` or ``NAME@VERSION``; ``None`` plays none unless ``harness_config`` names one.
         :param harness_config: ``NAME``, ``NAME:vN`` or ``NAME:v0``.
+        :param prompt: The system prompt its evals on prompt-and-answer datasets send, ``NAME`` or ``NAME:vN``; ``"none"`` sends none, ``None`` is Arena's default.
         :return: The new suite run.
         """
         body = suite_run_body(
-            model_version_id, suite, compute, rerun, window, harness, harness_config
+            model_version_id,
+            suite,
+            compute,
+            rerun,
+            window,
+            harness,
+            harness_config,
+            prompt,
         )
         return self.client.request(
             "POST", agent_path(agent_id, "eval-suite-runs"), json=body
@@ -1263,6 +1281,7 @@ def suite_run_body(
     window: TraceWindow | None,
     harness: str | None,
     harness_config: str | None,
+    prompt: str | None,
 ) -> dict[str, Any]:
     """The body a suite run's quote and create both send, leaving Arena's defaults to Arena.
 
@@ -1273,9 +1292,10 @@ def suite_run_body(
     :param window: The hours its evals on traces datasets score; ``None`` leaves Arena's default.
     :param harness: ``NAME`` or ``NAME@VERSION``; ``None`` runs no harness unless ``harness_config`` names one.
     :param harness_config: ``NAME``, ``NAME:vN`` or ``NAME:v0``.
+    :param prompt: ``NAME`` or ``NAME:vN``; ``"none"`` sends no prompt, ``None`` leaves Arena's default.
     :return: The body.
     """
-    return given(
+    body = given(
         model=model_version_id,
         suite=suite,
         compute=compute,
@@ -1284,6 +1304,9 @@ def suite_run_body(
         harness=harness,
         harnessConfig=harness_config,
     )
+    if prompt is not None:
+        body["prompt"] = None if prompt == "none" else prompt
+    return body
 
 
 class Arena:
