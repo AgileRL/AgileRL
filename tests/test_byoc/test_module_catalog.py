@@ -567,7 +567,7 @@ AZURE_INPUTS = {
     "region": HOME,
     "regions": ["uksouth", HOME, "westus3"],
     "network_cidr": "10.128.0.0/12",
-    "machine_type": "Standard_D4s_v5",
+    "machine_type": "Standard_D4as_v7",
     "host_min_node_count": 1,
     "host_max_node_count": 2,
     "storage_account_name": "arenac1a2b3d4data",
@@ -779,7 +779,7 @@ def test_azure_bundled_manifest_declares_v1_release_and_module_files() -> None:
 
     assert manifest.name == "arena-cluster-azure"
     assert manifest.provider == "azure"
-    assert manifest.version == "1.1.0"
+    assert manifest.version == "1.1.1"
     assert manifest.orchestration == "azure.v1"
     assert manifest.terraform_version == ">= 1.10.0"
     assert {"main.tf", "network.tf", "identity.tf", "outputs.tf", "variables.tf"} <= (
@@ -879,7 +879,7 @@ def test_azure_module_declares_design_variables_defaults_and_gcp_parity() -> Non
         "provision_shared_filesystem": False,
         "filesystem_size_gib": 256,
         "edge_node": True,
-        "edge_machine_type": "Standard_D2s_v5",
+        "edge_machine_type": "Standard_D2as_v7",
         "edge_source_ranges": ["0.0.0.0/0"],
     }
     for name, expected in expected_defaults.items():

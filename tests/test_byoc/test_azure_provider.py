@@ -8,6 +8,45 @@ from __future__ import annotations
 from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
 
 AZURE = CLUSTER_DEFAULTS.providers["azure"]
+REGIONS_BY_DEFAULT_MACHINE = {
+    "Standard_NC24ads_A100_v4": [
+        "australiaeast",
+        "brazilsouth",
+        "canadacentral",
+        "centralindia",
+        "centralus",
+        "eastus",
+        "eastus2",
+        "francecentral",
+        "germanywestcentral",
+        "italynorth",
+        "japaneast",
+        "koreacentral",
+        "northeurope",
+        "polandcentral",
+        "southcentralus",
+        "southeastasia",
+        "swedencentral",
+        "switzerlandnorth",
+        "uksouth",
+        "westeurope",
+        "westus",
+        "westus2",
+        "westus3",
+    ],
+    "Standard_NC40ads_H100_v5": [
+        "spaincentral",
+        "uaenorth",
+    ],
+    "Standard_ND96isr_H100_v5": [
+        "northcentralus",
+        "southafricanorth",
+    ],
+    "Standard_ND96isr_H200_v5": [
+        "australiasoutheast",
+        "mexicocentral",
+    ],
+}
 
 
 def test_every_cloud_but_azure_is_offered() -> None:
@@ -18,8 +57,8 @@ def test_every_cloud_but_azure_is_offered() -> None:
     assert offered == {"nebius": True, "aws": True, "gcp": True, "azure": False}
 
 
-def test_an_azure_host_is_a_standard_d4s_v5_without_a_shared_filesystem() -> None:
-    assert AZURE.host_machine == "Standard_D4s_v5"
+def test_an_azure_host_is_a_standard_d4as_v7_without_a_shared_filesystem() -> None:
+    assert AZURE.host_machine == "Standard_D4as_v7"
     assert AZURE.shared_filesystem.provision is False
 
 
@@ -35,15 +74,12 @@ def test_azure_has_seven_network_blocks() -> None:
     )
 
 
-def test_every_azure_region_defaults_to_one_h100() -> None:
-    regions = {region.name: region.default_gpu_type for region in AZURE.regions}
+def test_azure_offers_29_regions_each_with_its_default_machine() -> None:
+    regions: dict[str, list[str]] = {}
+    for region in sorted(AZURE.regions, key=lambda region: region.name):
+        regions.setdefault(region.default_gpu_type, []).append(region.name)
 
-    assert regions == {
-        "eastus2": "Standard_NC40ads_H100_v5",
-        "westus3": "Standard_NC40ads_H100_v5",
-        "swedencentral": "Standard_NC40ads_H100_v5",
-        "uksouth": "Standard_NC40ads_H100_v5",
-    }
+    assert regions == REGIONS_BY_DEFAULT_MACHINE
     assert AZURE.default_gpu_type is None
 
 

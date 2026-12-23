@@ -2,11 +2,11 @@
   "schema": 1,
   "name": "arena-cluster-azure",
   "provider": "azure",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "orchestration": "azure.v1",
   "terraform_version": ">= 1.10.0",
   "archive": "module.tar.gz",
-  "digest": "sha256:3a21be0bd5850ec6ad44edb52f3e748b4d4b772742c1b751d24227309a759948",
+  "digest": "sha256:809674df3cd803f2e7853253249dc2400169a3e522b28ccdcb4a2446b1375426",
   "files": [
     "identity.tf",
     "main.tf",

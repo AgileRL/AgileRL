@@ -145,7 +145,7 @@ variable "edge_node" {
 variable "edge_machine_type" {
   type        = string
   description = "VM size of the edge pool's one node, which runs only the arena-edge Traefik and the node's system pods."
-  default     = "Standard_D2s_v5"
+  default     = "Standard_D2as_v7"
 }
 
 variable "edge_source_ranges" {

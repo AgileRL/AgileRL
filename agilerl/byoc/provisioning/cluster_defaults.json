@@ -152,7 +152,7 @@
     },
     "azure": {
       "offered": false,
-      "host_machine": "Standard_D4s_v5",
+      "host_machine": "Standard_D4as_v7",
       "network_blocks": [
         "10.128.0.0/12",
         "10.144.0.0/12",
@@ -166,17 +166,42 @@
         "provision": false
       },
       "regions": [
-        {"name": "eastus2", "default_gpu_type": "Standard_NC40ads_H100_v5"},
-        {"name": "westus3", "default_gpu_type": "Standard_NC40ads_H100_v5"},
-        {"name": "swedencentral", "default_gpu_type": "Standard_NC40ads_H100_v5"},
-        {"name": "uksouth", "default_gpu_type": "Standard_NC40ads_H100_v5"}
+        {"name": "australiaeast", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "australiasoutheast", "default_gpu_type": "Standard_ND96isr_H200_v5"},
+        {"name": "brazilsouth", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "canadacentral", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "centralindia", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "centralus", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "eastus", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "eastus2", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "francecentral", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "germanywestcentral", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "italynorth", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "japaneast", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "koreacentral", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "mexicocentral", "default_gpu_type": "Standard_ND96isr_H200_v5"},
+        {"name": "northcentralus", "default_gpu_type": "Standard_ND96isr_H100_v5"},
+        {"name": "northeurope", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "polandcentral", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "southafricanorth", "default_gpu_type": "Standard_ND96isr_H100_v5"},
+        {"name": "southcentralus", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "southeastasia", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "spaincentral", "default_gpu_type": "Standard_NC40ads_H100_v5"},
+        {"name": "swedencentral", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "switzerlandnorth", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "uaenorth", "default_gpu_type": "Standard_NC40ads_H100_v5"},
+        {"name": "uksouth", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "westeurope", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "westus", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "westus2", "default_gpu_type": "Standard_NC24ads_A100_v4"},
+        {"name": "westus3", "default_gpu_type": "Standard_NC24ads_A100_v4"}
       ],
       "default_gpu_type": null,
       "gpu_types": [
-        {"name": "Standard_NC40ads_H100_v5", "gpu": "nvidia-h100-nvl", "gpus": 1, "cpus": 40, "memory_gib": 320, "vram_gib": 94, "regions": ["eastus2", "westus3", "swedencentral", "uksouth"]},
-        {"name": "Standard_ND96isr_H100_v5", "gpu": "nvidia-h100-80gb", "gpus": 8, "cpus": 96, "memory_gib": 1900, "vram_gib": 80, "regions": ["eastus2", "westus3", "swedencentral", "uksouth"]},
-        {"name": "Standard_ND96isr_H200_v5", "gpu": "nvidia-h200", "gpus": 8, "cpus": 96, "memory_gib": 1850, "vram_gib": 141, "regions": ["eastus2", "westus3", "swedencentral", "uksouth"]},
-        {"name": "Standard_NC24ads_A100_v4", "gpu": "nvidia-a100-80gb", "gpus": 1, "cpus": 24, "memory_gib": 220, "vram_gib": 80, "regions": ["eastus2", "westus3", "swedencentral", "uksouth"]}
+        {"name": "Standard_NC40ads_H100_v5", "gpu": "nvidia-h100-nvl", "gpus": 1, "cpus": 40, "memory_gib": 320, "vram_gib": 94, "regions": ["australiaeast", "canadacentral", "centralindia", "centralus", "eastus", "eastus2", "germanywestcentral", "japaneast", "koreacentral", "northeurope", "southcentralus", "southeastasia", "spaincentral", "swedencentral", "switzerlandnorth", "uaenorth", "uksouth", "westeurope", "westus", "westus2", "westus3"]},
+        {"name": "Standard_ND96isr_H100_v5", "gpu": "nvidia-h100-80gb", "gpus": 8, "cpus": 96, "memory_gib": 1900, "vram_gib": 80, "regions": ["australiaeast", "canadacentral", "centralus", "eastus", "eastus2", "japaneast", "koreacentral", "northcentralus", "polandcentral", "southafricanorth", "southcentralus", "swedencentral", "uaenorth", "uksouth", "westeurope", "westus", "westus2"]},
+        {"name": "Standard_ND96isr_H200_v5", "gpu": "nvidia-h200", "gpus": 8, "cpus": 96, "memory_gib": 1850, "vram_gib": 141, "regions": ["australiaeast", "australiasoutheast", "eastus2", "francecentral", "italynorth", "japaneast", "mexicocentral", "northcentralus", "polandcentral", "spaincentral", "uaenorth", "uksouth", "westus3"]},
+        {"name": "Standard_NC24ads_A100_v4", "gpu": "nvidia-a100-80gb", "gpus": 1, "cpus": 24, "memory_gib": 220, "vram_gib": 80, "regions": ["australiaeast", "brazilsouth", "canadacentral", "centralindia", "centralus", "eastus", "eastus2", "francecentral", "germanywestcentral", "italynorth", "japaneast", "koreacentral", "northeurope", "polandcentral", "southcentralus", "southeastasia", "swedencentral", "switzerlandnorth", "uksouth", "westeurope", "westus", "westus2", "westus3"]}
       ]
     }
   }
