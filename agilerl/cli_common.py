@@ -780,6 +780,10 @@ def agent_command(func: F) -> F:
     return cast("F", wrapper)
 
 
+# ``ctx.meta`` key that holds the cluster as the user named it.
+CLUSTER_REF_META_KEY = "agilerl.cluster_ref"
+
+
 def cluster_id_of(
     ctx: click.Context, _param: click.Parameter, ref: str | None
 ) -> str | None:
@@ -790,6 +794,7 @@ def cluster_id_of(
     :param ref: What the user gave, if anything.
     :return: The id.
     """
+    ctx.meta[CLUSTER_REF_META_KEY] = ref
     if ref is None or is_ulid(ref):
         return ref
     with arena(ctx.find_object(Settings)) as client:

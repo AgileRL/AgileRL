@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
+from contextlib import suppress
 from pathlib import Path
 
 import click
@@ -47,6 +49,7 @@ from agilerl.byoc.provisioning.providers.aws.provisioner import (
 )
 from agilerl.byoc.provisioning.providers.aws.spec import AWS_ACCOUNT_ID_PATTERN
 from agilerl.cli_common import (
+    CLUSTER_REF_META_KEY,
     F,
     SectionedGroup,
     Settings,
@@ -61,10 +64,19 @@ from agilerl.cli_common import (
     read_manifest,
     yes_option,
 )
+from agilerl.cli_views import CLUSTER_CLASS_COLUMNS, cluster_lines
 from agilerl.client import segment
 from agilerl.exceptions import ArenaError
+from agilerl.formatting import moment, yes
 from agilerl.manifest_flags import merge
-from agilerl.output import emit_done, emit_result, json_output_enabled
+from agilerl.output import (
+    emit_change,
+    emit_done,
+    emit_lines,
+    emit_result,
+    emit_rows,
+    json_output_enabled,
+)
 
 CLUSTER_SECTIONS = (
     ("Connect a cluster", ("preflight", "connect", "register", "create")),
@@ -200,8 +212,15 @@ def cluster_list(settings: Settings) -> None:
     """List your organization's clusters."""
     with arena(settings) as client:
         clusters = client.request("GET", "clusters")
-    emit_result(
-        clusters, columns=["name", "status", "role", "provider", "orgStorage", "id"]
+    emit_rows(
+        clusters,
+        clusters,
+        {
+            "Name": lambda cluster: cluster["name"],
+            "Status": lambda cluster: cluster["status"],
+            "Role": lambda cluster: cluster["role"],
+            "Cloud": lambda cluster: cluster["provider"],
+        },
     )
 
 
@@ -209,15 +228,34 @@ def cluster_list(settings: Settings) -> None:
 @cluster_argument
 @click.pass_obj
 def cluster_show(settings: Settings, cluster_id: str) -> None:
-    """Show one cluster."""
-    call(settings, "GET", cluster_path(cluster_id))
+    """Show one cluster, with the health checks that aren't OK."""
+    with arena(settings) as client:
+        cluster = client.request("GET", cluster_path(cluster_id))
+        if json_output_enabled():
+            emit_result(cluster)
+            return
+        checks = []
+        # A cluster whose operator never reported has no health to read.
+        with suppress(ArenaError):
+            checks = client.request("GET", cluster_path(cluster_id, "health"))["checks"]
+    emit_lines(cluster, cluster_lines(cluster, checks))
 
 
 @clusters_group.command("providers")
 @click.pass_obj
 def cluster_providers(settings: Settings) -> None:
     """List the clouds Arena creates clusters in, with their regions."""
-    call(settings, "GET", "clusters/providers")
+    with arena(settings) as client:
+        providers = client.request("GET", "clusters/providers")
+    emit_rows(
+        providers,
+        providers,
+        {
+            "Cloud": lambda option: option["provider"],
+            "Regions": lambda option: ", ".join(r["name"] for r in option["regions"]),
+            "Default machine": lambda option: option["defaultGpuInstanceType"],
+        },
+    )
 
 
 @clusters_group.command("register")
@@ -258,20 +296,24 @@ def cluster_register(
         )
     if quiet:
         return
-    emit_result(
-        {"cluster": registered["cluster"], "provision": registered["provision"]}
+    emit_change(
+        {"cluster": registered["cluster"], "provision": registered["provision"]},
+        f"Registered {registered['cluster']['name']}.",
     )
     cluster_id = registered["cluster"]["id"]
     # Under --json the next step goes to stderr, keeping stdout the result.
-    out = error_console if json_output_enabled() else console
     if "provider" in body:
-        out.print(f"Create it in your cloud with 'arena clusters create {cluster_id}'.")
+        click.echo(
+            f"Create it in your cloud with 'arena clusters create {cluster_id}'.",
+            err=json_output_enabled(),
+        )
         return
-    out.print(
+    click.echo(
         f"Cluster {cluster_id} is registered but not installed. Install its operator "
         f"with 'arena clusters reconnect {cluster_id}', or Reinstall cluster operator "
         "in the web app. Next time, 'arena clusters connect' registers and installs "
-        "in one go."
+        "in one go.",
+        err=json_output_enabled(),
     )
 
 
@@ -298,7 +340,7 @@ def cluster_update(
     )
     with arena(settings) as client:
         updated = client.request("PATCH", cluster_path(cluster_id), json=body)
-    emit_result(updated)
+    emit_change(updated, f"Updated {updated['name']}.")
     # Older APIs send no llmUpgradePending.
     if "ownLlm" in body and updated.get("operator", {}).get("llmUpgradePending"):
         error_console.print(
@@ -370,10 +412,16 @@ def cluster_health(settings: Settings, cluster_id: str) -> None:
     """Show the operator's latest health checks."""
     with arena(settings) as client:
         health = client.request("GET", cluster_path(cluster_id, "health"))
-    if json_output_enabled():
-        emit_result(health)
-        return
-    emit_result(health["checks"])
+    emit_rows(
+        health,
+        health["checks"],
+        {
+            "Check": lambda check: check["title"],
+            "Status": lambda check: check["status"],
+            "Message": lambda check: check["message"],
+            "Fix": lambda check: check["fix"],
+        },
+    )
 
 
 @clusters_group.command("disable")
@@ -383,7 +431,9 @@ def cluster_health(settings: Settings, cluster_id: str) -> None:
 def cluster_disable(settings: Settings, cluster_id: str, yes: bool) -> None:
     """Stop sending work to a cluster, and revoke its tokens."""
     confirm(f"Stop sending work to cluster {cluster_id}?", yes)
-    call(settings, "POST", cluster_path(cluster_id, "disable"))
+    with arena(settings) as client:
+        cluster = client.request("POST", cluster_path(cluster_id, "disable"))
+    emit_change(cluster, f"Disabled {cluster['name']}.")
 
 
 @clusters_group.command("enable")
@@ -391,7 +441,13 @@ def cluster_disable(settings: Settings, cluster_id: str, yes: bool) -> None:
 @click.pass_obj
 def cluster_enable(settings: Settings, cluster_id: str) -> None:
     """Send work to a disabled cluster again; then run 'arena clusters reconnect'."""
-    call(settings, "POST", cluster_path(cluster_id, "enable"))
+    with arena(settings) as client:
+        cluster = client.request("POST", cluster_path(cluster_id, "enable"))
+    name = cluster["name"]
+    emit_change(
+        cluster,
+        f"Enabled {name}. Next: arena clusters reconnect {shlex.quote(name)}",
+    )
 
 
 @clusters_group.group("credential")
@@ -443,7 +499,9 @@ def classes_group() -> None:
 @click.pass_obj
 def classes_list(settings: Settings, cluster_id: str) -> None:
     """List a cluster's resource classes."""
-    call(settings, "GET", cluster_path(cluster_id, "resource-classes"))
+    with arena(settings) as client:
+        classes = client.request("GET", cluster_path(cluster_id, "resource-classes"))
+    emit_rows(classes, classes, {**CLUSTER_CLASS_COLUMNS, "ID": lambda cls: cls["id"]})
 
 
 @classes_group.command("suggested")
@@ -451,7 +509,21 @@ def classes_list(settings: Settings, cluster_id: str) -> None:
 @click.pass_obj
 def classes_suggested(settings: Settings, cluster_id: str) -> None:
     """Show the classes Arena suggests from the operator's node report."""
-    call(settings, "GET", cluster_path(cluster_id, "resource-classes", "suggested"))
+    with arena(settings) as client:
+        suggested = client.request(
+            "GET", cluster_path(cluster_id, "resource-classes", "suggested")
+        )
+    emit_rows(suggested, suggested["suggestions"], CLUSTER_CLASS_COLUMNS)
+    if json_output_enabled():
+        return
+    unmatched = ", ".join(cls["name"] for cls in suggested["classesWithoutNodes"])
+    if unmatched:
+        click.echo(f"No node matches: {unmatched}.")
+    if suggested["needsOperatorUpgrade"]:
+        click.echo(
+            "Upgrade the operator first, so it reports its nodes: "
+            f"arena clusters upgrade {cluster_id}"
+        )
 
 
 @classes_group.command("create")
@@ -460,12 +532,13 @@ def classes_suggested(settings: Settings, cluster_id: str) -> None:
 @click.pass_obj
 def classes_create(settings: Settings, cluster_id: str, file: Path) -> None:
     """Create a resource class from -f, Arena's class body."""
-    call(
-        settings,
-        "POST",
-        cluster_path(cluster_id, "resource-classes"),
-        json=read_manifest(file),
-    )
+    with arena(settings) as client:
+        created = client.request(
+            "POST",
+            cluster_path(cluster_id, "resource-classes"),
+            json=read_manifest(file),
+        )
+    emit_change(created, f"Created class {created['name']} ({created['id']}).")
 
 
 @classes_group.command("update")
@@ -477,12 +550,13 @@ def classes_update(
     settings: Settings, cluster_id: str, class_id: str, file: Path
 ) -> None:
     """Change a resource class from -f, the fields to change."""
-    call(
-        settings,
-        "PATCH",
-        cluster_path(cluster_id, "resource-classes", segment(class_id)),
-        json=read_manifest(file),
-    )
+    with arena(settings) as client:
+        updated = client.request(
+            "PATCH",
+            cluster_path(cluster_id, "resource-classes", segment(class_id)),
+            json=read_manifest(file),
+        )
+    emit_change(updated, f"Updated class {updated['name']} ({updated['id']}).")
 
 
 @classes_group.command("archive")
@@ -507,29 +581,28 @@ def regions_group() -> None:
     """The regions Arena detected in a cluster's cloud account. Jobs on the cluster go only to regions that are on, and at least one stays on."""
 
 
-def print_regions(view: dict) -> None:
-    """Print a cluster's regions: each one, whether it is on, and whether the account has quota there.
-
-    :param view: The regions route's reply.
-    """
-    if json_output_enabled():
-        emit_result(view)
-        return
-    emit_result(view["regions"], columns=["region", "enabled", "noQuota", "detectedAt"])
-
-
 @regions_group.command("list")
 @cluster_argument
 @click.pass_obj
 def regions_list(settings: Settings, cluster_id: str) -> None:
     """List CLUSTER's regions and whether each is on.
 
-    noQuota marks a region where the cloud account has no quota for the
+    A quota of none marks a region where the cloud account has no quota for the
     cluster's machines: Arena keeps it off until quota appears, unless you
     switch it yourself.
     """
     with arena(settings) as client:
-        print_regions(client.request("GET", cluster_path(cluster_id, "regions")))
+        view = client.request("GET", cluster_path(cluster_id, "regions"))
+    emit_rows(
+        view,
+        view["regions"],
+        {
+            "Region": lambda region: region["region"],
+            "On": lambda region: yes(region["enabled"]),
+            "Quota": lambda region: "none" if region["noQuota"] else "",
+            "Detected": lambda region: moment(region["detectedAt"]),
+        },
+    )
 
 
 @regions_group.command("enable")
@@ -545,7 +618,7 @@ def regions_enable(settings: Settings, cluster_id: str, region: str) -> None:
             "there for this cluster's machines: jobs won't be placed there until "
             "the quota is raised."
         )
-    print_regions(view)
+    emit_change(view, f"{region} is on.")
 
 
 @regions_group.command("disable")
@@ -554,7 +627,8 @@ def regions_enable(settings: Settings, cluster_id: str, region: str) -> None:
 @click.pass_obj
 def regions_disable(settings: Settings, cluster_id: str, region: str) -> None:
     """Switch REGION off: it takes no new jobs; jobs running there finish."""
-    print_regions(set_region(settings, cluster_id, region, enabled=False))
+    view = set_region(settings, cluster_id, region, enabled=False)
+    emit_change(view, f"{region} is off.")
 
 
 def set_region(settings: Settings, cluster_id: str, region: str, enabled: bool) -> dict:
@@ -762,7 +836,11 @@ def cluster_upgrade(
             )
         confirm(f"Upgrade the operator on cluster {cluster_id}?", yes)
         body = {"rbacApplied": True} if rbac_applied else {}
-        emit_result(client.request("POST", path, json=body))
+        ref = click.get_current_context().meta[CLUSTER_REF_META_KEY]
+        emit_change(
+            client.request("POST", path, json=body),
+            f"Asked the operator on {ref} to upgrade to chart {target}.",
+        )
 
 
 @clusters_group.command("reconnect")

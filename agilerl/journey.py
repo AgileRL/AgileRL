@@ -71,7 +71,7 @@ def show_welcome(
     :param welcomed: The welcome was already shown on this machine.
     :param logged_in_now: ``arena login`` just succeeded.
     :param interactive: Stdout is a terminal.
-    :param as_json: The command prints JSON.
+    :param as_json: The command prints for a program: JSON or compact text.
     :return: ``True`` to show it.
     """
     if as_json or not interactive:

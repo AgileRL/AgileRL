@@ -9,6 +9,7 @@ import sys
 from typing import Any
 from urllib.parse import urlsplit
 
+import click
 from rich import box
 from rich.console import Group
 from rich.markup import escape
@@ -33,7 +34,7 @@ from agilerl.exceptions import (
     ArenaValidationError,
 )
 from agilerl.journey import JourneyState, next_step, show_welcome
-from agilerl.output import emit_result, json_output_enabled
+from agilerl.output import emit_result, json_output_enabled, output_mode, print_lines
 
 BOX_WIDTH = 62
 
@@ -112,7 +113,7 @@ def read_status(
 
 
 def print_status(settings: Settings, welcome: bool, online: bool = True) -> None:
-    """Print the status box and the next step; under ``--json``, one document of both.
+    """Print the status box and the next step; compact output has no box, and JSON is one document of both.
 
     :param settings: The root options.
     :param welcome: Head the box with the welcome line.
@@ -124,6 +125,25 @@ def print_status(settings: Settings, welcome: bool, online: bool = True) -> None
     if json_output_enabled():
         emit_result({**rows, "next": list(step.commands) if step else []})
         return
+    heading = "Next:"
+    if output_mode() == "compact":
+        print_lines(rows.items())
+    else:
+        print_box(rows, welcome)
+        heading = click.style(heading, bold=True)
+    if step:
+        click.echo(f"\n{heading} {step.title}")
+        for command in step.commands:
+            click.echo(f"  {command}")
+    click.echo("\narena agent --help for every agent command")
+
+
+def print_box(rows: dict[str, str], welcome: bool) -> None:
+    """Print the status box.
+
+    :param rows: Its rows.
+    :param welcome: Head it with the welcome line.
+    """
     heading = Table.grid(expand=True)
     heading.add_column()
     heading.add_column(justify="right", style="dim")
@@ -141,11 +161,6 @@ def print_status(settings: Settings, welcome: bool, online: bool = True) -> None
             width=min(BOX_WIDTH, console.width),
         )
     )
-    if step:
-        console.print(f"\n[bold]Next:[/bold] {step.title}")
-        for command in step.commands:
-            console.print(f"  {escape(command)}")
-    console.print("\narena agent --help for every agent command")
 
 
 def welcome(settings: Settings, logged_in_now: bool, online: bool) -> bool:
@@ -157,7 +172,7 @@ def welcome(settings: Settings, logged_in_now: bool, online: bool) -> bool:
     :return: ``True`` when it was shown.
     """
     if not show_welcome(
-        welcomed(), logged_in_now, sys.stdout.isatty(), json_output_enabled()
+        welcomed(), logged_in_now, sys.stdout.isatty(), output_mode() != "table"
     ):
         return False
     print_status(settings, welcome=True, online=online)

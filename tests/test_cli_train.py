@@ -21,7 +21,7 @@ import click
 import pytest
 from click.testing import CliRunner, Result
 
-from agilerl.cli import base_model_row, class_row, main
+from agilerl.cli import main
 from agilerl.cli_train import (
     dry_run_report,
     print_fit,
@@ -701,52 +701,6 @@ def test_fit_shows_the_nodes_each_class_is_sized_at(
 
     [row] = json.loads(capsys.readouterr().out)
     assert row["nodes"] == 3
-
-
-def test_targets_show_flattens_each_class_capacity_and_why() -> None:
-    row = class_row(RTX6000X8)
-
-    assert row["capacity"] == "none"
-    assert row["why"] == NO_CAPACITY
-    assert row["shape"] == "rtx6000x8"
-
-
-def test_base_models_list_flattens_the_dedicated_class_gpu_and_price() -> None:
-    model = {
-        "hubId": "Qwen/Qwen3.5-9B",
-        "dedicated": {
-            "class": {
-                "shape": "l40sx1",
-                "displayName": "L40S",
-                "gpuType": "l40s",
-                "gpusPerNode": 1,
-                "pricePerHour": 2.4,
-            },
-            "reason": None,
-        },
-    }
-
-    row = base_model_row(model)
-
-    assert row == {
-        "hubId": "Qwen/Qwen3.5-9B",
-        "dedicatedClass": "l40sx1",
-        "gpuType": "l40s",
-        "gpus": 1,
-        "dedicatedPerHour": 2.4,
-        "why": None,
-    }
-
-
-def test_base_models_list_shows_why_a_model_has_no_dedicated_class() -> None:
-    why = "Qwen/Qwen3.5-9B fits no class with capacity on Hosted now."
-    no_class = base_model_row(
-        {"hubId": "Qwen/Qwen3.5-9B", "dedicated": {"class": None, "reason": why}}
-    )
-    not_dedicated = base_model_row({"hubId": "zai-org/GLM-5.3", "dedicated": None})
-
-    assert (no_class["dedicatedClass"], no_class["why"]) == (None, why)
-    assert (not_dedicated["dedicatedClass"], not_dedicated["why"]) == (None, None)
 
 
 class KeywordClient:

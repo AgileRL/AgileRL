@@ -173,7 +173,11 @@ class FakeArena(ThreadingHTTPServer):
 
     def env(self, api_key: str | None = "cli-key") -> dict[str, str | None]:
         """The environment that points the CLI here; ``api_key=None`` leaves the stored key to sign in."""
-        return {"ARENA_API_KEY": api_key, "ARENA_BASE_URL": self.url}
+        return {
+            "ARENA_API_KEY": api_key,
+            "ARENA_BASE_URL": self.url,
+            "ARENA_OUTPUT": None,
+        }
 
     def cli(
         self,
@@ -209,9 +213,23 @@ class FakeArena(ThreadingHTTPServer):
         """Each request that is not a GET: method, path and body."""
         return [(m, p, b) for m, p, _, b in self.calls if m != "GET"]
 
+    def paths(self) -> list[tuple[str, str]]:
+        """The method and path of each request."""
+        return [(m, p) for m, p, _, _ in self.calls]
+
     def gets(self, path: str) -> list[dict[str, str]]:
         """The query of each GET of ``path``."""
         return [q for m, p, q, _ in self.calls if (m, p) == ("GET", path)]
+
+
+def refused(_query: dict[str, str]) -> tuple[int, Any]:
+    """A route that answers 403."""
+    return 403, {"error": "forbidden", "description": "Not allowed here."}
+
+
+def dropped(_query: dict[str, str]) -> tuple[int, Any]:
+    """A route that closes the connection without an answer."""
+    raise ConnectionAbortedError
 
 
 def serve(server: FakeArena) -> Iterator[FakeArena]:

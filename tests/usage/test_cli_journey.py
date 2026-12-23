@@ -93,17 +93,17 @@ def rubric(arena: Arena, agent: Agent) -> str:
 
 @pytest.fixture(scope="module")
 def teacher(arena: Arena, agent: Agent) -> str:
-    """The smallest model offered on dedicated serving, other than the agent's own, for distillation to learn from."""
+    """The smallest model offered on both managed and dedicated serving, other than the agent's own, for distillation to learn from."""
     listed = items(arena.json("base-models", "list"))
     models = [
         m
         for m in listed
-        if "dedicated" in m["servingModes"]
+        if {"managed", "dedicated"} <= set(m["servingModes"])
         and m["parameters"]
         and m["hubId"] != agent.model
     ]
     assert models, (
-        f"no sized dedicated model other than {agent.model} to teach; "
+        f"no sized managed and dedicated model other than {agent.model} to teach; "
         f"listed: {[m['hubId'] for m in listed]}"
     )
     return min(models, key=lambda m: (m["parameters"]["total"], m["hubId"]))["hubId"]

@@ -1,16 +1,22 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
-"""How commands print: one JSON document under ``--json``, otherwise Rich tables."""
+"""How commands print: a table on a terminal, tab-separated text elsewhere, or one JSON document."""
 
 from __future__ import annotations
 
 import json
+import re
+import sys
+from collections.abc import Callable, Iterable
 from typing import Any, NoReturn, cast
 
 import click
+from rich.cells import cell_len
+from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from agilerl import console, error_console
 from agilerl.exceptions import (
@@ -21,29 +27,38 @@ from agilerl.exceptions import (
 )
 from agilerl.upgrade import offer_upgrade
 
-# ``ctx.meta`` key set by the root ``--json`` flag.
+# ``ctx.meta`` keys: whether the command prints JSON, and else the output asked for, if any.
 JSON_OUTPUT_META_KEY = "agilerl.json_output"
-# Rich's default of 80 columns would cut table cells when piped.
+OUTPUT_META_KEY = "agilerl.output"
+OUTPUTS = ("table", "compact", "json")
+# Rich's default of 80 columns would wrap a table written to a file.
 PIPED_TABLE_WIDTH = 100_000
+NUMBER = re.compile(r"<?-?\$?[\d,]+(\.\d+)?[KMB]?")
+
+# A list's columns: each heading, and what it shows of a row.
+Columns = dict[str, Callable[[dict[str, Any]], object]]
+# One object's labels and values; an empty value is left out.
+Lines = list[tuple[str, object]]
+
+
+def output_mode() -> str:
+    """How the running command prints.
+
+    :return: What was asked for, else ``table`` on a terminal and ``compact`` anywhere else.
+    """
+    ctx = click.get_current_context(silent=True)
+    meta = ctx.meta if ctx else {}
+    if meta.get(JSON_OUTPUT_META_KEY):
+        return "json"
+    return meta.get(OUTPUT_META_KEY) or ("table" if sys.stdout.isatty() else "compact")
 
 
 def json_output_enabled() -> bool:
-    """Whether the running command was asked for JSON.
+    """Whether the running command prints JSON.
 
-    :return: ``True`` under ``--json`` or ``ARENA_JSON``.
+    :return: ``True`` for the ``json`` output.
     """
-    ctx = click.get_current_context(silent=True)
-    return ctx is not None and bool(ctx.meta.get(JSON_OUTPUT_META_KEY))
-
-
-def print_rich(renderable: object) -> None:
-    """Print to stdout without cutting piped tables.
-
-    :param renderable: What to print.
-    """
-    if not console.is_terminal:
-        console.width = PIPED_TABLE_WIDTH
-    console.print(renderable)
+    return output_mode() == "json"
 
 
 def held_out_shown(view: dict[str, Any]) -> dict[str, Any]:
@@ -61,16 +76,167 @@ def held_out_shown(view: dict[str, Any]) -> dict[str, Any]:
 
 
 def cell(value: object) -> str:
-    """One table cell: JSON for structures, empty for ``None``, else ``str``.
+    """One value as text: JSON for structures, empty for ``None``, else ``str``.
 
     :param value: The value.
-    :return: Its text, escaped for Rich.
+    :return: Its text.
     """
     if value is None:
         return ""
     if isinstance(value, (dict, list)):
-        return escape(json.dumps(value, default=str, ensure_ascii=False))
-    return escape(str(value))
+        return json.dumps(value, default=str, ensure_ascii=False)
+    return str(value)
+
+
+def one_line(text: str) -> str:
+    """*text* with each run of tabs and line breaks as one space, so it can't split a compact row.
+
+    :param text: The text.
+    :return: One line.
+    """
+    return re.sub(r"[\t\r\n]+", " ", text)
+
+
+def column_widths(columns: list[list[str]], available: int) -> list[int]:
+    """How wide each column prints: whole words, and as much of each line as fits.
+
+    The first column holds the names, to copy, so it never wraps. When whole
+    words need more than *available*, the table is wider than that.
+
+    :param columns: Each column's cells.
+    :param available: The width all of them share.
+    :return: A width for each column.
+    """
+    full = [
+        max((cell_len(line) for text in cells for line in text.splitlines()), default=0)
+        for cells in columns
+    ]
+    words = [
+        max((cell_len(word) for text in cells for word in text.split()), default=0)
+        for cells in columns
+    ]
+    widths = [*full[:1], *words[1:]]
+    spare = max(0, available - sum(widths))
+    # The columns that need the least more go first; what they leave goes to the rest.
+    growing = sorted(range(len(columns)), key=lambda i: full[i] - widths[i])
+    for done, index in enumerate(growing):
+        more = min(full[index] - widths[index], spare // (len(growing) - done))
+        widths[index] += more
+        spare -= more
+    return widths
+
+
+def print_table(rows: list[list[str]], headings: list[str] | None = None) -> None:
+    """Print aligned columns to stdout, wrapped to the terminal when there is one.
+
+    :param rows: Each row's cells.
+    :param headings: The headings, for a list; its columns of numbers go to the right.
+    """
+    columns = [list(cells) for cells in zip(*rows, strict=True)]
+    gap = 2
+    available = console.width if sys.stdout.isatty() else PIPED_TABLE_WIDTH
+    widths = column_widths(
+        [[heading, *cells] for heading, cells in zip(headings, columns, strict=True)]
+        if headings
+        else columns,
+        available - gap * (len(columns) - 1),
+    )
+    table = Table(
+        box=None,
+        pad_edge=False,
+        padding=(0, gap, 0, 0),
+        show_header=headings is not None,
+        header_style="bold",
+    )
+    for index, (cells, width) in enumerate(zip(columns, widths, strict=True)):
+        filled = [text for text in cells if text]
+        numeric = bool(filled) and all(NUMBER.fullmatch(text) for text in filled)
+        table.add_column(
+            Text(headings[index]) if headings else "",
+            justify="right" if headings and numeric else "left",
+            width=width,
+        )
+    for row in rows:
+        table.add_row(*(Text(text) for text in row))
+    Console(width=max(available, sum(widths) + gap * len(widths))).print(table)
+
+
+def print_rows(headings: list[str], rows: Iterable[Iterable[object]]) -> None:
+    """Print a list's rows under its headings.
+
+    :param headings: The headings.
+    :param rows: Each row's values, at least one row.
+    """
+    texts = [[cell(value) for value in row] for row in rows]
+    if output_mode() == "compact":
+        for line in (headings, *texts):
+            click.echo("\t".join(one_line(text) for text in line))
+        return
+    print_table(texts, headings)
+
+
+def print_lines(lines: Iterable[tuple[str, object]]) -> None:
+    """Print one object, a line for each label.
+
+    :param lines: The labels and values, at least one.
+    """
+    if output_mode() == "compact":
+        for label, value in lines:
+            click.echo(f"{label}: {cell(value)}".rstrip())
+        return
+    print_table([[label, cell(value)] for label, value in lines])
+
+
+def print_json(reply: object) -> None:
+    """Print one JSON document.
+
+    :param reply: What to print.
+    """
+    click.echo(json.dumps(reply, default=str))
+
+
+def emit_rows(reply: object, rows: list[dict[str, Any]], columns: Columns) -> None:
+    """Print a list: *reply* as JSON, otherwise *columns* of *rows*.
+
+    :param reply: What ``json`` prints.
+    :param rows: The rows.
+    :param columns: The headings, and what each shows.
+    """
+    if json_output_enabled():
+        print_json(reply)
+    elif rows:
+        print_rows(
+            list(columns), ([show(row) for show in columns.values()] for row in rows)
+        )
+    else:
+        click.echo("No results.")
+
+
+def emit_lines(reply: object, lines: Lines) -> None:
+    """Print one object: *reply* as JSON, otherwise its *lines* that hold something.
+
+    :param reply: What ``json`` prints.
+    :param lines: The labels and values.
+    """
+    if json_output_enabled():
+        print_json(reply)
+        return
+    shown = [(label, value) for label, value in lines if cell(value)]
+    if output_mode() == "compact":
+        shown = [(label.lower(), one_line(cell(value))) for label, value in shown]
+    print_lines(shown)
+
+
+def emit_change(reply: object, message: str) -> None:
+    """Print what a command changed: *reply* as JSON, otherwise one line.
+
+    :param reply: What ``json`` prints.
+    :param message: The line.
+    """
+    if json_output_enabled():
+        print_json(reply)
+        return
+    click.echo(message)
 
 
 def emit_result(
@@ -78,36 +244,23 @@ def emit_result(
     *,
     columns: list[str] | None = None,
 ) -> None:
-    """Print a command's result: JSON under ``--json``, otherwise a table.
+    """Print a reply under Arena's own field names.
 
     :param result: The result.
     :param columns: For a list of objects, the fields to show, in order.
     """
     if json_output_enabled():
-        click.echo(json.dumps(result, default=str))
-        return
-    if isinstance(result, (dict, list)) and not result:
-        console.print("No results.")
-        return
-    if isinstance(result, list) and all(isinstance(row, dict) for row in result):
+        print_json(result)
+    elif isinstance(result, (dict, list)) and not result:
+        click.echo("No results.")
+    elif isinstance(result, list) and all(isinstance(row, dict) for row in result):
         rows = cast("list[dict[str, Any]]", result)
         keys = columns or list(dict.fromkeys(k for row in rows for k in row))
-        table = Table(show_header=True, header_style="bold")
-        for key in keys:
-            table.add_column(key)
-        for row in rows:
-            table.add_row(*(cell(row.get(key)) for key in keys))
-        print_rich(table)
-        return
-    if isinstance(result, dict):
-        table = Table(show_header=True, header_style="bold")
-        table.add_column("Field")
-        table.add_column("Value")
-        for key, value in result.items():
-            table.add_row(cell(key), cell(value))
-        print_rich(table)
-        return
-    print_rich(cell(result))
+        print_rows(keys, ([row.get(key) for key in keys] for row in rows))
+    elif isinstance(result, dict):
+        print_lines(result.items())
+    else:
+        click.echo(cell(result))
 
 
 def emit_done(message: str, /, **fields: object) -> None:
@@ -116,10 +269,7 @@ def emit_done(message: str, /, **fields: object) -> None:
     :param message: The line for a person.
     :param fields: The same outcome as JSON fields, e.g. ``deleted="NAME"``.
     """
-    if json_output_enabled():
-        emit_result(fields)
-        return
-    console.print(message, markup=False, soft_wrap=True)
+    emit_change(fields, message)
 
 
 def emit_validation(view: dict[str, Any]) -> None:

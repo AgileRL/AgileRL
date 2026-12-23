@@ -5,18 +5,17 @@
 
 from __future__ import annotations
 
-import httpx
-import pytest
-from click.testing import CliRunner, Result
+from collections.abc import Iterator
 
-from agilerl import cli_common
-from agilerl.cli import main
+import pytest
+from click.testing import Result
+
 from agilerl.cli_datasets import display_cell
-from agilerl.client import ArenaClient
+from tests.test_cli_command_cleanup import FakeArena, serve
 
 AGENT = "01JA0000000000000000000001"
 DATASET = "01JD0000000000000000000001"
-DATASETS = f"/api/agents/{AGENT}/datasets"
+DATASETS = f"agents/{AGENT}/datasets"
 
 COLUMNS = [
     {"key": "received", "heading": "Received"},
@@ -41,54 +40,39 @@ ROW = {
 }
 
 
-def answer(route: str, body: dict):
-    """A fake Arena that lists one dataset named ``calls`` and answers its ``route`` with ``body``."""
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.url.path == DATASETS:
-            return httpx.Response(200, json=[{"id": DATASET, "name": "calls"}])
-        assert request.url.path == f"{DATASETS}/{DATASET}/{route}"
-        return httpx.Response(200, json=body)
-
-    return handle
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    """Lists one dataset, named ``calls``."""
+    fake = FakeArena()
+    fake.routes[("GET", DATASETS)] = [{"id": DATASET, "name": "calls"}]
+    yield from serve(fake)
 
 
 def run(
-    monkeypatch: pytest.MonkeyPatch,
+    arena: FakeArena,
     route: str,
     body: dict,
     *flags: str,
     args: tuple[str, ...] = (),
 ) -> Result:
-    """Run ``agent datasets ARGS`` (``ROUTE calls`` without them) against a fake answering ``route`` with ``body``."""
-
-    def client(**_: object) -> ArenaClient:
-        built = ArenaClient(api_key="cli-key", base_url="https://arena.test")
-        built.http = httpx.Client(
-            base_url="https://arena.test/api",
-            transport=httpx.MockTransport(answer(route, body)),
-        )
-        return built
-
-    monkeypatch.setattr(cli_common, "ArenaClient", client)
-    command = list(args) or [route, "calls"]
-    return CliRunner().invoke(
-        main, [*flags, "agent", "datasets", *command, "--agent", AGENT]
-    )
+    """Run ``agent datasets ARGS`` (``ROUTE calls`` without them) once Arena answers the dataset's ``route`` with ``body``."""
+    arena.routes[("GET", f"{DATASETS}/{DATASET}/{route}")] = body
+    command = args or (route, "calls")
+    return arena.cli(*flags, "agent", "datasets", *command, "--agent", AGENT)
 
 
 def header(output: str) -> list[str]:
-    """The table's headings, from its first line of text."""
+    """The list's headings, from its header line."""
     line = next(line for line in output.splitlines() if "Received" in line)
-    return [cell.strip() for cell in line.strip("┃│ ").split("┃") if cell.strip()]
+    return line.split("\t")
 
 
 def test_the_preview_prints_the_display_columns_in_order(
-    monkeypatch: pytest.MonkeyPatch,
+    arena: FakeArena,
 ) -> None:
     preview = {"columns": COLUMNS, "file": "live", "rows": [ROW], "split": []}
 
-    result = run(monkeypatch, "preview", preview)
+    result = run(arena, "preview", preview)
 
     assert result.exit_code == 0, result.output
     assert header(result.output) == [column["heading"] for column in COLUMNS]
@@ -99,7 +83,7 @@ def test_the_preview_prints_the_display_columns_in_order(
 
 
 def test_rows_print_the_display_columns_then_each_rows_key(
-    monkeypatch: pytest.MonkeyPatch,
+    arena: FakeArena,
 ) -> None:
     page = {
         "columns": COLUMNS,
@@ -119,7 +103,7 @@ def test_rows_print_the_display_columns_then_each_rows_key(
         "nextCursor": None,
     }
 
-    result = run(monkeypatch, "rows", page)
+    result = run(arena, "rows", page)
 
     assert result.exit_code == 0, result.output
     assert header(result.output) == [
@@ -133,7 +117,7 @@ def test_rows_print_the_display_columns_then_each_rows_key(
 
 
 def test_show_row_prints_a_traces_rows_display_columns(
-    monkeypatch: pytest.MonkeyPatch,
+    arena: FakeArena,
 ) -> None:
     page = {
         "columns": COLUMNS,
@@ -152,7 +136,7 @@ def test_show_row_prints_a_traces_rows_display_columns(
         "nextCursor": None,
     }
 
-    result = run(monkeypatch, "rows", page, args=("show-row", "calls", "key-1"))
+    result = run(arena, "rows", page, args=("show-row", "calls", "key-1"))
 
     assert result.exit_code == 0, result.output
     assert header(result.output) == [
@@ -162,10 +146,10 @@ def test_show_row_prints_a_traces_rows_display_columns(
     assert "Where is A12? (3 turns)" in result.output
 
 
-def test_json_output_is_the_reply_as_given(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_json_output_is_the_reply_as_given(arena: FakeArena) -> None:
     preview = {"columns": COLUMNS, "file": "live", "rows": [ROW], "split": []}
 
-    result = run(monkeypatch, "preview", preview, "--json")
+    result = run(arena, "preview", preview, "--json")
 
     assert result.exit_code == 0, result.output
     assert '"conversation": [{"role": "system"' in result.output

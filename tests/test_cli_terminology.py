@@ -29,7 +29,16 @@ REFUNDS_RUN = "01JX0000000000000000000002"
 TONE_RUN = "01JX0000000000000000000003"
 # A value only the refunds eval run's report holds.
 REFUNDS_REPORT_NOTE = "refunds-report-7f3a"
-HOSTED = {"id": "hosted", "name": "hosted", "kind": "hosted", "classes": []}
+HOSTED = {
+    "id": "hosted",
+    "name": "hosted",
+    "kind": "hosted",
+    "availability": {"status": "online", "reason": None},
+    "workloads": ["training", "deploy"],
+    "trainingDefault": True,
+    "platformFees": None,
+    "classes": [],
+}
 
 
 @pytest.fixture

@@ -652,7 +652,7 @@ def test_an_environments_versions_say_why_training_refuses_one_as_the_api_does(
     lines = result.output.splitlines()
     assert any("trainingRefusal" in line for line in lines), result.output
     assert any("v2" in line and refusal in line for line in lines), result.output
-    v1 = next(line for line in lines if " v1 " in line)
+    v1 = next(line for line in lines if "v1" in line.split("\t"))
     assert "passed" in v1
     assert "Try again" not in v1
 

@@ -9,13 +9,15 @@ import json
 import os
 import socket
 import sys
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.metadata import entry_points
-from urllib.parse import quote
+from urllib.parse import urlsplit
 
 import click
 import yaml
+from click.core import ParameterSource
 
 from agilerl import console, error_console
 from agilerl.auth import KEYCLOAK_URL_ENV, browser_sign_in, login_server
@@ -29,14 +31,28 @@ from agilerl.cli_common import (
     Settings,
     agent_command,
     arena,
-    call,
     cluster_id_of,
     confirm,
+    current_organization,
+    every_row,
     live_key_id,
     served_schema,
     yes_option,
 )
 from agilerl.cli_status import print_status, welcome
+from agilerl.cli_views import (
+    CLASS_COLUMNS,
+    COMPUTE_COLUMNS,
+    MODEL_COLUMNS,
+    PLANS,
+    SERVING_FIT_COLUMNS,
+    USES,
+    base_model_lines,
+    base_model_rows,
+    credits_lines,
+    dedicated_price,
+    usage_rows,
+)
 from agilerl.client import BASE_URL_ENV, segment
 from agilerl.client_version import __version__
 from agilerl.config import BASE_URL, forget_key, save_agent, store_key, stored_key
@@ -45,13 +61,19 @@ from agilerl.exceptions import (
     ArenaConfigError,
     ArenaError,
 )
+from agilerl.formatting import moment, yes
 from agilerl.manifest_flags import field_options
 from agilerl.output import (
     JSON_OUTPUT_META_KEY,
+    OUTPUT_META_KEY,
+    OUTPUTS,
     emit_done,
+    emit_lines,
     emit_result,
+    emit_rows,
     handle_error,
     json_output_enabled,
+    print_rows,
 )
 
 ArenaError.enable_cli_mode()
@@ -82,7 +104,14 @@ ROOT_SECTIONS = (
     "as_json",
     is_flag=True,
     envvar="ARENA_JSON",
-    help="Print results as JSON.",
+    help="Print results as JSON, with every field: --output json.",
+)
+@click.option(
+    "--output",
+    type=click.Choice(OUTPUTS),
+    default=None,
+    envvar="ARENA_OUTPUT",
+    help="How results print; default: table on a terminal, else compact (tab-separated).",
 )
 @click.option(
     "--api-key",
@@ -110,13 +139,23 @@ ROOT_SECTIONS = (
 def main(
     ctx: click.Context,
     as_json: bool,
+    output: str | None,
     api_key: str | None,
     base_url: str | None,
     keycloak_url: str | None,
     timeout: float,
 ) -> None:
     """Arena: serve, train and evaluate agents from the command line. Alone, it shows where you are and what to run next."""
-    ctx.meta[JSON_OUTPUT_META_KEY] = as_json
+    json_flag, output_flag = (
+        ctx.get_parameter_source(name) is ParameterSource.COMMANDLINE
+        for name in ("as_json", "output")
+    )
+    if json_flag and output_flag and output != "json":
+        msg = f"--json and --output {output} ask for different outputs; pass one."
+        raise click.UsageError(msg)
+    # A flag beats either environment variable, and ARENA_JSON beats ARENA_OUTPUT.
+    ctx.meta[JSON_OUTPUT_META_KEY] = output == "json" or (as_json and not output_flag)
+    ctx.meta[OUTPUT_META_KEY] = output
     ctx.obj = Settings(api_key, base_url, keycloak_url, timeout)
     bare = ctx.invoked_subcommand is None
     # Login shows the welcome itself, once signed in. Before another command it
@@ -209,7 +248,23 @@ def logout(settings: Settings) -> None:
 @click.pass_obj
 def whoami(settings: Settings) -> None:
     """Show the signed-in user."""
-    call(settings, "GET", "users/me")
+    with arena(settings) as client:
+        user = client.request("GET", "users/me")
+        org = None
+        if not json_output_enabled():
+            # The person is worth showing without their organization.
+            with suppress(ArenaError):
+                org = current_organization(client)
+        names = filter(None, (user.get("firstName"), user.get("lastName")))
+        emit_lines(
+            user,
+            [
+                ("Name", " ".join(names)),
+                ("Email", user["email"]),
+                ("Organization", org and f"{org['name']} ({org['role']})"),
+                ("Server", urlsplit(client.base_url).netloc),
+            ],
+        )
 
 
 @main.group("org")
@@ -223,19 +278,27 @@ def org_list(settings: Settings) -> None:
     """List your organizations and mark the current one and any archived one."""
     with arena(settings) as client:
         orgs = client.request("GET", "users/me/orgs")
-    if not json_output_enabled():
-        orgs = [
-            {**org, "name": f"{org['name']} (archived)"} if org["archivedAt"] else org
-            for org in orgs
-        ]
-    emit_result(orgs, columns=["name", "role", "organizationType", "isCurrent", "id"])
+    emit_rows(
+        orgs,
+        orgs,
+        {
+            "Name": lambda org: (
+                org["name"] + (" (archived)" if org["archivedAt"] else "")
+            ),
+            "Role": lambda org: org["role"],
+            "Plan": lambda org: PLANS.get(
+                org["organizationType"], org["organizationType"]
+            ),
+            "Current": lambda org: yes(org["isCurrent"]),
+        },
+    )
 
 
 @org_group.command("use")
 @click.argument("org")
 @click.pass_obj
 def org_use(settings: Settings, org: str) -> None:
-    """Make ORG (a name or id from 'arena org list') current, here and in your browser, and clear the saved agent."""
+    """Make ORG (a name, or an id from 'arena --json org list') current, here and in your browser, and clear the saved agent."""
     with arena(settings) as client:
         found = find_row(
             org, client.request("GET", "users/me/orgs"), "name", "organization"
@@ -303,14 +366,11 @@ def compute_group(ctx: click.Context) -> None:
 def compute_list(settings: Settings) -> None:
     """List the compute: Hosted, then your organization's clusters.
 
-    ``trainingDefault`` marks where a training run that names no compute goes: where your organization's storage is.
+    ``Default for training`` marks where a training run that names no compute goes: where your organization's storage is.
     """
     with arena(settings) as client:
         compute = client.request("GET", "compute")
-    emit_result(
-        compute,
-        columns=["name", "kind", "availability", "workloads", "trainingDefault", "id"],
-    )
+    emit_rows(compute, compute, COMPUTE_COLUMNS)
 
 
 @compute_group.command("show")
@@ -320,23 +380,13 @@ def compute_show(settings: Settings, name: str) -> None:
     """Show the resource classes of compute NAME: hosted or a cluster."""
     with arena(settings) as client:
         entry = find_row(name, client.request("GET", "compute"), "name", "compute")
-    emit_result(
-        [class_row(cls) for cls in entry["classes"]],
-        columns=[
-            "shape",
-            "displayName",
-            "gpuType",
-            "gpusPerNode",
-            "pricePerHour",
-            "available",
-            "capacity",
-            "why",
-        ],
+    emit_rows(
+        [class_row(cls) for cls in entry["classes"]], entry["classes"], CLASS_COLUMNS
     )
 
 
 def class_row(cls: dict) -> dict:
-    """One class of ``GET compute`` as ``compute show`` lists it: its capacity and why, as Arena words them.
+    """One class of ``GET compute`` as ``compute show`` prints it as JSON: its capacity and why, as Arena words them.
 
     :param cls: A ``ClassView``.
     :return: The class with ``capacity`` (``free``, ``low`` or ``none``) and ``why`` flattened.
@@ -377,9 +427,10 @@ def compute_serving_fit(
             **served_model(client, agent, model_version, base_model),
             **given(compute=compute, maxModelLen=max_context_length),
         }
-        emit_result(
-            serving_fit_rows(client.request("POST", "compute/serving-fit", json=body))
+        rows = serving_fit_rows(
+            client.request("POST", "compute/serving-fit", json=body)
         )
+    emit_rows(rows, rows, SERVING_FIT_COLUMNS)
 
 
 def serving_fit_rows(compute: list[dict]) -> list[dict]:
@@ -420,7 +471,9 @@ def secrets_group() -> None:
 @click.pass_obj
 def secrets_list(settings: Settings) -> None:
     """List secret names."""
-    call(settings, "GET", "organizations/current/secrets")
+    with arena(settings) as client:
+        secrets = client.request("GET", "organizations/current/secrets")
+    emit_rows(secrets, secrets, {"Name": lambda secret: secret["name"]})
 
 
 @secrets_group.command("set")
@@ -480,8 +533,15 @@ def cli_keys_list(settings: Settings) -> None:
     """List your CLI keys (never their secrets)."""
     with arena(settings) as client:
         keys = client.request("GET", CLI_KEYS_PATH)
-    emit_result(
-        keys, columns=["label", "publicId", "createdAt", "expiresAt", "revokedAt", "id"]
+    emit_rows(
+        keys,
+        keys,
+        {
+            "Label": lambda key: key["label"] or key["id"],
+            "Created": lambda key: moment(key["createdAt"]),
+            "Expires": lambda key: moment(key["expiresAt"]),
+            "Revoked": lambda key: moment(key["revokedAt"]),
+        },
     )
 
 
@@ -508,7 +568,12 @@ def cli_keys_revoke(settings: Settings, key: str, yes: bool) -> None:
 @click.pass_obj
 def show_credits(settings: Settings) -> None:
     """Show your organization's credit balance."""
-    call(settings, "GET", "billing/balance")
+    with arena(settings) as client:
+        billing = client.request("GET", "billing/balance")
+    if json_output_enabled():
+        emit_result(billing)
+        return
+    emit_lines(billing, credits_lines(billing))
 
 
 @main.command()
@@ -529,8 +594,20 @@ def show_credits(settings: Settings) -> None:
 @click.pass_obj
 def usage(settings: Settings, start: datetime | None, end: datetime | None) -> None:
     """Show spend by agent over a period, this month by default."""
-    period = usage_period(start, end, datetime.now(timezone.utc))
-    call(settings, "GET", "billing/usage", params=period)
+    now = datetime.now(timezone.utc)
+    period = usage_period(start, end, now)
+    names: dict[str, str] = {}
+    with arena(settings) as client:
+        spent = client.request("GET", "billing/usage", params=period)
+        if json_output_enabled():
+            emit_result(spent)
+            return
+        if any(row["agentId"] for row in spent):
+            # Spend is worth showing by id when the names can't be read.
+            with suppress(ArenaError):
+                agents = every_row(client, "agents", {"includeArchived": "true"})
+                names = {agent["id"]: agent["name"] for agent in agents}
+    print_rows(["Agent", "Spend"], usage_rows(spent, names, period, now.date()))
 
 
 @main.command()
@@ -570,60 +647,43 @@ def base_models_group() -> None:
 
 @base_models_group.command("list")
 @click.pass_obj
-def base_models_list(settings: Settings) -> None:
-    """List Arena's base models, by name: the default a new agent starts on, how each can be served, and the GPU and price per hour a dedicated deploy gets."""
-    with arena(settings) as client:
-        models = client.request("GET", "base-models")
-    emit_result(
-        models
-        if json_output_enabled()
-        else [base_model_row(model) for model in models],
-        columns=[
-            "hubId",
-            "displayName",
-            "default",
-            "provider",
-            "contextTokens",
-            "servingModes",
-            "inputUsdPerMtok",
-            "outputUsdPerMtok",
-            "dedicatedClass",
-            "gpuType",
-            "gpus",
-            "dedicatedPerHour",
-            "why",
-        ],
-    )
+@click.option(
+    "--use",
+    type=click.Choice(tuple(USES)),
+    default=None,
+    help="Only the models you can use this way: managed (per token), train, dedicated (Arena's GPUs) or byoc (your own cluster).",
+)
+def base_models_list(settings: Settings, use: str | None) -> None:
+    """List every base model, highest score first (Artificial Analysis Progress Index): what each is for, its price per million tokens and the price per hour a dedicated deploy gets."""
+    models = [
+        model for model in read_base_models(settings) if use in (None, *model["uses"])
+    ]
+    emit_rows(models, models, {**MODEL_COLUMNS, "Dedicated $/h": dedicated_price})
 
 
 @base_models_group.command("show")
 @click.argument("hub_id")
 @click.pass_obj
 def base_models_show(settings: Settings, hub_id: str) -> None:
-    """Show base model HUB_ID (e.g. Qwen/Qwen3.6-35B-A3B), how it can be served, and what a dedicated deploy gets."""
-    with arena(settings) as client:
-        # The route takes the hub id's slash as a path separator.
-        model = client.request("GET", f"base-models/{quote(hub_id, safe='/')}")
-    emit_result(model if json_output_enabled() else base_model_row(model))
+    """Show base model HUB_ID (e.g. Qwen/Qwen3.5-9B), what it is for, and what a dedicated deploy gets."""
+    model = next((m for m in read_base_models(settings) if m["hubId"] == hub_id), None)
+    if model is None:
+        msg = f"No base model is named {hub_id!r}. 'arena base-models list' lists them."
+        raise ArenaConfigError(msg)
+    emit_lines(model, base_model_lines(model))
 
 
-def base_model_row(model: dict) -> dict:
-    """One base model as ``base-models list`` shows it: its dedicated class, GPU, price per hour and why none, flattened.
+def read_base_models(settings: Settings) -> list[dict]:
+    """Every base model an agent can use, as :func:`base_model_rows` orders them.
 
-    :param model: A ``BaseModelView``.
-    :return: The model without ``dedicated``, with ``dedicatedClass``, ``gpuType``, ``gpus``, ``dedicatedPerHour`` and ``why``.
+    :param settings: The root options.
+    :return: The models.
     """
-    row = {key: value for key, value in model.items() if key != "dedicated"}
-    dedicated = model.get("dedicated") or {}
-    cls = dedicated.get("class") or {}
-    return {
-        **row,
-        "dedicatedClass": cls.get("shape"),
-        "gpuType": cls.get("gpuType"),
-        "gpus": cls.get("gpusPerNode"),
-        "dedicatedPerHour": cls.get("pricePerHour"),
-        "why": dedicated.get("reason"),
-    }
+    with arena(settings) as client:
+        return base_model_rows(
+            client.request("GET", "compatible-models"),
+            client.request("GET", "base-models"),
+        )
 
 
 @main.group("harnesses")
@@ -635,7 +695,16 @@ def harnesses_group() -> None:
 @click.pass_obj
 def harnesses_list(settings: Settings) -> None:
     """List the catalog harnesses a manifest's harness field can name."""
-    call(settings, "GET", "harnesses")
+    with arena(settings) as client:
+        harnesses = client.request("GET", "harnesses")
+    emit_rows(
+        harnesses,
+        harnesses,
+        {
+            "Name": lambda harness: harness["name"],
+            "Description": lambda harness: harness["description"],
+        },
+    )
 
 
 def load_cli_plugins(group: SectionedGroup) -> None:

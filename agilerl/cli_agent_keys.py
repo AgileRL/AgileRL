@@ -29,8 +29,9 @@ from agilerl.exceptions import (
     ArenaConfigError,
     ArenaNotFoundError,
 )
+from agilerl.formatting import moment
 from agilerl.harness_connect import AGENT_KEY_ENV
-from agilerl.output import emit_done, emit_result, json_output_enabled
+from agilerl.output import emit_done, emit_result, emit_rows, json_output_enabled
 
 timeout_option = click.option(
     "--timeout",
@@ -179,16 +180,15 @@ def keys_list(settings: Settings, agent: str) -> None:
     """List the agent's keys (never their secrets)."""
     with arena(settings) as client:
         keys = client.request("GET", agent_path(agent, "keys"))
-    emit_result(
+    emit_rows(
         keys,
-        columns=[
-            "label",
-            "publicId",
-            "secretLastFour",
-            "lastUsedAt",
-            "revokedAt",
-            "id",
-        ],
+        keys,
+        {
+            "Label": lambda key: key["label"] or key["id"],
+            "Last four": lambda key: key["secretLastFour"],
+            "Created": lambda key: moment(key["createdAt"]),
+            "Revoked": lambda key: moment(key["revokedAt"]),
+        },
     )
 
 

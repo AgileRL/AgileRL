@@ -121,8 +121,7 @@ def test_split_shows_an_estimated_held_out_count_as_about_that_many(
     result, _ = run(["split", "calls", "--fraction", "0.5"], monkeypatch, held_out)
 
     assert result.exit_code == 0, result.output
-    row = next(line for line in result.output.splitlines() if "heldOutRows" in line)
-    assert row.split("│")[2].strip() == shown
+    assert f"heldOutRows: {shown}" in result.output.splitlines()
     assert "heldOutRowsEstimated" not in result.output
 
 

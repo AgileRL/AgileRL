@@ -63,11 +63,36 @@ INSTALL = {
 }
 CLUSTER_VIEW = {
     "id": CLUSTER,
+    "slug": "acme-gpu",
     "name": "acme-gpu",
     "status": "Connected",
     "role": "both",
-    "operator": {"offline": False},
+    "provider": None,
+    "storage": {
+        "endpoint": "https://s3.test",
+        "bucket": "acme-data",
+        "prefix": None,
+        "secretName": "storage",
+    },
+    "orgStorage": False,
+    "lastError": None,
+    "sandboxRegistry": None,
+    "operator": {"version": "1.0.0", "targetVersion": "1.0.0", "offline": False},
     "tokens": [{"id": "tok-1"}, {"id": "tok-2"}],
+}
+CLASS_VIEW = {
+    "id": "cls-1",
+    "slug": "h100x8",
+    "name": "h100x8",
+    "enabled": True,
+    "machine": {
+        "numCpus": 128,
+        "memoryBytes": 1,
+        "numGpus": 8,
+        "gpuType": "nvidia-h100-80gb",
+    },
+    "numNodes": 2,
+    "nodeSelector": {},
 }
 
 
@@ -223,39 +248,57 @@ def write(tmp_path: Path, body: dict[str, Any]) -> str:
 
 
 @pytest.mark.parametrize(
-    ("args", "method", "path"),
+    ("args", "method", "path", "reply"),
     [
-        (["list"], "GET", "clusters"),
-        (["show", CLUSTER], "GET", f"clusters/{CLUSTER}"),
-        (["providers"], "GET", "clusters/providers"),
-        (["disable", CLUSTER, "--yes"], "POST", f"clusters/{CLUSTER}/disable"),
-        (["enable", CLUSTER], "POST", f"clusters/{CLUSTER}/enable"),
+        (["list"], "GET", "clusters", [CLUSTER_VIEW]),
+        (
+            ["providers"],
+            "GET",
+            "clusters/providers",
+            [{"provider": "aws", "regions": [], "defaultGpuInstanceType": None}],
+        ),
+        (
+            ["disable", CLUSTER, "--yes"],
+            "POST",
+            f"clusters/{CLUSTER}/disable",
+            CLUSTER_VIEW,
+        ),
+        (["enable", CLUSTER], "POST", f"clusters/{CLUSTER}/enable", CLUSTER_VIEW),
         (
             ["credential", "renew", CLUSTER, "--yes"],
             "POST",
             f"clusters/{CLUSTER}/credential/renewal",
+            CLUSTER_VIEW,
         ),
         (
             ["classes", "list", CLUSTER],
             "GET",
             f"clusters/{CLUSTER}/resource-classes",
+            [CLASS_VIEW],
         ),
         (
             ["classes", "suggested", CLUSTER],
             "GET",
             f"clusters/{CLUSTER}/resource-classes/suggested",
+            {
+                "reportedAt": None,
+                "suggestions": [],
+                "classesWithoutNodes": [],
+                "needsOperatorUpgrade": False,
+            },
         ),
         (
             ["classes", "archive", CLUSTER, "cls-1", "--yes"],
             "DELETE",
             f"clusters/{CLUSTER}/resource-classes/cls-1",
+            204,
         ),
     ],
 )
 def test_each_command_calls_its_route(
-    arena: FakeArena, args: list[str], method: str, path: str
+    arena: FakeArena, args: list[str], method: str, path: str, reply: Any
 ) -> None:
-    arena.routes[(method, path)] = CLUSTER_VIEW
+    arena.routes[(method, path)] = reply
 
     result = run(*args)
 
@@ -264,26 +307,33 @@ def test_each_command_calls_its_route(
 
 
 @pytest.mark.parametrize(
-    ("args", "method", "path"),
+    ("args", "method", "path", "reply"),
     [
-        (["update", CLUSTER], "PATCH", f"clusters/{CLUSTER}"),
+        (["update", CLUSTER], "PATCH", f"clusters/{CLUSTER}", CLUSTER_VIEW),
         (
             ["classes", "create", CLUSTER],
             "POST",
             f"clusters/{CLUSTER}/resource-classes",
+            CLASS_VIEW,
         ),
         (
             ["classes", "update", CLUSTER, "cls-1"],
             "PATCH",
             f"clusters/{CLUSTER}/resource-classes/cls-1",
+            CLASS_VIEW,
         ),
     ],
 )
 def test_file_commands_send_the_file_as_the_body(
-    arena: FakeArena, tmp_path: Path, args: list[str], method: str, path: str
+    arena: FakeArena,
+    tmp_path: Path,
+    args: list[str],
+    method: str,
+    path: str,
+    reply: dict[str, Any],
 ) -> None:
     body = {"name": "acme-gpu", "role": "training"}
-    arena.routes[(method, path)] = {"ok": True}
+    arena.routes[(method, path)] = reply
 
     result = run(*args, "-f", write(tmp_path, body))
 
@@ -560,19 +610,6 @@ def test_a_cluster_is_found_by_its_name_or_slug(arena: FakeArena, ref: str) -> N
     run("classes", "list", ref)
 
     assert arena.paths()[-1] == ("GET", f"clusters/{CLUSTER}/resource-classes")
-
-
-def test_health_prints_the_checks(arena: FakeArena) -> None:
-    arena.routes[("GET", f"clusters/{CLUSTER}/health")] = {
-        "reportedAt": "now",
-        "checks": [{"name": "rbac", "status": "green"}],
-        "report": {},
-    }
-
-    result = run("health", CLUSTER)
-
-    assert result.exit_code == 0, result.output
-    assert "rbac" in result.output
 
 
 def test_rbac_prints_the_manifest_as_arena_sends_it(arena: FakeArena) -> None:
@@ -873,10 +910,11 @@ def test_regions_list_lists_each_region_and_whether_it_is_on(arena: FakeArena) -
 
     assert result.exit_code == 0, result.output
     assert arena.paths() == [("GET", f"clusters/{CLUSTER}/regions")]
-    rows = [line for line in result.output.splitlines() if "-" in line]
-    assert any("eu-north1" in row and "True" in row for row in rows), result.output
-    assert any("eu-west1" in row and "False" in row for row in rows), result.output
-    assert "noQuota" in result.output
+    assert result.stdout.splitlines() == [
+        "Region\tOn\tQuota\tDetected",
+        "eu-north1\tyes\t\t2026-12-09 10:00",
+        "eu-west1\t\tnone\t2026-12-09 10:00",
+    ]
 
 
 @pytest.mark.parametrize(("verb", "enabled"), [("enable", True), ("disable", False)])
@@ -1061,11 +1099,11 @@ def test_failed_kubernetes_credential_apply_omits_manifest_details() -> None:
     )
 
 
-def test_show_prints_each_operator_tokens_id_kind_expiry_and_revoked(
+def test_show_as_json_carries_each_operator_tokens_id_kind_expiry_and_revoked(
     arena: FakeArena,
 ) -> None:
-    """Promise 28."""
-    arena.routes[("GET", f"clusters/{CLUSTER}")] = {
+    """Promise 28: AF14.760 leaves the tokens out of the printed lines."""
+    cluster = {
         **CLUSTER_VIEW,
         "tokens": [
             {
@@ -1082,16 +1120,12 @@ def test_show_prints_each_operator_tokens_id_kind_expiry_and_revoked(
             },
         ],
     }
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = cluster
 
-    result = run("show", CLUSTER)
+    result = CliRunner().invoke(main, ["--json", "clusters", "show", CLUSTER])
 
     assert result.exit_code == 0, result.output
-    shown = " ".join(result.output.split())
-    for value in ("tok-live", "operator", "2027-01-01", "tok-old", "enrollment"):
-        assert value in shown, value
-    live = next(line for line in result.output.splitlines() if "tok-live" in line)
-    old = next(line for line in result.output.splitlines() if "tok-old" in line)
-    assert live != old.replace("tok-old", "tok-live")
+    assert json.loads(result.stdout)["tokens"] == cluster["tokens"]
 
 
 def test_reservations_sends_the_file_as_one_put(

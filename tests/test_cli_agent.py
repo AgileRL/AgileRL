@@ -23,7 +23,7 @@ import pytest
 import yaml
 from click.testing import CliRunner, Result
 
-from agilerl.cli import main, serving_fit_rows
+from agilerl.cli import main
 from agilerl.cli_agent import deploy_body, deploy_target
 from agilerl.cli_common import confirmed
 from agilerl.client import ArenaClient
@@ -144,58 +144,6 @@ def test_a_deploy_by_gpu_type_sends_the_type_for_arena_to_pick_the_count() -> No
         "compute": {"kind": "hosted"},
         "gpuType": "l4",
     }
-
-
-def test_serving_fit_lists_each_class_and_marks_the_one_its_gpu_type_picks() -> None:
-    reply = [
-        {
-            "id": "hosted",
-            "name": "hosted",
-            "kind": "hosted",
-            "classes": [
-                {
-                    "shape": shape,
-                    "displayName": f"{gpus}x L4",
-                    "gpuType": "l4",
-                    "gpusPerNode": gpus,
-                    "pricePerHour": float(gpus),
-                    "room": "free",
-                    "fits": gpus > 1,
-                    "reason": None if gpus > 1 else "The weights need 40 GB a GPU.",
-                    "cheapest": gpus == 2,
-                }
-                for shape, gpus in (("l4x1", 1), ("l4x2", 2), ("l4x4", 4))
-            ],
-            "gpuTypes": [{"gpuType": "l4", "shape": "l4x2", "reason": None}],
-        }
-    ]
-
-    rows = serving_fit_rows(reply)
-
-    assert [(row["class"], row["fits"], row["smallest"]) for row in rows] == [
-        ("l4x1", False, False),
-        ("l4x2", True, True),
-        ("l4x4", True, False),
-    ]
-    assert rows[0]["reason"] == "The weights need 40 GB a GPU."
-    assert rows[1]["compute"] == "hosted"
-
-
-def test_serving_fit_shows_why_a_compute_has_no_classes() -> None:
-    reply = [
-        {
-            "id": "01JDEPLOYCLUSTER0000000000",
-            "name": "edge-serve",
-            "kind": "cluster",
-            "classes": [],
-            "gpuTypes": [],
-            "reason": "Three GPUs don't split this model.",
-        }
-    ]
-
-    assert serving_fit_rows(reply) == [
-        {"compute": "edge-serve", "reason": "Three GPUs don't split this model."}
-    ]
 
 
 def test_deploy_help_explains_gpu_class_and_context_defaults() -> None:
