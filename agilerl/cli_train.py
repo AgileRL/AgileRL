@@ -250,7 +250,7 @@ def dry_run_report(client: ArenaClient, agent: str, manifest: dict) -> None:
             emit_result({"validation": validation, "quote": None, "fit": None})
         else:
             emit_validation(validation)
-        return
+        raise click.exceptions.Exit(1)
     # Fit first: the quote route refuses a manifest no class fits, and the fit says why.
     fit = client.request(
         "POST",

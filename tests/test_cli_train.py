@@ -782,6 +782,9 @@ class TrainArena:
 
     url: str
     started: list[Any] = field(default_factory=list)
+    validation: dict[str, Any] = field(
+        default_factory=lambda: {"ok": True, "errors": []}
+    )
 
 
 @pytest.fixture
@@ -811,7 +814,7 @@ def train_arena() -> Iterator[TrainArena]:
             if path == f"agents/{AGENT}/training-runs/quote":
                 self.reply(QUOTE)
             elif path == f"agents/{AGENT}/training-runs/validate":
-                self.reply({"ok": True, "errors": []})
+                self.reply(fake.validation)
             elif path.endswith("/fit"):
                 self.reply([])
             elif path == f"agents/{AGENT}/training-runs":
@@ -832,7 +835,9 @@ def train_arena() -> Iterator[TrainArena]:
     thread.join()
 
 
-def train_with(arena: TrainArena, tmp_path: Path, *flags: str) -> Result:
+def train_with(
+    arena: TrainArena, tmp_path: Path, *flags: str, root_flags: tuple[str, ...] = ()
+) -> Result:
     run = tmp_path / "run.yaml"
     run.write_text(
         "training_type: reinforcement\nenvironment: support-env\ncompute: hosted\n",
@@ -845,6 +850,7 @@ def train_with(arena: TrainArena, tmp_path: Path, *flags: str) -> Result:
             arena.url,
             "--api-key",
             "cli-key",
+            *root_flags,
             "agent",
             "train",
             "--agent",
@@ -1030,6 +1036,20 @@ def test_train_quote_starts_no_run(
 
     assert result.exit_code == 0, result.output
     assert train_arena.started == []
+
+
+def test_train_quote_json_exits_1_on_an_invalid_manifest(
+    train_arena: TrainArena, tmp_path: Path
+) -> None:
+    """coding-agents docs: ``--json ... --quote`` exits 1 when the manifest is invalid."""
+    train_arena.validation = {
+        "ok": False,
+        "errors": [{"path": "environment", "message": "No such environment."}],
+    }
+    result = train_with(train_arena, tmp_path, "--quote", root_flags=("--json",))
+
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["validation"] == train_arena.validation
 
 
 def test_train_compute_flag_sends_the_run_there(
