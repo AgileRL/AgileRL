@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -33,6 +34,17 @@ from agilerl.cli_agent_keys import (
     timeout_option,
 )
 from agilerl.cli_agent_metrics import emit_metrics
+from agilerl.cli_agent_views import (
+    AGENT_COLUMNS,
+    ATTENTION_COLUMNS,
+    SUMMARY_COLUMNS,
+    TRACE_COLUMNS,
+    agent_lines,
+    managed_usage_lines,
+    message_text,
+    settings_lines,
+    tiles_lines,
+)
 from agilerl.cli_common import (
     DATE_FORMATS,
     SectionedGroup,
@@ -48,6 +60,7 @@ from agilerl.cli_common import (
     confirmed,
     emit_deployment,
     emit_page,
+    emit_page_rows,
     file_option,
     follow_deployment,
     model_version_id,
@@ -77,6 +90,7 @@ from agilerl.exceptions import (
     ArenaAPIError,
     ArenaAuthError,
     ArenaConfigError,
+    ArenaError,
     ArenaRouteMissingError,
 )
 from agilerl.harness_connect import (
@@ -86,7 +100,16 @@ from agilerl.harness_connect import (
     env_lines,
     harness_setup,
 )
-from agilerl.output import emit_done, emit_result, json_output_enabled
+from agilerl.output import (
+    emit_change,
+    emit_done,
+    emit_lines,
+    emit_result,
+    emit_rows,
+    json_output_enabled,
+    print_json,
+    print_text,
+)
 
 AGENT_KEY_PREFIX = "arena_agt_"
 
@@ -182,9 +205,12 @@ def agent_create(
             body["clusterId"] = cluster["clusterId"]
         created = post_confirming_price(client, "agents", body, yes)
     save_agent(created["id"])
-    emit_result(created)
-    if not json_output_enabled():
-        console.print(f"Current agent: {created['name']}.")
+    lines = [f"Created {created['name']}. It is now the current agent."]
+    if created["url"]:
+        lines.append(f"URL: {created['url']}")
+    if created["firstDeployment"]:
+        lines.append("Next: arena agent keys create")
+    emit_change(created, "\n".join(lines))
 
 
 def creation_version_id(client: ArenaClient, version: str) -> str:
@@ -225,7 +251,7 @@ def agent_list(
     }
     with arena(settings) as client:
         page = client.request("GET", "agents", params=params)
-    emit_page(page, "items")
+    emit_page_rows(page, AGENT_COLUMNS)
 
 
 @agent_group.command("summary")
@@ -250,89 +276,15 @@ def agent_summary(
     if json_output_enabled():
         emit_result(summary)
         return
-    emit_result(summary_tiles(summary["tiles"]))
-    agents = summary["agents"]
-    emit_page(
-        {**agents, "items": [summary_row(row) for row in agents["items"]]}, "items"
-    )
+    emit_lines(summary, lambda: tiles_lines(summary["tiles"]))
+    click.echo()
+    emit_page_rows(summary["agents"], SUMMARY_COLUMNS)
     attention = summary["attention"]
     if attention["items"]:
-        console.print("Needs attention:")
-        emit_result(
-            attention["items"],
-            columns=["agentName", "kind", "since", "resourceId", "agentId"],
-        )
+        click.echo("\nNeeds attention:")
+        emit_rows(attention, attention["items"], ATTENTION_COLUMNS)
     if attention["hasMore"]:
         console.print("More items need attention than these.")
-
-
-def calls_text(calls: int | None) -> str | int:
-    """Calls as the UI shows them: a count, or that they aren't counted (``null``), never 0.
-
-    :param calls: The summary's ``callsToday``.
-    :return: The count, or the words.
-    """
-    return "not counted yet" if calls is None else calls
-
-
-def summary_tiles(tiles: dict) -> dict:
-    """The summary's tiles, one line each.
-
-    :param tiles: The summary's ``tiles``.
-    :return: Agents by status, agents training, calls today, spend this month and credits.
-    """
-    agents = tiles["agents"]
-    states = ", ".join(
-        f"{count} {state}"
-        for state, count in agents.items()
-        if state not in ("total", "training") and count
-    )
-    balance = tiles["credits"]
-    return {
-        "agents": f"{agents['total']} ({states})" if states else agents["total"],
-        "training": agents["training"],
-        "callsToday": calls_text(tiles["callsToday"]),
-        "spendThisMonthUsd": tiles["spendThisMonthUsd"],
-        "creditsUsd": balance["balanceUsd"],
-        "creditState": balance["creditState"],
-        "runwayDays": runway_text(balance),
-    }
-
-
-def runway_text(balance: dict) -> str | float:
-    """The credits' runway as the UI words it: days, or why there are none.
-
-    :param balance: The summary's ``tiles.credits``.
-    :return: The days, or the words.
-    """
-    if balance["invoiced"]:
-        return "usage is invoiced, not paid from credits"
-    if balance["runwayDays"] is None:
-        return "no credit spend in the last 7 days"
-    return balance["runwayDays"]
-
-
-def summary_row(row: dict) -> dict:
-    """One agent's row of the summary: its state (and whether callers reach it), calls and spend.
-
-    :param row: A row of the summary's ``agents``.
-    :return: The fields shown.
-    """
-    unreachable = (row["deployment"] or {}).get("unreachableReason")
-    status = row["status"]
-    if unreachable:
-        status = f"{status}, not reachable"
-    elif status == "draft" and row["trainingRunsInProgress"] > 0:
-        status = "training"
-    return {
-        "name": row["name"],
-        "status": status,
-        "callsToday": calls_text(row["callsToday"]),
-        "callsLast7Days": row["callsLast7Days"],
-        "spendThisMonthUsd": row["spendThisMonthUsd"],
-        "lastActiveAt": row["lastActiveAt"],
-        "id": row["id"],
-    }
 
 
 @agent_group.command("show")
@@ -344,7 +296,27 @@ def agent_show(settings: Settings, agent: str | None, agent_flag: str | None) ->
     if agent is not None and agent_flag is not None:
         msg = "Give AGENT or --agent, not both."
         raise click.UsageError(msg)
-    call(settings, "GET", agent_path(chosen_agent(agent or agent_flag)))
+    path = agent_path(chosen_agent(agent or agent_flag))
+    with arena(settings) as client:
+        view = client.request("GET", path)
+        emit_lines(view, lambda: agent_lines(view, served_version(client, view)))
+
+
+def served_version(client: ArenaClient, view: dict) -> str | None:
+    """The name of the model version an agent's deployment serves.
+
+    :param client: The client.
+    :param view: ``GET agents/{id}``.
+    :return: Its name, its id when Arena can't be asked, or ``None`` for a managed model or no deployment.
+    """
+    deployment = view["deployment"]
+    if deployment is None or deployment["servingMode"] == "managed":
+        return None
+    version = deployment["modelVersionId"]
+    with suppress(ArenaError):
+        path = agent_path(view["id"], "model-versions", version)
+        return client.request("GET", path)["displayName"]
+    return version
 
 
 @agent_group.command("settings")
@@ -422,7 +394,9 @@ def agent_settings(
     flags = settings_patch_from_cli(options)
     path = agent_path(agent, "settings")
     if file is None and flags is None:
-        call(settings, "GET", path)
+        with arena(settings) as client:
+            shown = client.request("GET", path)
+        emit_lines(shown, lambda: settings_lines(shown))
         return
     from_file = manifest_settings(read_manifest(file), "settings") if file else {}
     body = {**from_file, **(flags or {})}
@@ -435,7 +409,8 @@ def agent_settings(
                 confirm(question, yes)
         if body.get("piiRedaction") is False:
             confirm("Turn off PII redaction? New traces keep personal data.", yes)
-        emit_result(client.request("PATCH", path, json=body))
+        changed = client.request("PATCH", path, json=body)
+    emit_lines(changed, lambda: settings_lines(changed))
 
 
 def spend_cap_question(current: float | None, new: float | None) -> str | None:
@@ -465,7 +440,11 @@ def spend_cap_question(current: float | None, new: float | None) -> str | None:
 @click.pass_obj
 def agent_rename(settings: Settings, agent: str, name: str, slug: str | None) -> None:
     """Rename the agent to NAME."""
-    call(settings, "PATCH", agent_path(agent), json=rename_body(name, slug))
+    with arena(settings) as client:
+        renamed = client.request(
+            "PATCH", agent_path(agent), json=rename_body(name, slug)
+        )
+    emit_change(renamed, f"Renamed to {renamed['name']}.")
 
 
 @agent_group.command("archive")
@@ -475,7 +454,9 @@ def agent_rename(settings: Settings, agent: str, name: str, slug: str | None) ->
 def agent_archive(settings: Settings, agent: str, yes: bool) -> None:
     """Archive the agent: it stops serving and is hidden."""
     confirm(f"Archive agent {agent}?", yes)
-    call(settings, "POST", agent_path(agent, "archive"))
+    with arena(settings) as client:
+        archived = client.request("POST", agent_path(agent, "archive"))
+    emit_change(archived, f"Archived {archived['name']}.")
 
 
 @agent_group.command("use")
@@ -1137,12 +1118,10 @@ def agent_metrics(
 @click.pass_obj
 def managed_usage(settings: Settings, agent: str, window: str | None) -> None:
     """Show the calls, tokens and usage of the agent's managed inference over a window."""
-    call(
-        settings,
-        "GET",
-        agent_path(agent, "managed-usage"),
-        params={"window": window},
-    )
+    with arena(settings) as client:
+        path = agent_path(agent, "managed-usage")
+        spent = client.request("GET", path, params={"window": window})
+    emit_lines(spent, lambda: managed_usage_lines(spent))
 
 
 @agent_group.command("rollback")
@@ -1185,15 +1164,14 @@ def traces_list(
         page = client.request(
             "GET", path, params={"cursor": cursor, "pageSize": page_size}
         )
-        emit_page(page, "items")
+        emit_traces(page)
         if not follow:
             return
         try:
             for event in client.events(agent_path(agent, "traces", "stream")):
                 if event == "changed":
-                    emit_page(
-                        client.request("GET", path, params={"pageSize": page_size}),
-                        "items",
+                    emit_traces(
+                        client.request("GET", path, params={"pageSize": page_size})
                     )
         except KeyboardInterrupt:
             return
@@ -1207,7 +1185,27 @@ def traces_list(
 @click.pass_obj
 def traces_show(settings: Settings, agent: str, session: str) -> None:
     """Show one session's turns."""
-    call(settings, "GET", agent_path(agent, "traces", session))
+    with arena(settings) as client:
+        trace = client.request("GET", agent_path(agent, "traces", session))
+    if json_output_enabled():
+        print_json(trace)
+        return
+    print_text("\n\n".join(map(message_text, trace["messages"])))
+
+
+def emit_traces(page: dict) -> None:
+    """Print a page of the agent's sessions, and say when the cluster that stores them can't be read.
+
+    :param page: The list route's reply.
+    """
+    offline = page.get("unreadableCluster")
+    if offline and not json_output_enabled():
+        print_text(
+            f"Cluster {offline['name']} is offline, so the traces it stores can't be read now.",
+            err=True,
+        )
+        return
+    emit_page_rows(page, TRACE_COLUMNS)
 
 
 # displayName first: the name the web app gives each version too.

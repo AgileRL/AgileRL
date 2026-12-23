@@ -17,6 +17,7 @@ import pytest
 from click.testing import CliRunner
 
 from agilerl.cli import main
+from tests.arena_views import FILE_DETAIL
 from tests.test_cli_prompts import AGENT, FakeArena, run
 
 RUBRICS = f"/api/agents/{AGENT}/rubrics"
@@ -275,7 +276,14 @@ def refusing_arena() -> Iterator[Callable[[str | None], str]]:
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 payload = json.dumps(
-                    {"reference": "quality:v1", "checkRefusal": refusal}
+                    {
+                        **FILE_DETAIL,
+                        "name": "quality",
+                        "version": 1,
+                        "reference": "quality:v1",
+                        "checkRefusal": refusal,
+                        "trainingRefusal": None,
+                    }
                 ).encode()
                 self.send_response(201 if self.path.endswith("/rubrics") else 200)
                 self.send_header("Content-Type", "application/json")

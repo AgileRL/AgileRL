@@ -30,11 +30,11 @@ from agilerl.cli_common import (
     SectionedGroup,
     Settings,
     agent_command,
+    agent_names,
     arena,
     cluster_id_of,
     confirm,
     current_organization,
-    every_row,
     live_key_id,
     served_schema,
     yes_option,
@@ -258,7 +258,7 @@ def whoami(settings: Settings) -> None:
         names = filter(None, (user.get("firstName"), user.get("lastName")))
         emit_lines(
             user,
-            [
+            lambda: [
                 ("Name", " ".join(names)),
                 ("Email", user["email"]),
                 ("Organization", org and f"{org['name']} ({org['role']})"),
@@ -570,10 +570,7 @@ def show_credits(settings: Settings) -> None:
     """Show your organization's credit balance."""
     with arena(settings) as client:
         billing = client.request("GET", "billing/balance")
-    if json_output_enabled():
-        emit_result(billing)
-        return
-    emit_lines(billing, credits_lines(billing))
+    emit_lines(billing, lambda: credits_lines(billing))
 
 
 @main.command()
@@ -603,10 +600,7 @@ def usage(settings: Settings, start: datetime | None, end: datetime | None) -> N
             emit_result(spent)
             return
         if any(row["agentId"] for row in spent):
-            # Spend is worth showing by id when the names can't be read.
-            with suppress(ArenaError):
-                agents = every_row(client, "agents", {"includeArchived": "true"})
-                names = {agent["id"]: agent["name"] for agent in agents}
+            names = agent_names(client)
     print_rows(["Agent", "Spend"], usage_rows(spent, names, period, now.date()))
 
 
@@ -670,7 +664,7 @@ def base_models_show(settings: Settings, hub_id: str) -> None:
     if model is None:
         msg = f"No base model is named {hub_id!r}. 'arena base-models list' lists them."
         raise ArenaConfigError(msg)
-    emit_lines(model, base_model_lines(model))
+    emit_lines(model, lambda: base_model_lines(model))
 
 
 def read_base_models(settings: Settings) -> list[dict]:

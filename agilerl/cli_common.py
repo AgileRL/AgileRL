@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import functools
 import os
+import shlex
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,7 @@ from agilerl.exceptions import (
     ArenaRouteMissingError,
     ArenaValidationError,
 )
+from agilerl.formatting import printable
 from agilerl.manifest_flags import (
     bundled_schema,
     cached_schema,
@@ -47,7 +49,15 @@ from agilerl.manifest_flags import (
     is_schema,
     store_schema,
 )
-from agilerl.output import emit_done, emit_result, handle_error, json_output_enabled
+from agilerl.output import (
+    Columns,
+    emit_done,
+    emit_result,
+    emit_rows,
+    handle_error,
+    json_output_enabled,
+    print_text,
+)
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -438,7 +448,7 @@ def post_confirming_price(
             except ArenaValidationError as priced:
                 reply = resend_confirming_price(client, path, body, priced, yes, out)
     for warning in reply.get("warnings", []):
-        out.print(warning, markup=False)
+        out.print(printable(warning), markup=False)
     check = reply.get("featureCheck")
     if check is not None and "images" in check["warnings"]:
         out.print("This version doesn't read images; the agent does now.")
@@ -643,8 +653,40 @@ def emit_page(
         return
     rows = page[rows_key]
     emit_result([row(item) for item in rows] if row else rows, columns=columns)
+    print_next_cursor(page)
+
+
+def emit_page_rows(page: dict, columns: Columns) -> None:
+    """Print one page of a list in *columns*, then its next cursor when there is more; ``--json`` prints the page as Arena sent it.
+
+    :param page: The list route's reply, its rows under ``items``.
+    :param columns: The headings, and what each shows.
+    """
+    emit_rows(page, page["items"], columns)
+    if not json_output_enabled():
+        print_next_cursor(page)
+
+
+def print_next_cursor(page: dict) -> None:
+    """Say on stderr how to print the next page, when there is one.
+
+    :param page: The list route's reply.
+    """
     if page.get("hasMore"):
-        console.print(f"More: --cursor {page['nextCursor']}")
+        print_text(f"More: --cursor {page['nextCursor']}", err=True)
+
+
+def agent_names(client: ArenaClient) -> dict[str, str]:
+    """The name of each of the organization's agents by id, archived ones included.
+
+    :param client: The client.
+    :return: The names; none when Arena can't list the agents.
+    """
+    # An id stands in for a name that can't be read.
+    with suppress(ArenaError):
+        agents = every_row(client, "agents", {"includeArchived": "true"})
+        return {agent["id"]: agent["name"] for agent in agents}
+    return {}
 
 
 def every_row(
@@ -778,6 +820,19 @@ def agent_command(func: F) -> F:
         return func(*args, agent=chosen_agent(agent_flag), **kwargs)
 
     return cast("F", wrapper)
+
+
+def suggested(*words: str, agent: str | None = None) -> str:
+    """An ``arena agent`` command for the user to run next, on the agent this command acts on.
+
+    :param words: The command's words after ``arena agent``.
+    :param agent: Another agent for it to act on.
+    :return: The command, naming the agent when the command line did.
+    """
+    named = agent or click.get_current_context().params.get("agent_flag")
+    return shlex.join(
+        ["arena", "agent", *words, *(["--agent", named] if named else [])]
+    )
 
 
 # ``ctx.meta`` key that holds the cluster as the user named it.

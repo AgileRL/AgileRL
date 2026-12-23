@@ -6,16 +6,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 
-import httpx
 import pytest
-from click.testing import CliRunner, Result
 
-from agilerl import cli_common
-from agilerl.cli import main
-from agilerl.client import ArenaClient
-
-AGENT = "01M9GAHVHDQZVN1M3XCMH0259N"
+from tests.test_cli_command_cleanup import ROOT, FakeArena, serve
 
 MANAGED_USAGE = {
     "window": "30d",
@@ -35,7 +30,7 @@ def bucket(
     return {
         "start": start,
         "requests": requests,
-        "errors": 0,
+        "errors": 2 if requests else 0,
         "p50LatencyMs": 9_100.0 if requests else None,
         "p95LatencyMs": 9_900.0 if requests else None,
         "p50TtftMs": p50_ttft_ms,
@@ -50,9 +45,9 @@ METRICS = {
     "from": "2026-12-01T00:00:00Z",
     "to": "2026-12-01T02:00:00Z",
     "bucketSeconds": 3600,
-    "totals": bucket("2026-12-01T00:00:00Z", 6, 312.5, 741.0),
+    "totals": bucket("2026-12-01T00:00:00Z", 1200, 312.0, 741.0),
     "buckets": [
-        bucket("2026-12-01T00:00:00Z", 6, 312.5, 741.0),
+        bucket("2026-12-01T00:00:00Z", 1200, 312.0, 741.0),
         bucket("2026-12-01T01:00:00Z", 0, None, None),
     ],
     "deployments": [{"deploymentId": "01M9GAHVHDQZVN1M3XCMH0259P", "reporting": True}],
@@ -60,126 +55,146 @@ METRICS = {
 }
 
 
-def run(
-    args: list[str], monkeypatch: pytest.MonkeyPatch, reply: dict = MANAGED_USAGE
-) -> tuple[Result, list[httpx.Request]]:
-    """Run ``ARGS`` against a fake Arena that answers every request with ``reply``."""
-    sent: list[httpx.Request] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        sent.append(request)
-        return httpx.Response(200, json=reply)
-
-    def client(**_: object) -> ArenaClient:
-        built = ArenaClient(api_key="cli-key", base_url="https://arena.test")
-        built.http = httpx.Client(
-            base_url="https://arena.test/api", transport=httpx.MockTransport(answer)
-        )
-        return built
-
-    monkeypatch.setattr(cli_common, "ArenaClient", client)
-    return CliRunner().invoke(main, args), sent
+BUCKET_HEADER = (
+    "Start\tRequests\tErrors\tTTFT p50 ms\tTTFT p95 ms"
+    "\tTokens in\tTokens out\tMean response tokens"
+)
 
 
-def test_managed_usage_sends_the_window_and_shows_the_reply(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result, sent = run(
-        ["--json", "agent", "managed-usage", "--agent", AGENT, "--window", "30d"],
-        monkeypatch,
-    )
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    fake = FakeArena()
+    fake.routes |= {
+        ("GET", f"{ROOT}/managed-usage"): MANAGED_USAGE,
+        ("GET", f"{ROOT}/metrics"): METRICS,
+    }
+    yield from serve(fake)
+
+
+def metrics(arena: FakeArena, **changes: object) -> list[str]:
+    """The lines ``agent metrics`` prints on stdout, blank ones left out, once Arena's reply has ``changes``."""
+    arena.routes[("GET", f"{ROOT}/metrics")] = {**METRICS, **changes}
+    result = arena.agent("metrics")
+    assert result.exit_code == 0, result.output
+    return [line for line in result.stdout.splitlines() if line]
+
+
+def test_managed_usage_sends_the_window_and_shows_the_reply(arena: FakeArena) -> None:
+    result = arena.agent("managed-usage", "--window", "30d", json_output=True)
 
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == MANAGED_USAGE
-    assert [(r.method, r.url.path) for r in sent] == [
-        ("GET", f"/api/agents/{AGENT}/managed-usage")
-    ]
-    assert dict(sent[0].url.params) == {"window": "30d"}
+    assert json.loads(result.stdout) == MANAGED_USAGE
+    assert arena.paths() == [("GET", f"{ROOT}/managed-usage")]
+    assert arena.gets(f"{ROOT}/managed-usage") == [{"window": "30d"}]
 
 
-def test_managed_usage_leaves_the_default_window_to_the_api(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result, sent = run(["agent", "managed-usage", "--agent", AGENT], monkeypatch)
+def test_managed_usage_leaves_the_default_window_to_the_api(arena: FakeArena) -> None:
+    result = arena.agent("managed-usage")
 
     assert result.exit_code == 0, result.output
-    assert dict(sent[0].url.params) == {}
+    assert arena.gets(f"{ROOT}/managed-usage") == [{}]
 
 
-def test_managed_usage_refuses_an_unknown_window(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result, sent = run(
-        ["agent", "managed-usage", "--agent", AGENT, "--window", "1y"], monkeypatch
-    )
+def test_managed_usage_refuses_an_unknown_window(arena: FakeArena) -> None:
+    result = arena.agent("managed-usage", "--window", "1y")
 
     assert result.exit_code != 0
-    assert sent == []
+    assert arena.calls == []
 
 
-def test_metrics_sends_the_window_and_deployment(
-    monkeypatch: pytest.MonkeyPatch,
+def test_managed_usage_prints_the_window_calls_tokens_and_spend(
+    arena: FakeArena,
 ) -> None:
-    result, sent = run(
-        [
-            "agent",
-            "metrics",
-            "--agent",
-            AGENT,
-            "--from",
-            "2026-12-01T00:00:00Z",
-            "--to",
-            "2026-12-02T00:00:00Z",
-            "--deployment",
-            "01M9GAHVHDQZVN1M3XCMH0259P",
-        ],
-        monkeypatch,
-        METRICS,
-    )
+    arena.routes[("GET", f"{ROOT}/managed-usage")] = {**MANAGED_USAGE, "spendUsd": 1.5}
+
+    result = arena.agent("managed-usage")
 
     assert result.exit_code == 0, result.output
-    assert [(r.method, r.url.path) for r in sent] == [
-        ("GET", f"/api/agents/{AGENT}/metrics")
+    assert result.stdout.splitlines() == [
+        "window: 2026-11-11 12:00 to 2026-12-11 12:00",
+        "calls: 3",
+        "tokens in: 1,001,005",
+        "tokens out: 2,005",
+        "spend: $1.50",
     ]
-    assert dict(sent[0].url.params) == {
-        "from": "2026-12-01T00:00:00Z",
-        "to": "2026-12-02T00:00:00Z",
-        "deploymentId": "01M9GAHVHDQZVN1M3XCMH0259P",
-    }
 
 
-def test_metrics_shows_time_to_first_token_in_place_of_total_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result, _ = run(["agent", "metrics", "--agent", AGENT], monkeypatch, METRICS)
-
-    assert result.exit_code == 0, result.output
-    assert "p50TtftMs" in result.output
-    assert "312.5" in result.output
-    assert "741.0" in result.output
-    assert "Latency" not in result.output
-    assert "9100" not in result.output
-    assert "spendThisMonthUsd" in result.output
-
-
-def test_metrics_shows_a_dash_where_nothing_measured_time_to_first_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result, _ = run(["agent", "metrics", "--agent", AGENT], monkeypatch, METRICS)
-
-    assert result.exit_code == 0, result.output
-    unmeasured_hour = next(
-        line for line in result.output.splitlines() if "2026-12-01T01:00:00Z" in line
-    )
-    assert unmeasured_hour.count("—") == 2
-
-
-def test_metrics_under_json_prints_the_reply_as_it_came(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result, _ = run(
-        ["--json", "agent", "metrics", "--agent", AGENT], monkeypatch, METRICS
+def test_metrics_sends_the_window_and_deployment(arena: FakeArena) -> None:
+    result = arena.agent(
+        *("metrics", "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00Z"),
+        *("--deployment", "01M9GAHVHDQZVN1M3XCMH0259P"),
     )
 
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == METRICS
+    assert arena.paths() == [("GET", f"{ROOT}/metrics")]
+    assert arena.gets(f"{ROOT}/metrics") == [
+        {
+            "from": "2026-12-01T00:00:00Z",
+            "to": "2026-12-02T00:00:00Z",
+            "deploymentId": "01M9GAHVHDQZVN1M3XCMH0259P",
+        }
+    ]
+
+
+def test_metrics_print_the_window_then_the_buckets_with_a_request(
+    arena: FakeArena,
+) -> None:
+    assert metrics(arena) == [
+        "window: 2026-12-01 00:00 to 2026-12-01 02:00",
+        "requests: 1,200",
+        "errors: 2",
+        "time to first token: p50 312 ms, p95 741 ms",
+        "tokens in: 48,000",
+        "tokens out: 30,000",
+        "mean response tokens: 25",
+        "spend today: $1.25",
+        "spend this month: $40.50",
+        BUCKET_HEADER,
+        "2026-12-01 00:00\t1,200\t2\t312\t741\t48,000\t30,000\t25",
+    ]
+
+
+def test_metrics_without_a_request_print_no_list(arena: FakeArena) -> None:
+    quiet = METRICS["buckets"][1]
+
+    lines = metrics(arena, totals=quiet, buckets=[quiet])
+
+    assert lines[0] == "window: 2026-12-01 00:00 to 2026-12-01 02:00"
+    assert "spend this month: $40.50" in lines
+    assert not [line for line in lines if "\t" in line or line == "No results."]
+
+
+def test_metrics_leave_out_a_time_to_first_token_nothing_measured(
+    arena: FakeArena,
+) -> None:
+    unmeasured = {**METRICS["totals"], "p50TtftMs": None, "p95TtftMs": None}
+
+    lines = metrics(arena, totals=unmeasured, buckets=[unmeasured])
+
+    assert not [line for line in lines if line.startswith("time to first token")]
+    assert lines[-1] == "2026-12-01 00:00\t1,200\t2\t\t\t48,000\t30,000\t25"
+
+
+def test_metrics_round_times_to_whole_milliseconds(arena: FakeArena) -> None:
+    measured = {**METRICS["totals"], "p50TtftMs": 312.4, "p95TtftMs": 741.6}
+
+    lines = metrics(arena, totals=measured, buckets=[measured])
+
+    assert "time to first token: p50 312 ms, p95 742 ms" in lines
+    assert lines[-1].split("\t")[3:5] == ["312", "742"]
+
+
+def test_metrics_name_the_deployments_that_do_not_report(arena: FakeArena) -> None:
+    ids = ["01M9GAHVHDQZVN1M3XCMH0259Q", "01M9GAHVHDQZVN1M3XCMH0259R"]
+    silent = [{"deploymentId": each, "reporting": False} for each in ids]
+
+    lines = metrics(arena, deployments=[*METRICS["deployments"], *silent])
+
+    assert f"not reporting: {ids[0]}, {ids[1]}" in lines
+
+
+def test_metrics_under_json_prints_the_reply_as_it_came(arena: FakeArena) -> None:
+    result = arena.agent("metrics", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == METRICS

@@ -25,6 +25,7 @@ from agilerl.exceptions import (
     ArenaError,
     field_error_line,
 )
+from agilerl.formatting import printable
 from agilerl.upgrade import offer_upgrade
 
 # ``ctx.meta`` keys: whether the command prints JSON, and else the output asked for, if any.
@@ -76,7 +77,7 @@ def held_out_shown(view: dict[str, Any]) -> dict[str, Any]:
 
 
 def cell(value: object) -> str:
-    """One value as text: JSON for structures, empty for ``None``, else ``str``.
+    """One value as printable text: JSON for structures, empty for ``None``, else ``str``.
 
     :param value: The value.
     :return: Its text.
@@ -84,8 +85,8 @@ def cell(value: object) -> str:
     if value is None:
         return ""
     if isinstance(value, (dict, list)):
-        return json.dumps(value, default=str, ensure_ascii=False)
-    return str(value)
+        return printable(json.dumps(value, default=str, ensure_ascii=False))
+    return printable(str(value))
 
 
 def one_line(text: str) -> str:
@@ -168,6 +169,7 @@ def print_rows(headings: list[str], rows: Iterable[Iterable[object]]) -> None:
     :param rows: Each row's values, at least one row.
     """
     texts = [[cell(value) for value in row] for row in rows]
+    headings = [cell(heading) for heading in headings]
     if output_mode() == "compact":
         for line in (headings, *texts):
             click.echo("\t".join(one_line(text) for text in line))
@@ -182,9 +184,9 @@ def print_lines(lines: Iterable[tuple[str, object]]) -> None:
     """
     if output_mode() == "compact":
         for label, value in lines:
-            click.echo(f"{label}: {cell(value)}".rstrip())
+            click.echo(f"{cell(label)}: {cell(value)}".rstrip())
         return
-    print_table([[label, cell(value)] for label, value in lines])
+    print_table([[cell(label), cell(value)] for label, value in lines])
 
 
 def print_json(reply: object) -> None:
@@ -212,31 +214,40 @@ def emit_rows(reply: object, rows: list[dict[str, Any]], columns: Columns) -> No
         click.echo("No results.")
 
 
-def emit_lines(reply: object, lines: Lines) -> None:
+def emit_lines(reply: object, lines: Callable[[], Lines]) -> None:
     """Print one object: *reply* as JSON, otherwise its *lines* that hold something.
 
     :param reply: What ``json`` prints.
-    :param lines: The labels and values.
+    :param lines: Gives the labels and values; not called for ``json``.
     """
     if json_output_enabled():
         print_json(reply)
         return
-    shown = [(label, value) for label, value in lines if cell(value)]
+    shown = [(label, text) for label, value in lines() if (text := cell(value))]
     if output_mode() == "compact":
-        shown = [(label.lower(), one_line(cell(value))) for label, value in shown]
+        shown = [(label.lower(), one_line(text)) for label, text in shown]
     print_lines(shown)
 
 
+def print_text(text: str, err: bool = False) -> None:
+    """Print a line of text that Arena or a user wrote, its control characters as escapes.
+
+    :param text: The text.
+    :param err: Print it on stderr.
+    """
+    click.echo(printable(text), err=err)
+
+
 def emit_change(reply: object, message: str) -> None:
-    """Print what a command changed: *reply* as JSON, otherwise one line.
+    """Print what a command changed: *reply* as JSON, otherwise *message*.
 
     :param reply: What ``json`` prints.
-    :param message: The line.
+    :param message: What a person reads: one line or more.
     """
     if json_output_enabled():
         print_json(reply)
         return
-    click.echo(message)
+    print_text(message)
 
 
 def emit_result(
@@ -312,5 +323,7 @@ def handle_error(exc: Exception) -> NoReturn:
             report["errors"] = exc.errors
         click.echo(json.dumps(report), err=True)
     else:
-        error_console.print(f"[red bold]Error:[/red bold] {escape(str(exc))}")
+        error_console.print(
+            f"[red bold]Error:[/red bold] {escape(printable(str(exc)))}"
+        )
     raise click.exceptions.Exit(1) from exc

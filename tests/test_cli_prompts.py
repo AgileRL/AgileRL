@@ -17,9 +17,14 @@ import pytest
 from click.testing import CliRunner
 
 from agilerl.cli import main
+from tests.arena_views import JUDGE_OPTIONS
 
 AGENT = "01JF8Z5R2M3N4P5Q6R7S8T9V0W"
-USER_REF = {"id": "01JF8Z5R2M3N4P5Q6R7S8T9V0Z", "email": "ada@example.com"}
+USER_REF = {
+    "id": "01JF8Z5R2M3N4P5Q6R7S8T9V0Z",
+    "email": "ada@example.com",
+    "name": "Ada",
+}
 VERSION_VIEW = {
     "id": "01JF8Z5R2M3N4P5Q6R7S8T9V0Y",
     "version": 1,
@@ -52,6 +57,8 @@ def answer(method: str, path: str) -> tuple[int, Any]:
     if path == "/api/harnesses/codex/builtin-config":
         return 200, CODEX_V0
     rest = path.split("/")[5:]  # after /api/agents/{agentId}/{kind}
+    if rest == ["judge-options"]:
+        return 200, JUDGE_OPTIONS
     if method == "GET" and not rest:
         return 200, [FILE_VIEW]
     if method == "GET" and rest[1:] == ["versions"]:
@@ -322,15 +329,33 @@ def test_archiving_a_whole_eval_asks_and_sends_nothing_on_no(
 
 
 @pytest.mark.parametrize("kind", ["evals", "eval-suites"])
-def test_archiving_a_whole_file_prints_the_archived_file(
-    fake_arena: FakeArena, kind: str
-) -> None:
-    """AF7.26, "What the user sees"."""
+def test_archiving_a_whole_file_names_it(fake_arena: FakeArena, kind: str) -> None:
+    """docs/design/af14-760-cli-output.md, "MR 2 in detail"."""
     result = run(fake_arena, kind, "archive", "support-system", "--yes")
 
     assert result.exit_code == 0, result.output
-    assert FILE_VIEW["id"] in result.output
-    assert "2026-12-09T11:00:00Z" in result.output
+    assert result.stdout == "Archived support-system.\n"
+
+
+@pytest.mark.parametrize("kind", ["evals", "eval-suites"])
+def test_json_of_archiving_a_whole_file_is_arenas_reply(
+    fake_arena: FakeArena, kind: str
+) -> None:
+    result = CliRunner().invoke(
+        main,
+        ["--json", "agent", kind, "archive", "support-system", "--yes"],
+        env={
+            "ARENA_API_KEY": "cli-key",
+            "ARENA_BASE_URL": fake_arena.url,
+            "ARENA_AGENT": AGENT,
+        },
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        **FILE_VIEW,
+        "currentVersion": {**VERSION_VIEW, "archivedAt": "2026-12-09T11:00:00Z"},
+    }
 
 
 @pytest.mark.parametrize("kind", ["prompts", "harness-configs"])
@@ -405,12 +430,15 @@ def test_harness_config_verbs_use_the_agent_files_contract(
 def test_harness_config_show_v0_prints_the_harness_builtin_config(
     fake_arena: FakeArena,
 ) -> None:
-    """AF13.4q CLI: ``NAME:v0`` is the catalog's built-in, not a stored version."""
+    """AF13.4q CLI: ``NAME:v0`` is the catalog's built-in, not a stored version; AF14.760: it has no heading."""
     result = run(fake_arena, "harness-configs", "show", "codex:v0")
 
     assert result.exit_code == 0, result.output
     assert fake_arena.requests == [("GET", "/api/harnesses/codex/builtin-config", None)]
     assert result.stdout == CODEX_V0 + "\n"
+    assert [
+        line for line in result.stderr.splitlines() if not line.startswith("agent:")
+    ] == []
 
 
 EVALS = f"/api/agents/{AGENT}/evals"

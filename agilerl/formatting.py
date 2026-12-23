@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
 CENT = 0.01
+# Every control character but a tab and a line feed.
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def money(amount: float) -> str:
@@ -121,3 +124,50 @@ def day_range(first: date, last: date) -> str:
     if (first.year, first.month) == (last.year, last.month):
         return f"{first.day}-{end}"
     return f"{first.day} {first:%b %Y} - {end}"
+
+
+def count(number: int | None) -> str:
+    """A count with separators.
+
+    :param number: The count, or ``None`` when Arena has none.
+    :return: ``12,000``, or empty.
+    """
+    return "" if number is None else f"{number:,}"
+
+
+def whole(number: float | None) -> str:
+    """A measurement as a whole number with separators.
+
+    :param number: The measurement, or ``None`` when there is none.
+    :return: ``1,500``, or empty.
+    """
+    return "" if number is None else f"{number:,.0f}"
+
+
+def printable(text: str) -> str:
+    r"""*text* with its control characters as escapes, so it can't drive the terminal it prints on.
+
+    :param text: The text.
+    :return: It, with tabs and line breaks kept: ``\x1b[2J`` for a cleared screen.
+    """
+    lines = re.sub(r"\r\n?", "\n", text)
+    return CONTROL.sub(lambda found: f"\\x{ord(found[0]):02x}", lines)
+
+
+def status(state: str | None) -> str:
+    """One of Arena's states in words: ``notChecked`` is ``Not checked``, ``held_out`` is ``Held out``.
+
+    :param state: The state as Arena sends it, or ``None`` when there is none.
+    :return: Its words, or empty.
+    """
+    return re.sub(r"(?<=[a-z])(?=[A-Z])|_", " ", state or "").capitalize()
+
+
+def window(start: str, end: str) -> str:
+    """The time from *start* to *end*.
+
+    :param start: An RFC 3339 time.
+    :param end: An RFC 3339 time.
+    :return: ``2026-12-01 00:00 to 2026-12-02 00:00``.
+    """
+    return f"{moment(start)} to {moment(end)}"

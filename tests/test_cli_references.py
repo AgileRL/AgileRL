@@ -12,6 +12,7 @@ import pytest
 
 from agilerl.client import ArenaClient
 from agilerl.sdk import Arena
+from tests.arena_views import AGENT_DETAIL
 from tests.test_cli_command_cleanup import (
     AGENT,
     CLUSTER,
@@ -33,6 +34,8 @@ def arena() -> Iterator[FakeArena]:
         {"id": AGENT, "name": "MD support", "slug": "md-support"}
     )
     server.routes[("GET", ROOT)] = {
+        **AGENT_DETAIL,
+        "deployment": None,
         "id": AGENT,
         "slug": "md-support",
         "url": None,

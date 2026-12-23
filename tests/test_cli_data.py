@@ -25,6 +25,7 @@ from agilerl.cli_data import judge_choice
 from agilerl.client import MAX_RATE_LIMIT_RETRIES, ArenaClient
 from agilerl.exceptions import ArenaAPIError
 from agilerl.sdk import Arena
+from tests.arena_views import DATASET_VIEW, ENV_VERSION_VIEW, ENVIRONMENT_VIEW
 
 NO_LIMITS = {"max_concurrency": None, "max_output_tokens": None}
 
@@ -114,9 +115,9 @@ SIGNATURE = "TOPSECRET-SIGNATURE-98765"
 # error to raise instead, or None for the route's usual answer.
 Answer = tuple[int, object] | BaseException | None
 
-EMPTY = (200, {"id": DATASET, "fileName": None})
-HOLDS_FILE = (200, {"id": DATASET, "fileName": "big.csv"})
-HOLDS_ANOTHER_FILE = (200, {"id": DATASET, "fileName": "other.csv"})
+EMPTY = (200, {**DATASET_VIEW, "fileName": None})
+HOLDS_FILE = (200, {**DATASET_VIEW, "fileName": "big.csv"})
+HOLDS_ANOTHER_FILE = (200, {**DATASET_VIEW, "fileName": "other.csv"})
 DROPPED = httpx.ConnectError("connection reset")
 TIMED_OUT = httpx.ReadTimeout("timed out")
 # An earlier failure whose text holds a credential, which no later error may be chained to.
@@ -236,7 +237,7 @@ class FakeArena:
         if step.startswith("part "):
             return self.put_part(int(step.removeprefix("part ")))
         usual = {
-            "create": (201, {"id": DATASET}),
+            "create": (201, {**DATASET_VIEW, "fileName": None}),
             "file": HOLDS_FILE,
             "read": EMPTY,
             "start": (201, self.upload()),
@@ -427,7 +428,7 @@ def test_a_file_within_the_limit_goes_in_one_request(
     def single(request: httpx.Request) -> httpx.Response:
         if request.url.path == f"{DATASET_PATH}/file":
             fake.requests.append(request)
-            return httpx.Response(200, json={"id": DATASET, "fileName": "big.csv"})
+            return httpx.Response(200, json={**DATASET_VIEW, "fileName": "big.csv"})
         return fake(request)
 
     result = upload(single, tmp_path, monkeypatch, size_limit=len(FILE))
@@ -490,10 +491,10 @@ class FakeLinks:
                 200,
                 {"items": [{"id": ENV, "name": "tickets"}], "nextCursor": None},
             ),
-            ("POST", f"{DATASET_PATH}/share"): (201, {"id": DATASET}),
+            ("POST", f"{DATASET_PATH}/share"): (201, DATASET_VIEW),
             ("POST", f"/api/agents/{AGENT}/environments/{ENV}/share"): (
                 201,
-                {"id": ENV},
+                ENVIRONMENT_VIEW,
             ),
         }
         if request.method == "DELETE":
@@ -613,12 +614,14 @@ def test_an_environments_versions_say_why_training_refuses_one_as_the_api_does(
     refusal = "This version is still being checked, so runs can't use it yet. Try again once its check has passed."
     versions = [
         {
+            **ENV_VERSION_VIEW,
             "id": "01JV2",
             "versionName": "v2",
             "checkState": "checking",
             "trainingRefusal": refusal,
         },
         {
+            **ENV_VERSION_VIEW,
             "id": "01JV1",
             "versionName": "v1",
             "checkState": "passed",
@@ -650,10 +653,9 @@ def test_an_environments_versions_say_why_training_refuses_one_as_the_api_does(
 
     assert result.exit_code == 0, result.output
     lines = result.output.splitlines()
-    assert any("trainingRefusal" in line for line in lines), result.output
     assert any("v2" in line and refusal in line for line in lines), result.output
     v1 = next(line for line in lines if "v1" in line.split("\t"))
-    assert "passed" in v1
+    assert "passed" in v1.lower()
     assert "Try again" not in v1
 
 
@@ -711,7 +713,7 @@ def test_versions_add_files_uploads_the_directory(
             return httpx.Response(200, json={"items": items, "hasMore": False})
         sent.append(request)
         return httpx.Response(
-            201, json={"id": VERSION, "versionName": "v2", "phase": "Pending"}
+            201, json={**ENV_VERSION_VIEW, "id": VERSION, "versionName": "v2"}
         )
 
     def client(**_: object) -> ArenaClient:
@@ -777,12 +779,12 @@ def rebuild(
     return result, sent
 
 
-def test_rebuild_image_posts_the_versions_sandbox_image_and_prints_its_view(
+def test_rebuild_image_posts_the_versions_sandbox_image_and_names_the_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     view = {
+        **ENV_VERSION_VIEW,
         "id": VERSION,
-        "versionName": "v1",
         "sandboxImages": [{"compute": "acme-gpu", "state": "building"}],
     }
 
@@ -792,13 +794,13 @@ def test_rebuild_image_posts_the_versions_sandbox_image_and_prints_its_view(
     assert [(r.method, r.url.path, dict(r.url.params)) for r in sent] == [
         ("POST", f"{VERSION_PATH}/sandbox-image", {})
     ]
-    assert "building" in result.output
+    assert result.stdout == "Rebuilding v1's sandbox image.\n"
 
 
 def test_rebuild_image_compute_names_the_one_compute_to_build(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    view = {"id": VERSION, "versionName": "v1", "sandboxImages": []}
+    view = {**ENV_VERSION_VIEW, "id": VERSION}
 
     result, sent = rebuild(
         monkeypatch, httpx.Response(202, json=view), "--compute", "acme-gpu"
@@ -844,7 +846,7 @@ def create_version(
             items = [{"id": ENVIRONMENT, "name": "maze"}]
             return httpx.Response(200, json={"items": items, "hasMore": False})
         sent.append(request)
-        return httpx.Response(201, json={"id": VERSION, "versionName": "v1"})
+        return httpx.Response(201, json={**ENV_VERSION_VIEW, "id": VERSION})
 
     def client(**_: object) -> ArenaClient:
         built = ArenaClient(api_key="cli-key", base_url="https://arena.test")
@@ -984,7 +986,7 @@ def test_an_uncertain_put_with_no_file_is_sent_again(
 
     assert fake.steps() == ["create", *["file"] * len(faults), "read", "file"]
     assert [r.content for r in fake.of("file")] == [FILE] * (len(faults) + 1)
-    assert "big.csv" in result.output
+    assert f"name: {DATASET_VIEW['name']}" in result.stdout.splitlines()
     assert result.exit_code == 0, result.output
 
 

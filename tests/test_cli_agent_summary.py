@@ -6,14 +6,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 
-import httpx
 import pytest
-from click.testing import CliRunner, Result
 
-from agilerl import cli_common
-from agilerl.cli import main
-from agilerl.client import ArenaClient
+from tests.test_cli_command_cleanup import FakeArena, serve
 
 MANAGED = "01M9GAHVHDQZVN1M3XCMH0259N"
 BYOC = "01M9GAHVHDQZVN1M3XCMH0259P"
@@ -60,6 +57,15 @@ SUMMARY = {
             "creditState": "ok",
             "invoiced": False,
             "runwayDays": None,
+            "outOfCreditSince": None,
+            "neverFundedReason": None,
+            "autoTopUp": {
+                "enabled": False,
+                "thresholdUsd": 5.0,
+                "amountUsd": 20.0,
+                "disabledReason": None,
+                "disabledAt": None,
+            },
         },
     },
     "attention": {
@@ -86,141 +92,168 @@ SUMMARY = {
 }
 
 
-def run(
-    args: list[str], monkeypatch: pytest.MonkeyPatch
-) -> tuple[Result, list[httpx.Request]]:
-    """Run ``ARGS`` against a fake Arena that answers every request with ``SUMMARY``."""
-    sent: list[httpx.Request] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        sent.append(request)
-        return httpx.Response(200, json=SUMMARY)
-
-    def client(**_: object) -> ArenaClient:
-        built = ArenaClient(api_key="cli-key", base_url="https://arena.test")
-        built.http = httpx.Client(
-            base_url="https://arena.test/api", transport=httpx.MockTransport(answer)
-        )
-        return built
-
-    monkeypatch.setattr(cli_common, "ArenaClient", client)
-    return CliRunner().invoke(main, args), sent
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    fake = FakeArena()
+    fake.routes[("GET", "agents/summary")] = SUMMARY
+    yield from serve(fake)
 
 
-def test_json_is_the_routes_reply(monkeypatch: pytest.MonkeyPatch) -> None:
-    result, sent = run(["--json", "agent", "summary"], monkeypatch)
+def shown(arena: FakeArena, **changes: object) -> list[str]:
+    """The lines ``agent summary`` prints on stdout once Arena's summary has ``changes``."""
+    arena.routes[("GET", "agents/summary")] = {**SUMMARY, **changes}
+    result = arena.cli("agent", "summary")
+    assert result.exit_code == 0, result.output
+    return result.stdout.splitlines()
+
+
+def agents(*rows: dict) -> dict:
+    return {"items": list(rows), "nextCursor": None, "hasMore": False, "total": 1}
+
+
+def test_json_is_the_routes_reply(arena: FakeArena) -> None:
+    result = arena.cli("--json", "agent", "summary")
 
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == SUMMARY
-    assert [(r.method, r.url.path) for r in sent] == [("GET", "/api/agents/summary")]
+    assert json.loads(result.stdout) == SUMMARY
+    assert arena.paths() == [("GET", "agents/summary")]
 
 
-def test_the_page_and_sort_are_sent(monkeypatch: pytest.MonkeyPatch) -> None:
-    result, sent = run(
-        [
-            "agent",
-            "summary",
-            "--sort",
-            "lastActiveAt",
-            "--page-size",
-            "5",
-            "--cursor",
-            "c1",
-        ],
-        monkeypatch,
+def test_the_page_and_sort_are_sent(arena: FakeArena) -> None:
+    result = arena.cli(
+        *("agent", "summary", "--sort", "lastActiveAt"),
+        *("--page-size", "5", "--cursor", "c1"),
     )
 
     assert result.exit_code == 0, result.output
-    assert dict(sent[0].url.params) == {
-        "sort": "lastActiveAt",
-        "pageSize": "5",
-        "cursor": "c1",
-    }
+    assert arena.gets("agents/summary") == [
+        {"sort": "lastActiveAt", "pageSize": "5", "cursor": "c1"}
+    ]
 
 
-def test_the_tiles_show_calls_today_and_the_agents_by_status(
-    monkeypatch: pytest.MonkeyPatch,
+def test_the_tiles_the_agents_and_what_needs_attention_print_in_that_order(
+    arena: FakeArena,
 ) -> None:
-    result, _ = run(["agent", "summary"], monkeypatch)
+    counted = agents(row(MANAGED, "tpm-managed", [0, 0, 0, 0, 500, 700, 8]))
 
-    assert result.exit_code == 0, result.output
-    tile = next(line for line in result.output.splitlines() if "callsToday" in line)
-    assert "8" in tile
-    assert "3 (2 serving, 1 draft)" in result.output
-    training = next(line for line in result.output.splitlines() if "training" in line)
-    assert "1" in training
-    assert "no credit spend in the last 7 days" in result.output
+    lines = [line for line in shown(arena, agents=counted) if line]
+
+    assert lines == [
+        "agents: 3 (2 serving, 1 draft)",
+        "training: 1",
+        "calls today: 8",
+        "spend this month: $0.56",
+        "credits: $12.50",
+        "runway: no credit spend in the last 7 days",
+        "Name\tStatus\tCalls today\tCalls 7 days\tSpend this month\tLast active",
+        "tpm-managed\tServing\t8\t1,208\t$0.56\t2026-12-10 15:53",
+        "Needs attention:",
+        "Agent\tWhat\tSince",
+        "tpm-draft\tdraft without a model\t2026-12-10 15:00",
+    ]
 
 
-def test_each_row_shows_its_calls_and_uncounted_calls_as_such(
-    monkeypatch: pytest.MonkeyPatch,
+def test_with_nothing_to_attend_to_the_summary_ends_with_the_agents(
+    arena: FakeArena,
 ) -> None:
-    result, _ = run(["agent", "summary"], monkeypatch)
+    lines = shown(arena, attention={"items": [], "hasMore": False})
 
-    assert result.exit_code == 0, result.output
-    lines = result.output.splitlines()
-    managed = next(line for line in lines if "tpm-managed" in line)
-    assert "[0, 0, 0, 0, 0, 0, 8]" in managed
-    byoc = next(line for line in lines if "tpm-byoc" in line)
-    assert "not counted yet" in byoc
+    assert "Needs attention:" not in lines
+    assert lines[-1].startswith("tpm-byoc\t")
 
 
-def test_the_next_cursor_and_attention_follow_the_rows(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("kind", "what"),
+    [
+        ("evalReadyToPromote", "eval ready to promote"),
+        ("trainingDataReady", "training data ready"),
+        ("runWaitingForGpus", "run waiting for GPUs"),
+        ("draftWithoutModel", "draft without a model"),
+        ("deployFailed", "deploy failed"),
+        ("deployStarting", "deploy starting"),
+        ("quotaNearlyUsed", "quotaNearlyUsed"),
+    ],
+)
+def test_what_needs_attention_is_in_words_or_as_sent_when_unknown(
+    arena: FakeArena, kind: str, what: str
 ) -> None:
-    result, _ = run(["agent", "summary"], monkeypatch)
+    item = {**SUMMARY["attention"]["items"][0], "kind": kind}
 
-    assert result.exit_code == 0, result.output
-    assert "More: --cursor next-page" in result.output
-    assert "Needs attention:" in result.output
-    assert "draftWithoutModel" in result.output
+    lines = shown(arena, attention={"items": [item], "hasMore": False})
+
+    assert lines[-1] == f"tpm-draft\t{what}\t2026-12-10 15:00"
 
 
-def test_a_serving_agent_callers_cannot_reach_says_so(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("change", "state"),
+    [
+        (
+            {"creditState": "grace", "outOfCreditSince": "2026-12-22T09:25:41Z"},
+            "out of credit since 2026-12-22 09:25, serving stops 24 hours later",
+        ),
+        ({"creditState": "exhausted"}, "out of credit"),
+        (
+            {"creditState": "never_funded", "neverFundedReason": "email_not_verified"},
+            "no credit yet: verify your email",
+        ),
+        (
+            {"creditState": "never_funded", "neverFundedReason": "no_grant"},
+            "no credit yet",
+        ),
+    ],
+    ids=["grace", "exhausted", "email not verified", "no grant"],
+)
+def test_credits_that_are_not_ok_say_the_state_after_the_balance(
+    arena: FakeArena, change: dict[str, str], state: str
 ) -> None:
+    tile = {**SUMMARY["tiles"]["credits"], "balanceUsd": 0.0, **change}
+
+    lines = shown(arena, tiles={**SUMMARY["tiles"], "credits": tile})
+
+    assert f"credits: $0.00, {state}" in lines
+
+
+def test_calls_arena_has_not_counted_say_so(arena: FakeArena) -> None:
+    lines = shown(
+        arena,
+        tiles={**SUMMARY["tiles"], "callsToday": None},
+        agents=agents(row(BYOC, "tpm-byoc", None)),
+    )
+
+    assert "calls today: not counted yet" in lines
+    [byoc] = [line for line in lines if "tpm-byoc" in line]
+    assert byoc.split("\t")[2:4] == ["not counted yet", "not counted yet"]
+
+
+def test_a_serving_agent_callers_cannot_reach_says_so(arena: FakeArena) -> None:
     unreachable = row(BYOC, "tpm-byoc", None)
     unreachable["deployment"] = {
         "phase": "Serving",
         "reachable": False,
         "unreachableReason": "The cluster's edge has no public address.",
     }
-    monkeypatch.setitem(
-        SUMMARY, "agents", {**SUMMARY["agents"], "items": [unreachable]}
-    )
 
-    result, _ = run(["agent", "summary"], monkeypatch)
+    lines = shown(arena, agents=agents(unreachable))
 
-    assert result.exit_code == 0, result.output
-    byoc = next(line for line in result.output.splitlines() if "tpm-byoc" in line)
-    assert "serving, not reachable" in byoc
+    [byoc] = [line for line in lines if "tpm-byoc" in line]
+    assert byoc.split("\t")[1] == "Serving, not reachable"
 
 
 def test_an_invoiced_organization_s_credits_say_usage_is_invoiced(
-    monkeypatch: pytest.MonkeyPatch,
+    arena: FakeArena,
 ) -> None:
     invoiced = {**SUMMARY["tiles"]["credits"], "invoiced": True}
-    monkeypatch.setitem(SUMMARY, "tiles", {**SUMMARY["tiles"], "credits": invoiced})
 
-    result, _ = run(["agent", "summary"], monkeypatch)
+    lines = shown(arena, tiles={**SUMMARY["tiles"], "credits": invoiced})
 
-    assert result.exit_code == 0, result.output
-    assert "usage is invoiced, not paid from credits" in result.output
-    assert "no credit spend" not in result.output
+    assert "runway: usage is invoiced, not paid from credits" in lines
 
 
-def test_a_draft_with_a_run_in_progress_is_training(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_draft_with_a_run_in_progress_is_training(arena: FakeArena) -> None:
     draft = {**row(BYOC, "tpm-train-first", None), "status": "draft"}
     draft["trainingRunsInProgress"] = 1
-    monkeypatch.setitem(SUMMARY, "agents", {**SUMMARY["agents"], "items": [draft]})
 
-    result, _ = run(["agent", "summary"], monkeypatch)
+    lines = shown(arena, agents=agents(draft))
 
-    assert result.exit_code == 0, result.output
-    line = next(
-        line for line in result.output.splitlines() if "tpm-train-first" in line
-    )
-    assert "training" in line
-    assert "draft" not in line
+    [line] = [line for line in lines if "tpm-train-first" in line]
+    assert line.split("\t")[1] == "Training"

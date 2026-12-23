@@ -25,6 +25,12 @@ from click.testing import CliRunner, Result
 
 from agilerl.cli import main
 from agilerl.config import store_key, stored_key
+from tests.arena_views import (
+    ANY_WRITE,
+    DATASET_VERSION_VIEW,
+    ENV_VERSION_VIEW,
+    SESSION_VIEW,
+)
 
 AGENT = "01JA0000000000000000000001"
 VERSION = "01JV0000000000000000000001"
@@ -68,7 +74,7 @@ class FakeArena(ThreadingHTTPServer):
 
     A route is a body (200), ``204``, a :class:`Stream`, or a function of the
     query returning ``(status, body)``. A path without a route gets
-    a deployment's fields for a write and an empty page for a read.
+    every view's fields for a write and an empty page for a read.
     """
 
     def __init__(self) -> None:
@@ -103,6 +109,7 @@ class FakeArena(ThreadingHTTPServer):
                     status, reply = (
                         200,
                         {
+                            **ANY_WRITE,
                             "id": "01JZ0000000000000000000001",
                             "revision": 3,
                             "phase": "Pending",
@@ -684,6 +691,7 @@ ENV_VERSIONS = f"{ROOT}/environments/{ENV}/versions"
 def serve_hidden_env_version(arena: FakeArena) -> None:
     """``broken`` is a Failed, archived version, listed only when asked for both."""
     broken = {
+        **ENV_VERSION_VIEW,
         "id": ENV_VERSION,
         "versionName": "broken",
         "phase": "Failed",
@@ -757,7 +765,10 @@ DATASET_VERSIONS = f"{DATASETS}/{DATASET}/versions"
 
 def serve_dataset(arena: FakeArena) -> None:
     arena.routes[("GET", DATASETS)] = [{"id": DATASET, "name": "calls"}]
-    arena.routes[("POST", DATASET_VERSIONS)] = {"reference": "calls:v2"}
+    arena.routes[("POST", DATASET_VERSIONS)] = {
+        **DATASET_VERSION_VIEW,
+        "reference": "calls:v2",
+    }
     arena.routes[("GET", f"{DATASETS}/{DATASET}/rows")] = {
         "rows": [{"key": "k1"}],
         "nextCursor": None,
@@ -847,7 +858,7 @@ CHANGED = b"event: changed\ndata: " + AGENT.encode() + b"\n\n"
 
 
 def serve_stream(arena: FakeArena, stream: Stream) -> None:
-    arena.routes[("GET", TRACES)] = page({"id": "01JS0000000000000000000001"})
+    arena.routes[("GET", TRACES)] = page(SESSION_VIEW)
     arena.routes[("GET", f"{TRACES}/stream")] = stream
 
 
@@ -974,7 +985,7 @@ def test_a_new_agent_command_prints_the_reply_as_json(
 ) -> None:
     """Promise 14: ``--json`` prints the reply, as the group's siblings do."""
     serve_named_items(arena)
-    reply = {"id": "01JZ0000000000000000000009", "name": "reply"}
+    reply = {**ANY_WRITE, "id": "01JZ0000000000000000000009", "name": "reply"}
     arena.routes[(method, path)] = reply
 
     result = arena.agent(*args, json_output=True)
@@ -1163,7 +1174,7 @@ def test_eval_model_flag_is_gone(arena: FakeArena, command: tuple[str, ...]) -> 
     assert arena.writes() == []
 
 
-# An AgentView.
+# A CreatedAgentView.
 CREATED = {
     "id": AGENT,
     "name": "support-b",
@@ -1171,11 +1182,14 @@ CREATED = {
     "description": None,
     "urlHost": "support-b.arena.test",
     "piiRedaction": True,
+    "recordTraces": True,
     "currentDeploymentId": None,
     "deploymentPhase": None,
     "archivedAt": None,
     "createdAt": "2026-12-14T10:00:00Z",
     "url": None,
+    "firstDeployment": None,
+    "orgFirstDeployment": False,
 }
 
 

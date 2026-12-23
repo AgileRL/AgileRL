@@ -31,24 +31,41 @@ from agilerl.cli_common import (
     Settings,
     agent_command,
     agent_id,
+    agent_names,
     agent_path,
     arena,
-    call,
     confirm,
     emit_page,
     read_manifest,
+    suggested,
     unshare,
     window_options,
     yes_option,
 )
 from agilerl.cli_data import EXISTING_FILE
+from agilerl.cli_data_views import (
+    COLUMN_STAT_COLUMNS,
+    DATASET_COLUMNS,
+    DATASET_USE_COLUMNS,
+    DATASET_VERSION_COLUMNS,
+    TRACE_VERSION_COLUMNS,
+    dataset_lines,
+    file_heading,
+    shared_with,
+)
 from agilerl.client import ArenaClient, JsonValue
 from agilerl.exceptions import ArenaAPIError, ArenaConflictError
+from agilerl.formatting import printable, status, yes
 from agilerl.output import (
+    Lines,
+    emit_change,
     emit_done,
+    emit_lines,
     emit_result,
-    held_out_shown,
+    emit_rows,
     json_output_enabled,
+    print_json,
+    print_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -119,25 +136,29 @@ def datasets_list(settings: Settings, agent: str) -> None:
     """List the agent's datasets."""
     with arena(settings) as client:
         datasets = client.request("GET", agent_path(agent, "datasets"))
-    if not json_output_enabled():
-        datasets = [
-            {**dataset, "phase": dataset_phase_text(dataset)} for dataset in datasets
-        ]
-    emit_result(datasets, columns=["name", "kind", "source", "phase", "rowCount", "id"])
+    emit_rows(datasets, datasets, DATASET_COLUMNS)
 
 
-def dataset_phase_text(dataset: dict) -> str:
-    """A dataset's phase as its row shows it, with how far an unfinished one is.
+def skipped_command(dataset: dict, agent: str | None = None) -> str:
+    """The command that downloads a dataset's skipped rows.
 
-    :param dataset: A ``DatasetView``.
-    :return: The phase, such as ``Validating: Replacing personal data with tags: 1,015 of 15,806 rows``.
+    :param dataset: Arena's ``DatasetView``.
+    :param agent: The agent whose dataset it is, when it is another's.
+    :return: The command.
     """
-    if dataset["phase"] not in {"Importing", "Validating"}:
-        return dataset["phase"]
-    ready = next((c for c in dataset["conditions"] if c["type"] == "Ready"), None)
-    if ready is None or not ready["message"]:
-        return dataset["phase"]
-    return f"{dataset['phase']}: {ready['message']}"
+    return suggested("datasets", "skipped", dataset["name"], agent=agent)
+
+
+def emit_changed_dataset(dataset: dict, agent: str | None = None) -> None:
+    """Print a dataset a command made or changed, and the command that shows it while it isn't ready.
+
+    :param dataset: Arena's ``DatasetView``.
+    :param agent: The agent whose dataset it is, when it is another's.
+    """
+    emit_lines(dataset, lambda: dataset_lines(dataset, skipped_command(dataset, agent)))
+    if dataset["phase"] not in ("Ready", "Failed") and not json_output_enabled():
+        show = suggested("datasets", "show", dataset["name"], agent=agent)
+        print_text(f"Next: {show}")
 
 
 @datasets_group.command("show")
@@ -147,7 +168,23 @@ def dataset_phase_text(dataset: dict) -> str:
 def datasets_show(settings: Settings, agent: str, dataset: str) -> None:
     """Show DATASET."""
     with arena(settings) as client:
-        emit_result(client.request("GET", dataset_path(client, agent, dataset)))
+        view = client.request("GET", dataset_path(client, agent, dataset))
+        emit_lines(view, lambda: shown_dataset_lines(client, view))
+
+
+def shown_dataset_lines(client: ArenaClient, dataset: dict) -> Lines:
+    """What ``arena agent datasets show`` shows.
+
+    :param client: The client.
+    :param dataset: Arena's ``DatasetView``.
+    :return: The lines, with the names of the agents it is shared with.
+    """
+    names = agent_names(client) if dataset["sharedWith"] else {}
+    return [
+        *dataset_lines(dataset, skipped_command(dataset)),
+        ("Shared with", shared_with(dataset, names)),
+        ("ID", dataset["id"]),
+    ]
 
 
 @datasets_group.command("upload")
@@ -193,7 +230,7 @@ def datasets_upload(
             if isinstance(stop.__cause__, UploadUnresolvedError):
                 raise stop.__cause__ from None
             raise
-        emit_result(dataset)
+    emit_changed_dataset(dataset)
 
 
 class UploadUnresolvedError(ArenaAPIError):
@@ -252,7 +289,7 @@ def upload_new_dataset(
             logger.warning(
                 "Dataset %s has no file, but couldn't be deleted: %s",
                 dataset["id"],
-                exc,
+                printable(str(exc)),
             )
         else:
             if on_deleted:
@@ -746,7 +783,9 @@ def datasets_import(
             "split": split,
         },
     }
-    call(settings, "POST", agent_path(agent, "datasets"), json=body)
+    with arena(settings) as client:
+        imported = client.request("POST", agent_path(agent, "datasets"), json=body)
+    emit_changed_dataset(imported)
 
 
 @datasets_group.command("archive")
@@ -782,7 +821,8 @@ def datasets_update(
     body = name_description_patch(name, description)
     with arena(settings) as client:
         path = dataset_path(client, agent, dataset)
-        emit_result(client.request("PATCH", path, json=body))
+        updated = client.request("PATCH", path, json=body)
+    emit_changed_dataset(updated)
 
 
 @datasets_group.command("preview")
@@ -807,7 +847,7 @@ def datasets_preview(
     else:
         emit_page(preview, "rows")
     if not json_output_enabled():
-        console.print(f"From {preview['file']}.")
+        print_text(f"From {preview['file']}.", err=True)
         print_unsealed_error(preview)
         print_left_out(preview)
 
@@ -817,9 +857,9 @@ def print_unsealed_error(page: dict) -> None:
 
     :param page: A ``preview`` or ``rows`` reply.
     """
-    # Arena's text, never Rich markup. Older Arenas don't send the field.
+    # Older Arenas don't send the field.
     if page.get("unsealedError"):
-        error_console.print(escape(page["unsealedError"]))
+        print_text(page["unsealedError"], err=True)
 
 
 def print_left_out(page: dict) -> None:
@@ -833,7 +873,7 @@ def print_left_out(page: dict) -> None:
         noun, rest = LEFT_OUT_REASONS.get(reason, ("conversation", f"({reason})"))
         if count != 1:
             noun += "s"
-        console.print(f"Left out: {count:,} {noun} {escape(rest)}")
+        print_text(f"Left out: {count:,} {noun} {rest}", err=True)
 
 
 @datasets_group.command("skipped")
@@ -885,9 +925,10 @@ def datasets_copy(
     with arena(settings) as client:
         path = dataset_path(client, agent, dataset, "copy")
         body = given(toAgentId=agent_id(client, to_agent), name=as_name, window=window)
-        emit_result(
-            client.request("POST", path, json=body, min_timeout=COPY_TIMEOUT_SECONDS)
+        copied = client.request(
+            "POST", path, json=body, min_timeout=COPY_TIMEOUT_SECONDS
         )
+    emit_changed_dataset(copied, to_agent)
 
 
 @datasets_group.command("retry")
@@ -897,9 +938,8 @@ def datasets_copy(
 def datasets_retry(settings: Settings, agent: str, dataset: str) -> None:
     """Check or import DATASET again after it failed."""
     with arena(settings) as client:
-        emit_result(
-            client.request("POST", dataset_path(client, agent, dataset, "retry"))
-        )
+        retried = client.request("POST", dataset_path(client, agent, dataset, "retry"))
+    emit_changed_dataset(retried)
 
 
 @datasets_group.command("usage")
@@ -910,16 +950,10 @@ def datasets_usage(settings: Settings, agent: str, dataset: str) -> None:
     """List the training runs and evaluations that use DATASET, newest first."""
     with arena(settings) as client:
         usage = client.request("GET", dataset_path(client, agent, dataset, "usage"))
-    if json_output_enabled():
-        emit_result(usage)
-        return
-    rows = [{"kind": "run", **run} for run in usage["runs"]] + [
-        {"kind": "eval", **evaluation} for evaluation in usage["evals"]
+    rows = [{"what": "run", **run} for run in usage["runs"]] + [
+        {"what": "eval", **evaluation} for evaluation in usage["evals"]
     ]
-    emit_result(
-        rows,
-        columns=["kind", "id", "name", "phase", "ended", "datasetVersion", "createdAt"],
-    )
+    emit_rows(usage, rows, DATASET_USE_COLUMNS)
 
 
 @datasets_group.command("stats")
@@ -933,40 +967,17 @@ def datasets_stats(settings: Settings, agent: str, dataset: str) -> None:
             "columnStats"
         ]
     if json_output_enabled():
-        emit_result(stats)
+        print_json(stats)
         return
     if stats is None:
         console.print(
             "No column stats: its rows are not checked yet, or it is made of traces Arena saved."
         )
         return
-    rows = [
-        {
-            **column,
-            "topValues": ", ".join(
-                f"{value['value']} ({value['rows']})"
-                for value in column["topValues"] or []
-            ),
-        }
-        for column in stats["columns"]
-    ]
-    emit_result(
-        rows,
-        columns=[
-            "name",
-            "role",
-            "valueCount",
-            "nullCount",
-            "minChars",
-            "maxChars",
-            "meanChars",
-            "topValues",
-        ],
-    )
+    emit_rows(stats, stats["columns"], COLUMN_STAT_COLUMNS)
     if stats["modelVersions"]:
-        emit_result(
-            stats["modelVersions"], columns=["modelVersion", "sessions", "rows"]
-        )
+        click.echo()
+        emit_rows(stats, stats["modelVersions"], TRACE_VERSION_COLUMNS)
 
 
 def dataset_id(client: ArenaClient, agent: str, dataset: str) -> str:
@@ -1009,7 +1020,8 @@ def datasets_share(
     with arena(settings) as client:
         path = dataset_path(client, agent, dataset, "share")
         body = {"toAgentId": agent_id(client, to_agent), "name": as_name}
-        emit_result(client.request("POST", path, json=body))
+        shared = client.request("POST", path, json=body)
+    emit_changed_dataset(shared, to_agent)
 
 
 @datasets_group.command("unshare")
@@ -1164,42 +1176,7 @@ def datasets_versions(settings: Settings, agent: str, name: str) -> None:
         versions = client.request(
             "GET", agent_path(agent, "datasets", dataset, "versions")
         )
-    if not json_output_enabled():
-        versions = [
-            {
-                **held_out_shown(version),
-                "sessions": session_split_text(version["sessions"]),
-            }
-            for version in versions
-        ]
-    emit_result(
-        versions,
-        columns=[
-            "reference",
-            "heldOutFraction",
-            "heldOutRows",
-            "sessions",
-            "overrideCount",
-            "splitChanged",
-            "isCurrent",
-            "createdAt",
-            "warning",
-        ],
-    )
-
-
-def session_split_text(split: dict | None) -> str | None:
-    """A version's session split as one table cell.
-
-    :param split: The version's ``sessions``, or ``None``.
-    :return: Its text, or ``None``.
-    """
-    if split is None:
-        return None
-    return (
-        f"{split['total']} (about {split['training']} training, "
-        f"{split['heldOut']} held out)"
-    )
+    emit_rows(versions, versions, DATASET_VERSION_COLUMNS)
 
 
 @datasets_group.command("rows")
@@ -1250,15 +1227,15 @@ def datasets_rows(
         found = page["rows"]
         extra: dict[str, list] = {
             "Row key": [row["rowKey"] for row in found],
-            "Pinned": [row["pinned"] for row in found],
+            "Pinned": [yes(row["pinned"]) for row in found],
         }
         if any(row.get("state") for row in found):
-            extra["State"] = [row.get("state") for row in found]
+            extra["State"] = [status(row.get("state")) for row in found]
         emit_display(page["columns"], [row["row"] for row in found], extra)
     else:
         print_stored_rows(page)
     if page["nextCursor"] is not None:
-        console.print(f"More rows: --cursor {page['nextCursor']}")
+        print_text(f"More rows: --cursor {page['nextCursor']}", err=True)
     print_unsealed_error(page)
     print_left_out(page)
 
@@ -1268,17 +1245,17 @@ def print_stored_rows(page: dict) -> None:
 
     :param page: A ``rows`` reply.
     """
-    rows = [
+    emit_rows(
+        page,
+        page["rows"],
         {
-            "key": found["rowKey"],
-            "side": found["side"],
-            "pinned": found["pinned"],
-            "state": found.get("state"),
-            "first message": first_user_text(found["row"]),
-        }
-        for found in page["rows"]
-    ]
-    emit_result(rows, columns=["key", "side", "pinned", "state", "first message"])
+            "Key": lambda found: found["rowKey"],
+            "Side": lambda found: status(found["side"]),
+            "Pinned": lambda found: yes(found["pinned"]),
+            "State": lambda found: status(found.get("state")),
+            "First message": lambda found: first_user_text(found["row"]),
+        },
+    )
 
 
 @datasets_group.command("show-row")
@@ -1297,13 +1274,18 @@ def datasets_show_row(settings: Settings, agent: str, name: str, key: str) -> No
     if not page["rows"]:
         msg = f"No row {key!r} in {name}."
         raise click.ClickException(msg)
-    if page.get("columns") and not json_output_enabled():
-        pinned = {"Pinned": [row["pinned"] for row in page["rows"]]}
+    raw = json_output_enabled()
+    if page.get("columns") and not raw:
+        pinned = {"Pinned": [yes(row["pinned"]) for row in page["rows"]]}
         emit_display(page["columns"], [row["row"] for row in page["rows"]], pinned)
         return
     emit_result(
         [
-            {**row["row"], "side": row["side"], "pinned": row["pinned"]}
+            {
+                **row["row"],
+                "side": row["side"] if raw else status(row["side"]),
+                "pinned": row["pinned"] if raw else yes(row["pinned"]),
+            }
             for row in page["rows"]
         ]
     )
@@ -1335,7 +1317,7 @@ def new_version(
             if page["rows"]:
                 continue
             if page.get("unsealedError"):
-                msg = f"Can't tell whether {key!r} has a row, so nothing was changed: {page['unsealedError']}"
+                msg = f"Can't tell whether {key!r} has a row, so nothing was changed: {printable(page['unsealedError'])}"
                 raise click.ClickException(msg)
             missing.append(key)
         if missing:
@@ -1347,7 +1329,9 @@ def new_version(
         created = client.request(
             "POST", agent_path(agent, "datasets", dataset, "versions"), json=body
         )
-    emit_result(created if json_output_enabled() else held_out_shown(created))
+    emit_change(created, f"Saved {file_heading(created)}.")
+    if created["warning"] and not json_output_enabled():
+        print_text(created["warning"], err=True)
 
 
 PIN_STATES = {

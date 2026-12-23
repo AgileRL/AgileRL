@@ -15,6 +15,7 @@ from click.testing import CliRunner, Result
 from agilerl import cli_common
 from agilerl.cli import main
 from agilerl.client import ArenaClient
+from tests.arena_views import DATASET_VERSION_VIEW
 
 AGENT = "01JA0000000000000000000001"
 DATASET = "01JD0000000000000000000001"
@@ -28,12 +29,10 @@ class FakeArena:
 
     def __init__(
         self,
-        held_out: dict[str, object] | None = None,
         unsealed_error: str | None = None,
     ) -> None:
         self.bodies: list[object] = []
         self.unsealed_error = unsealed_error
-        self.held_out = held_out or {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if (request.method, request.url.path) == ("GET", DATASETS):
@@ -49,17 +48,18 @@ class FakeArena:
             return httpx.Response(200, json=page)
         assert (request.method, request.url.path) == ("POST", VERSIONS)
         self.bodies.append(json.loads(request.content))
-        return httpx.Response(201, json={"reference": "calls:v2", **self.held_out})
+        return httpx.Response(
+            201, json={**DATASET_VERSION_VIEW, "reference": "calls:v2"}
+        )
 
 
 def run(
     args: list[str],
     monkeypatch: pytest.MonkeyPatch,
-    held_out: dict[str, object] | None = None,
     unsealed_error: str | None = None,
 ) -> tuple[Result, FakeArena]:
-    """Run ``agent datasets ARGS`` against a fake Arena whose new version has ``held_out`` and whose rows route reports ``unsealed_error``."""
-    fake = FakeArena(held_out, unsealed_error)
+    """Run ``agent datasets ARGS`` against a fake Arena whose rows route reports ``unsealed_error``."""
+    fake = FakeArena(unsealed_error)
 
     def client(**_: object) -> ArenaClient:
         built = ArenaClient(api_key="cli-key", base_url="https://arena.test")
@@ -109,20 +109,6 @@ def test_split_sets_the_fraction_and_reshuffles(
 
     assert result.exit_code == 0, result.output
     assert fake.bodies == [{"heldOutFraction": 0.3, "reshuffle": True}]
-
-
-@pytest.mark.parametrize(("estimated", "shown"), [(True, "about 3"), (False, "3")])
-def test_split_shows_an_estimated_held_out_count_as_about_that_many(
-    estimated: bool, shown: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """AF14.410: Arena's estimate of a version's held-out rows reads "about N"; a count reads N."""
-    held_out = {"heldOutRows": 3, "heldOutRowsEstimated": estimated}
-
-    result, _ = run(["split", "calls", "--fraction", "0.5"], monkeypatch, held_out)
-
-    assert result.exit_code == 0, result.output
-    assert f"heldOutRows: {shown}" in result.output.splitlines()
-    assert "heldOutRowsEstimated" not in result.output
 
 
 def test_split_with_a_file_sends_the_files_split_and_overrides(

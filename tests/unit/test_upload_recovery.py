@@ -78,7 +78,7 @@ def test_a_file_in_parts_completes_with_each_parts_etag_and_no_receipt_header(
         client_for(fake), DATASET_PATH, big_file
     )
 
-    assert uploaded == {"id": DATASET, "fileName": "big.csv"}
+    assert uploaded == HOLDS_FILE[1]
     assert fake.steps() == ["start", "part 1", "part 2", "complete"]
     [start] = fake.of("start")
     assert "Arena-Upload-Receipts" not in start.headers

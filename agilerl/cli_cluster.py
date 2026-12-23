@@ -238,7 +238,7 @@ def cluster_show(settings: Settings, cluster_id: str) -> None:
         # A cluster whose operator never reported has no health to read.
         with suppress(ArenaError):
             checks = client.request("GET", cluster_path(cluster_id, "health"))["checks"]
-    emit_lines(cluster, cluster_lines(cluster, checks))
+    emit_lines(cluster, lambda: cluster_lines(cluster, checks))
 
 
 @clusters_group.command("providers")

@@ -15,6 +15,7 @@ from agilerl import cli_common
 from agilerl.cli import main
 from agilerl.cli_datasets import COPY_TIMEOUT_SECONDS
 from agilerl.client import ArenaClient
+from tests.arena_views import ANY_WRITE
 
 AGENT = "01JA0000000000000000000001"
 OTHER_AGENT = "01JA0000000000000000000002"
@@ -59,6 +60,7 @@ class FakeArena:
         if request.method == "DELETE":
             return httpx.Response(204)
         reply = {
+            **ANY_WRITE,
             "id": DEPLOYMENT,
             "revision": 3,
             "phase": "Pending",

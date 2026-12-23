@@ -5,15 +5,14 @@
 
 from __future__ import annotations
 
-import json
+from collections.abc import Iterator
 
-import httpx
 import pytest
 from click.testing import CliRunner, Result
 
-from agilerl import cli_common
 from agilerl.cli import main
-from agilerl.client import ArenaClient
+from tests.arena_views import SETTINGS_VIEW
+from tests.test_cli_command_cleanup import ROOT, FakeArena, serve
 
 AGENT = "01M9GAHVHDQZVN1M3XCMH0259N"
 
@@ -40,53 +39,33 @@ def test_session_idle_minutes_outside_1_to_1440_is_refused_before_any_request(
     assert "1<=x<=1440" in result.output
 
 
-SETTINGS = {
-    "spendCapUsdMonth": None,
-    "rateLimitRpm": None,
-    "piiRedaction": True,
-    "harness": None,
-    "sessionIdleMinutes": None,
-    "recordTraces": True,
-}
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    yield from serve(FakeArena())
 
 
-def patches(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> list[object]:
-    """Run ``arena agent settings --agent AGENT ARGS`` against a fake Arena; the bodies it PATCHed."""
-    sent: list[object] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        if request.method == "PATCH":
-            sent.append(json.loads(request.content))
-        return httpx.Response(200, json=SETTINGS)
-
-    def client(**_: object) -> ArenaClient:
-        built = ArenaClient(api_key="cli-key", base_url="https://arena.test")
-        built.http = httpx.Client(
-            base_url="https://arena.test/api", transport=httpx.MockTransport(answer)
-        )
-        return built
-
-    monkeypatch.setattr(cli_common, "ArenaClient", client)
-    result = run(args)
+def patches(arena: FakeArena, *args: str) -> list[object]:
+    """Run ``arena agent settings ARGS`` against ``arena``; the bodies it PATCHed."""
+    path = f"{ROOT}/settings"
+    arena.routes[("PATCH", path)] = SETTINGS_VIEW
+    result = arena.agent("settings", *args)
     assert result.exit_code == 0, result.output
-    return sent
+    return [
+        body
+        for method, sent_to, body in arena.writes()
+        if (method, sent_to) == ("PATCH", path)
+    ]
 
 
-def test_no_record_traces_patches_record_traces_false(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert patches(monkeypatch, ["--no-record-traces"]) == [{"recordTraces": False}]
+def test_no_record_traces_patches_record_traces_false(arena: FakeArena) -> None:
+    assert patches(arena, "--no-record-traces") == [{"recordTraces": False}]
 
 
-def test_record_traces_patches_record_traces_true(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert patches(monkeypatch, ["--record-traces"]) == [{"recordTraces": True}]
+def test_record_traces_patches_record_traces_true(arena: FakeArena) -> None:
+    assert patches(arena, "--record-traces") == [{"recordTraces": True}]
 
 
 def test_leaving_out_both_record_traces_flags_sends_no_record_traces(
-    monkeypatch: pytest.MonkeyPatch,
+    arena: FakeArena,
 ) -> None:
-    sent = patches(monkeypatch, ["--rate-limit", "60"])
-
-    assert sent == [{"rateLimitRpm": 60}]
+    assert patches(arena, "--rate-limit", "60") == [{"rateLimitRpm": 60}]

@@ -445,16 +445,20 @@ def test_a_list_not_yet_moved_keeps_its_field_names_in_the_compact_drawing(
 def test_an_object_not_yet_moved_keeps_its_field_names_in_the_compact_drawing(
     arena: FakeArena,
 ) -> None:
-    arena.routes[("GET", f"{ROOT}/managed-usage")] = {
-        "window": "30d",
-        "calls": 3,
-        "spendUsd": 1.005,
+    arena.routes[("GET", f"{ROOT}/model-versions/{VERSION}")] = {
+        "displayName": "sft, best",
+        "baseModel": "Qwen/Qwen3.6-35B-A3B",
+        "inRegistry": True,
     }
 
-    result = arena.agent("managed-usage")
+    result = arena.agent("model-versions", "show", VERSION)
 
     assert result.exit_code == 0, result.output
-    assert result.stdout == "window: 30d\ncalls: 3\nspendUsd: 1.005\n"
+    assert result.stdout.splitlines() == [
+        "displayName: sft, best",
+        "baseModel: Qwen/Qwen3.6-35B-A3B",
+        "inRegistry: True",
+    ]
 
 
 def test_runs_logs_in_a_pipe_prints_each_log_line_on_its_own(

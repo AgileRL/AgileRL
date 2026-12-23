@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,25 +19,44 @@ from agilerl.cli_common import (
     Settings,
     agent_command,
     agent_id,
+    agent_names,
     agent_path,
     arena,
-    call,
     confirm,
     emit_deployment,
-    emit_page,
+    emit_page_rows,
     page_options,
     paged_id,
     post_confirming_price,
+    suggested,
     unshare,
     yes_option,
 )
+from agilerl.cli_data_views import (
+    ENVIRONMENT_VERSION_COLUMNS,
+    FILE_VERSION_COLUMNS,
+    JUDGE_COLUMNS,
+    check_failure,
+    environment_columns,
+    environment_lines,
+    environment_version_lines,
+    file_columns,
+    file_heading,
+    refusal,
+)
 from agilerl.client import ArenaClient, segment
 from agilerl.env_versions import image_command, upload_files, version_body
+from agilerl.exceptions import ArenaError
 from agilerl.output import (
     JSON_OUTPUT_META_KEY,
+    Lines,
+    emit_change,
     emit_done,
-    emit_result,
+    emit_lines,
+    emit_rows,
     json_output_enabled,
+    print_json,
+    print_text,
 )
 
 EXISTING_FILE = click.Path(exists=True, dir_okay=False, path_type=Path)
@@ -128,7 +148,7 @@ def env_list(
             agent_path(agent, "environments"),
             params=params,
         )
-    emit_page(page, "items")
+    emit_page_rows(page, environment_columns(page["items"]))
 
 
 @environments_group.command("show")
@@ -138,7 +158,27 @@ def env_list(
 def env_show(settings: Settings, agent: str, env: str) -> None:
     """Show environment ENV."""
     with arena(settings) as client:
-        emit_result(client.request("GET", environment_path(client, agent, env)))
+        path = environment_path(client, agent, env)
+        view = client.request("GET", path)
+        emit_lines(view, lambda: shown_environment_lines(client, path, view))
+
+
+def shown_environment_lines(client: ArenaClient, path: str, view: dict) -> Lines:
+    """What ``arena agent environments show`` shows.
+
+    :param client: The client.
+    :param path: The environment's route.
+    :param view: Arena's ``EnvironmentView``.
+    :return: The lines, with the names of its current version and of the agents it is shared with.
+    """
+    version = view["currentVersionId"]
+    if version:
+        # The id stands in for a name that can't be read.
+        with suppress(ArenaError):
+            current = client.request("GET", f"{path}/versions/{version}")
+            version = current["versionName"]
+    names = agent_names(client) if view["sharedWith"] else {}
+    return environment_lines(view, version, names)
 
 
 @environments_group.command("create")
@@ -156,7 +196,10 @@ def env_create(
 ) -> None:
     """Create environment NAME, with no versions yet."""
     body = {"name": name, "description": description, "multiAgent": multi_agent}
-    call(settings, "POST", agent_path(agent, "environments"), json=body)
+    with arena(settings) as client:
+        created = client.request("POST", agent_path(agent, "environments"), json=body)
+    add = suggested("environments", "versions", "add", created["name"], "VERSION")
+    emit_change(created, f"Created {created['name']}.\nNext: {add}")
 
 
 @environments_group.command("update")
@@ -176,7 +219,8 @@ def env_update(
     body = name_description_patch(name, description)
     with arena(settings) as client:
         path = environment_path(client, agent, env)
-        emit_result(client.request("PATCH", path, json=body))
+        updated = client.request("PATCH", path, json=body)
+    emit_change(updated, f"Updated {updated['name']}.")
 
 
 @environments_group.command("archive")
@@ -205,7 +249,8 @@ def env_share(
     with arena(settings) as client:
         path = f"{environment_path(client, agent, env)}/share"
         body = {"toAgentId": agent_id(client, to_agent), "name": as_name}
-        emit_result(client.request("POST", path, json=body))
+        shared = client.request("POST", path, json=body)
+    emit_change(shared, f"Shared {env}.")
 
 
 @environments_group.command("unshare")
@@ -238,7 +283,8 @@ def env_set_current(settings: Settings, agent: str, env: str, version: str) -> N
     with arena(settings) as client:
         path = environment_path(client, agent, env)
         body = {"versionId": version_id(client, path, version)}
-        emit_result(client.request("PUT", f"{path}/current-version", json=body))
+        changed = client.request("PUT", f"{path}/current-version", json=body)
+    emit_change(changed, f"{version} is now {env}'s current version.")
 
 
 @environments_group.group("versions")
@@ -279,7 +325,7 @@ def env_versions_list(
             f"{environment_path(client, agent, env)}/versions",
             params=params,
         )
-    emit_page(page, "items")
+    emit_page_rows(page, ENVIRONMENT_VERSION_COLUMNS)
 
 
 @env_versions_group.command("show")
@@ -291,7 +337,8 @@ def env_versions_show(settings: Settings, agent: str, env: str, version: str) ->
     """Show version VERSION of environment ENV."""
     with arena(settings) as client:
         path = env_version_path(client, agent, env, version)
-        emit_result(client.request("GET", path))
+        view = client.request("GET", path)
+    emit_lines(view, lambda: environment_version_lines(view))
 
 
 @env_versions_group.command("rebuild-image")
@@ -317,7 +364,8 @@ def env_versions_rebuild_image(
     with arena(settings) as client:
         path = env_version_path(client, agent, env, version, "sandbox-image")
         confirm(f"Rebuild {version}'s sandbox image?", yes)
-        emit_result(client.request("POST", path, params={"compute": compute}))
+        rebuilt = client.request("POST", path, params={"compute": compute})
+    emit_change(rebuilt, f"Rebuilding {version}'s sandbox image.")
 
 
 @env_versions_group.command("delete")
@@ -349,7 +397,22 @@ def env_versions_archive(
     with arena(settings) as client:
         path = env_version_path(client, agent, env, version, "archive")
         confirm(f"Archive version {version} of {env}? Training can't use it.", yes)
-        emit_result(client.request("POST", path))
+        archived = client.request("POST", path)
+    emit_change(archived, f"Archived {version}.")
+
+
+def emit_new_version(created: dict, said: str, env: str) -> None:
+    """Print the environment version a command made, and the command that shows it.
+
+    :param created: Arena's ``VersionView``.
+    :param said: What the command did, before the version's name.
+    :param env: The version's environment, as the user named it.
+    """
+    name = created["versionName"]
+    show = suggested("environments", "versions", "show", env, name)
+    emit_change(created, f"{said} {name}.\nNext: {show}")
+    if created.get("checkRefusal") and not json_output_enabled():
+        print_text(created["checkRefusal"], err=True)
 
 
 @env_versions_group.command("add")
@@ -429,7 +492,8 @@ def env_versions_add(
     with arena(settings) as client:
         path = environment_path(client, agent, env)
         if files_dir is None:
-            emit_result(client.request("POST", f"{path}/versions", json=body))
+            created = client.request("POST", f"{path}/versions", json=body)
+            emit_new_version(created, "Added", env)
             return
         # The upload route sets sourceKind itself and reads JSON-valued fields as JSON text.
         del body["sourceKind"]
@@ -441,9 +505,10 @@ def env_versions_add(
             ("files", (relative, file.read_bytes()))
             for relative, file in upload_files(files_dir)
         ]
-        emit_result(
-            client.request("POST", f"{path}/versions/upload", data=form, files=files)
+        created = client.request(
+            "POST", f"{path}/versions/upload", data=form, files=files
         )
+    emit_new_version(created, "Added", env)
 
 
 @env_versions_group.command("copy")
@@ -471,7 +536,8 @@ def env_versions_copy(
         if to_environment is not None:
             body["toEnvironmentId"] = environment_id(client, agent, to_environment)
         copy_path = env_version_path(client, agent, env, version, "copy")
-        emit_result(client.request("POST", copy_path, json=body))
+        copied = client.request("POST", copy_path, json=body)
+    emit_new_version(copied, "Copied to", to_environment or env)
 
 
 def file_reference(reference: str) -> tuple[str, ...]:
@@ -562,13 +628,11 @@ def save(settings: Settings, path: str, body: dict[str, object]) -> None:
     """
     with arena(settings) as client:
         saved = client.request("POST", path, json=body)
-    refusal = saved.get("checkRefusal") or saved.get("trainingRefusal")
-    if not json_output_enabled():
-        saved.pop("checkRefusal", None)
-        saved.pop("trainingRefusal", None)
-    emit_result(saved)
-    if refusal:
-        click.echo(refusal, err=True)
+    entrypoint = saved["metadata"].get("entrypoint")
+    scorer = f", scoring with {entrypoint}" if entrypoint else ""
+    emit_change(saved, f"Saved {file_heading(saved)}{scorer}.")
+    if refusal(saved):
+        print_text(refusal(saved), err=True)
 
 
 def add_contract_commands(
@@ -591,8 +655,11 @@ def add_contract_commands(
     @agent_command
     @click.pass_obj
     def set_current(settings: Settings, agent: str, name: str, version: str) -> None:
-        body = {"version": version_number(version)}
-        call(settings, "PUT", agent_path(agent, route, name, "current"), json=body)
+        number = version_number(version)
+        with arena(settings) as client:
+            path = agent_path(agent, route, name, "current")
+            changed = client.request("PUT", path, json={"version": number})
+        emit_change(changed, f"{name}:v{number} is now the current version.")
 
     @group.command(
         "label",
@@ -628,7 +695,10 @@ def add_contract_commands(
         if not body:
             msg = "Pass --title, --tag, --clear-title or --no-tags."
             raise click.UsageError(msg)
-        call(settings, "PATCH", agent_path(agent, route, name), json=body)
+        with arena(settings) as client:
+            path = agent_path(agent, route, name)
+            changed = client.request("PATCH", path, json=body)
+        emit_change(changed, f"Updated {name}.")
 
     version_help = (
         f"Archive VERSION (vN or N) of {noun} NAME: it stays readable as NAME:vN "
@@ -650,12 +720,15 @@ def add_contract_commands(
     ) -> None:
         if version is None:
             confirm(f"Archive {noun} {name}?", yes)
-            call(settings, "POST", agent_path(agent, route, name, "archive"))
-            return
-        number = version_number(version)
-        confirm(f"Archive {name}:v{number}? It can't be made current again.", yes)
-        parts = (name, "versions", str(number), "archive")
-        call(settings, "POST", agent_path(agent, route, *parts))
+            parts, said = (name, "archive"), name
+        else:
+            number = version_number(version)
+            confirm(f"Archive {name}:v{number}? It can't be made current again.", yes)
+            parts = (name, "versions", str(number), "archive")
+            said = f"{name}:v{number}"
+        with arena(settings) as client:
+            archived = client.request("POST", agent_path(agent, route, *parts))
+        emit_change(archived, f"Archived {said}.")
 
 
 def versioned_file_group(
@@ -695,7 +768,9 @@ def versioned_file_group(
     @agent_command
     @click.pass_obj
     def list_files(settings: Settings, agent: str) -> None:
-        call(settings, "GET", agent_path(agent, route))
+        with arena(settings) as client:
+            files = client.request("GET", agent_path(agent, route))
+        emit_rows(files, files, file_columns(files))
 
     @group.command("create", help=f"Create {noun} NAME from --file (version 1).")
     @click.argument("name")
@@ -747,7 +822,10 @@ def versioned_file_group(
     @agent_command
     @click.pass_obj
     def versions(settings: Settings, agent: str, name: str) -> None:
-        call(settings, "GET", agent_path(agent, route, name, "versions"))
+        with arena(settings) as client:
+            path = agent_path(agent, route, name, "versions")
+            saved = client.request("GET", path)
+        emit_rows(saved, saved, FILE_VERSION_COLUMNS)
 
     show_help = f"Print {noun} NAME, or NAME:vN" + (
         f"; NAME:v0 is the built-in {noun}." if builtin_route is not None else "."
@@ -767,9 +845,16 @@ def versioned_file_group(
             else:
                 version = client.request("GET", agent_path(agent, route, *parts))
         if json_output_enabled():
-            emit_result(version)
-        else:
-            click.echo(version["body"])
+            print_json(version)
+            return
+        if "reference" in version:
+            # On stderr, so ``show NAME > FILE`` saves the file alone.
+            print_text(file_heading(version), err=True)
+            check = version["check"] or {}
+            if check.get("state") == "failed":
+                why = check_failure(check.get("details"))
+                print_text(f"Check failed {why}".rstrip(), err=True)
+        click.echo(version["body"])
 
     add_contract_commands(group, route, noun, archive_whole)
     return group
@@ -998,4 +1083,15 @@ rubric_group = versioned_file_group(
 @click.pass_obj
 def rubric_judge_options(settings: Settings, agent: str) -> None:
     """List the judges a rubric can use: managed models, own-key providers and secrets."""
-    call(settings, "GET", agent_path(agent, "rubrics", "judge-options"))
+    with arena(settings) as client:
+        options = client.request("GET", agent_path(agent, "rubrics", "judge-options"))
+    emit_rows(options, options["managed"], JUDGE_COLUMNS)
+    if json_output_enabled():
+        return
+    if options["own_key_providers"]:
+        print_text(f"Own key: {', '.join(options['own_key_providers'])}")
+    if options["secrets"]:
+        secrets = ", ".join(secret["name"] for secret in options["secrets"])
+        print_text(f"Secrets: {secrets}")
+    if options["judge_blocked_reason"]:
+        print_text(options["judge_blocked_reason"])

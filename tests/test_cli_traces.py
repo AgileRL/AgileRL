@@ -6,76 +6,260 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from typing import Any
 
 import httpx
 import pytest
-from click.testing import CliRunner, Result
 
-from agilerl import cli_common
-from agilerl.cli import main
-from agilerl.client import ArenaClient
+from tests.arena_views import AGENT, SESSION_VIEW
+from tests.test_cli_command_cleanup import CLUSTER, ROOT, FakeArena, page, serve
 from tests.test_sdk import arena_recording
 
-AGENT = "01M9GAHVHDQZVN1M3XCMH0259N"
-SESSION = "01M9GAHVHDQZVN1M3XCMH0259P"
-PAGE = {
-    "items": [{"id": SESSION, "state": "closed", "turns": 2}],
-    "nextCursor": "c2",
-    "hasMore": True,
-}
+SESSION = SESSION_VIEW["id"]
+TRACE = f"{ROOT}/traces/{SESSION}"
+PAGE = page(SESSION_VIEW, next_cursor="c2")
 
 
-def run(
-    args: list[str], monkeypatch: pytest.MonkeyPatch, *options: str
-) -> tuple[Result, list[httpx.Request]]:
-    """Run ``arena OPTIONS agent ARGS`` against a fake Arena whose routes answer ``PAGE``."""
-    sent: list[httpx.Request] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        sent.append(request)
-        return httpx.Response(200, json=PAGE)
-
-    def client(**_: object) -> ArenaClient:
-        built = ArenaClient(api_key="cli-key", base_url="https://arena.test")
-        built.http = httpx.Client(
-            base_url="https://arena.test/api", transport=httpx.MockTransport(answer)
-        )
-        return built
-
-    monkeypatch.setattr(cli_common, "ArenaClient", client)
-    command = [*options, "agent", *args, "--agent", AGENT]
-    return CliRunner().invoke(main, command), sent
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    fake = FakeArena()
+    fake.routes[("GET", f"{ROOT}/traces")] = PAGE
+    yield from serve(fake)
 
 
-def test_traces_list_pages_the_agents_sessions(
-    monkeypatch: pytest.MonkeyPatch,
+def test_traces_list_pages_the_agents_sessions(arena: FakeArena) -> None:
+    result = arena.agent("traces", "list", "--page-size", "5", "--cursor", "c1")
+
+    assert result.exit_code == 0, result.output
+    assert arena.gets(f"{ROOT}/traces") == [{"pageSize": "5", "cursor": "c1"}]
+
+
+def test_traces_list_prints_each_sessions_last_turn_turns_and_state(
+    arena: FakeArena,
 ) -> None:
-    result, sent = run(
-        ["traces", "list", "--page-size", "5", "--cursor", "c1"], monkeypatch
+    result = arena.agent("traces", "list")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        "ID\tLast turn\tTurns\tState",
+        f"{SESSION}\t2026-12-22 09:25\t1,200\tClosed",
+    ]
+
+
+def test_traces_list_prints_the_whole_page_as_json(arena: FakeArena) -> None:
+    result = arena.agent("traces", "list", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == PAGE
+
+
+def test_traces_list_says_on_stderr_when_the_cluster_that_holds_them_is_offline(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", f"{ROOT}/traces")] = {
+        **page(),
+        "unreadableCluster": {
+            "id": CLUSTER,
+            "name": "lab-a100",
+            "reason": "offline",
+            "lastPollAt": "2026-12-22T09:25:41Z",
+        },
+    }
+
+    result = arena.agent("traces", "list")
+
+    assert result.exit_code == 0, result.output
+    assert "lab-a100" in result.stderr
+    assert "offline" in result.stderr
+
+
+def conversation(arena: FakeArena, *messages: Any) -> list[str]:
+    """The lines ``traces show`` prints of ``messages``."""
+    arena.routes[("GET", TRACE)] = {"messages": list(messages)}
+    result = arena.agent("traces", "show", SESSION)
+    assert result.exit_code == 0, result.output
+    return result.stdout.splitlines()
+
+
+def tool_call(name: str, arguments: str) -> dict[str, Any]:
+    return {
+        "id": f"call-{name}",
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def test_traces_show_prints_each_message_with_its_line_breaks(
+    arena: FakeArena,
+) -> None:
+    assert conversation(
+        arena,
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Where is A12?\nAnd B7?"},
+        {"role": "assistant", "content": "In bay 4."},
+    ) == [
+        "system: Be brief.",
+        "",
+        "user: Where is A12?",
+        "And B7?",
+        "",
+        "assistant: In bay 4.",
+    ]
+
+
+def test_traces_show_prints_a_tool_call_as_its_name_and_arguments(
+    arena: FakeArena,
+) -> None:
+    call = tool_call("lookup", '{"asset": "A12"}')
+
+    assert conversation(
+        arena,
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": "Bay 4"},
+    ) == ['assistant: lookup({"asset": "A12"})', "", "tool: Bay 4"]
+
+
+def test_traces_show_prints_each_tool_call_on_a_line_after_the_text(
+    arena: FakeArena,
+) -> None:
+    calls = [tool_call("lookup", '{"asset": "A12"}'), tool_call("clock", "{}")]
+
+    assert conversation(
+        arena, {"role": "assistant", "content": "Let me look.", "tool_calls": calls}
+    ) == ["assistant: Let me look.", 'lookup({"asset": "A12"})', "clock({})"]
+
+
+def test_traces_show_prints_only_the_role_of_a_message_with_no_text(
+    arena: FakeArena,
+) -> None:
+    assert conversation(
+        arena,
+        {"role": "user", "content": ""},
+        {"role": "assistant", "content": "Hello."},
+    ) == ["user:", "", "assistant: Hello."]
+
+
+def test_traces_show_prints_a_part_that_is_not_text_as_its_type(
+    arena: FakeArena,
+) -> None:
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    text = {"type": "text", "text": "Read this."}
+
+    assert conversation(arena, {"role": "user", "content": [text, image]}) == [
+        "user: Read this.",
+        "[image_url]",
+    ]
+
+
+def test_traces_show_prints_a_custom_tool_call_as_its_name_and_input(
+    arena: FakeArena,
+) -> None:
+    call = {
+        "id": "call-shell",
+        "type": "custom",
+        "custom": {"name": "shell", "input": "ls -la"},
+    }
+
+    assert conversation(
+        arena, {"role": "assistant", "content": None, "tool_calls": [call]}
+    ) == ["assistant: shell(ls -la)"]
+
+
+NULL_TEXT = {"type": "text", "text": None}
+
+
+@pytest.mark.parametrize(
+    ("parts", "shown"),
+    [
+        ([NULL_TEXT], ["user:"]),
+        ([NULL_TEXT, {"type": "text", "text": "Hi"}], ["user: Hi"]),
+        ([{"data": "AAAA"}], ["user: [unknown]"]),
+    ],
+    ids=["null text", "null text then text", "no type"],
+)
+def test_traces_show_prints_nothing_for_null_text_and_unknown_for_no_type(
+    arena: FakeArena, parts: list[dict[str, Any]], shown: list[str]
+) -> None:
+    assert conversation(arena, {"role": "user", "content": parts}) == shown
+
+
+def called(call: Any) -> dict[str, Any]:
+    """An assistant's message of one tool call."""
+    return {"role": "assistant", "content": None, "tool_calls": [call]}
+
+
+@pytest.mark.parametrize(
+    ("message", "shown"),
+    [
+        ({"role": "user", "content": ["Hi"]}, "user: Hi"),
+        ({"role": "user", "content": [7]}, "user: [unknown]"),
+        ({"role": "user", "content": {"data": "AAAA"}}, "user: [unknown]"),
+        (called({"id": "call-1", "type": "function"}), "assistant: [unknown]"),
+        (called(7), "assistant: [unknown]"),
+        ({"content": "Hi"}, "unknown: Hi"),
+        ("Hi", "unknown: Hi"),
+        (7, "[unknown]"),
+    ],
+    ids=[
+        "bare text part",
+        "part not an object",
+        "object content",
+        "call without a function",
+        "call not an object",
+        "no role",
+        "text-only message",
+        "message not an object",
+    ],
+)
+def test_traces_show_prints_an_odd_message_and_the_ones_after_it(
+    arena: FakeArena, message: Any, shown: str
+) -> None:
+    after = {"role": "assistant", "content": "Hello."}
+
+    assert conversation(arena, message, after) == [shown, "", "assistant: Hello."]
+
+
+def test_traces_show_prints_nothing_for_a_text_part_without_text(
+    arena: FakeArena,
+) -> None:
+    message = {"role": "user", "content": [{"type": "text"}]}
+
+    # A text part whose text is missing prints nothing, as one whose text is null.
+    assert conversation(arena, message) == ["user:"]
+
+
+@pytest.mark.parametrize("output", ["compact", "table"])
+def test_traces_show_prints_control_characters_as_escapes(
+    arena: FakeArena, output: str
+) -> None:
+    text = "Hi\x00\x07\x08\x1b[2J\x7f\x9b"
+    arena.routes[("GET", TRACE)] = {"messages": [{"role": "user", "content": text}]}
+
+    result = arena.cli(
+        "--output", output, "agent", "traces", "show", SESSION, "--agent", AGENT
     )
 
     assert result.exit_code == 0, result.output
-    assert sent[-1].url.path == f"/api/agents/{AGENT}/traces"
-    assert dict(sent[-1].url.params) == {"pageSize": "5", "cursor": "c1"}
+    assert result.stdout.rstrip() == r"user: Hi\x00\x07\x08\x1b[2J\x7f\x9b"
 
 
-def test_traces_list_prints_the_sessions_and_the_next_cursor(
-    monkeypatch: pytest.MonkeyPatch,
+def test_traces_show_keeps_tabs_and_line_breaks_beside_an_escape(
+    arena: FakeArena,
 ) -> None:
-    result, _ = run(["traces", "list"], monkeypatch)
+    message = {"role": "user", "content": "a\tb\nc\x1b[2J"}
+
+    assert conversation(arena, message) == ["user: a\tb", r"c\x1b[2J"]
+
+
+def test_traces_show_as_json_keeps_control_characters(arena: FakeArena) -> None:
+    trace = {"messages": [{"role": "user", "content": "Hi\x1b[2J"}]}
+    arena.routes[("GET", TRACE)] = trace
+
+    result = arena.agent("traces", "show", SESSION, json_output=True)
 
     assert result.exit_code == 0, result.output
-    assert SESSION in result.output
-    assert "--cursor c2" in result.output
-
-
-def test_traces_list_prints_the_whole_page_as_json(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result, _ = run(["traces", "list"], monkeypatch, "--json")
-
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output) == PAGE
+    assert json.loads(result.stdout) == trace
 
 
 def test_the_sdk_pages_the_agents_sessions_and_reads_one() -> None:

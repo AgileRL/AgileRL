@@ -11,6 +11,7 @@ import pytest
 from click.testing import Result
 
 from agilerl.cli_datasets import display_cell
+from tests.arena_views import ESCAPED, RAW
 from tests.test_cli_command_cleanup import FakeArena, serve
 
 AGENT = "01JA0000000000000000000001"
@@ -114,6 +115,68 @@ def test_rows_print_the_display_columns_then_each_rows_key(
     ]
     assert "key-1" in result.output
     assert "Held out" in result.output
+
+
+@pytest.mark.parametrize("command", ["rows", "show-row"])
+@pytest.mark.parametrize(("pinned", "shown"), [(True, "yes"), (False, "")])
+def test_a_traces_rows_pin_is_yes_or_blank(
+    arena: FakeArena, command: str, pinned: bool, shown: str
+) -> None:
+    found = {
+        "file": "segments.parquet",
+        "rowInFile": 0,
+        "row": ROW,
+        "rowKey": "key-1",
+        "side": "held_out",
+        "pinned": pinned,
+        "state": None,
+    }
+    page = {
+        "columns": COLUMNS,
+        "rows": [found],
+        "total": 1,
+        "scanned": 1,
+        "nextCursor": None,
+    }
+    key = ("key-1",) if command == "show-row" else ()
+
+    result = run(arena, "rows", page, args=(command, "calls", *key))
+
+    assert result.exit_code == 0, result.output
+    [headings, cells] = [line.split("\t") for line in result.stdout.splitlines()]
+    assert cells[headings.index("Pinned")] == shown
+
+
+@pytest.mark.parametrize("output", ["compact", "table"])
+@pytest.mark.parametrize("command", ["preview", "rows", "show-row"])
+def test_control_characters_in_a_heading_print_as_escapes(
+    arena: FakeArena, command: str, output: str
+) -> None:
+    columns = [{"key": "response", "heading": RAW}]
+    found = {
+        "file": "segments.parquet",
+        "rowInFile": 0,
+        "row": ROW,
+        "rowKey": "key-1",
+        "side": "held_out",
+        "pinned": False,
+        "state": None,
+    }
+    page = {
+        "columns": columns,
+        "rows": [found],
+        "total": 1,
+        "scanned": 1,
+        "nextCursor": None,
+    }
+    preview = {"columns": columns, "file": "live", "rows": [ROW], "split": []}
+    route, body = ("preview", preview) if command == "preview" else ("rows", page)
+    key = ("key-1",) if command == "show-row" else ()
+
+    result = run(arena, route, body, "--output", output, args=(command, "calls", *key))
+
+    assert result.exit_code == 0, result.output
+    assert ESCAPED in result.stdout.splitlines()[0]
 
 
 def test_show_row_prints_a_traces_rows_display_columns(

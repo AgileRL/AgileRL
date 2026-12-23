@@ -29,6 +29,7 @@ from agilerl.cli_common import confirmed
 from agilerl.client import ArenaClient
 from agilerl.exceptions import ArenaConfigError, ArenaError
 from agilerl.sdk import Arena
+from tests.arena_views import AGENT_VIEW, DEPLOYMENT_VIEW
 from tests.test_cli_command_cleanup import AGENT, ROOT, FakeArena
 
 VERSION = "01JEXAMPLEVERSION000000000"
@@ -63,6 +64,24 @@ RETIRED_REFUSAL = {
         "deepseek-ai/DeepSeek-V4.1-Flash-1017 is retired. "
         "Use deepseek-ai/DeepSeek-V4.1-Flash-1214 instead."
     ),
+}
+# A CreatedAgentView of an agent on a cluster's own provider account; no edge serves it yet.
+CREATED_AGENT = {
+    **AGENT_VIEW,
+    "name": "support-bot",
+    "slug": "support-bot",
+    "urlHost": "support-bot",
+    "deploymentPhase": "Pending",
+    "url": None,
+    "firstDeployment": {
+        **DEPLOYMENT_VIEW,
+        "servingMode": "byoc",
+        "managedModel": None,
+        "phase": "Pending",
+        "compute": DEPLOY_CLUSTER["name"],
+        "served": False,
+    },
+    "orgFirstDeployment": False,
 }
 
 
@@ -205,9 +224,8 @@ class RecordingArena(ThreadingHTTPServer):
                 length = int(self.headers.get("Content-Length", 0))
                 sent = json.loads(self.rfile.read(length)) if length else None
                 arena.requests.append((self.command, self.path, sent))
-                created = {"id": "01JAGENT000000000000000000", "name": "support-bot"}
                 body = json.dumps(
-                    TARGETS if self.path == "/api/compute" else created
+                    TARGETS if self.path == "/api/compute" else CREATED_AGENT
                 ).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
