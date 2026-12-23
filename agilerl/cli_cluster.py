@@ -63,7 +63,7 @@ from agilerl.cli_common import (
 from agilerl.client import segment
 from agilerl.exceptions import ArenaError
 from agilerl.manifest_flags import merge
-from agilerl.output import emit_result, json_output_enabled
+from agilerl.output import emit_done, emit_result, json_output_enabled
 
 CLUSTER_SECTIONS = (
     ("Connect a cluster", ("preflight", "connect", "register", "create")),
@@ -489,7 +489,7 @@ def classes_archive(
         client.request(
             "DELETE", cluster_path(cluster_id, "resource-classes", segment(class_id))
         )
-    console.print(f"Archived {class_id}.")
+    emit_done(f"Archived {class_id}.", archived=class_id)
 
 
 @clusters_group.group("regions")

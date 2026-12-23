@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 import click
 import httpx
 
-from agilerl import console, error_console
+from agilerl import error_console
 from agilerl.auth import browser_sign_in, login_server
 from agilerl.choices import find_row, is_ulid
 from agilerl.cli_common import (
@@ -30,7 +30,7 @@ from agilerl.exceptions import (
     ArenaNotFoundError,
 )
 from agilerl.harness_connect import AGENT_KEY_ENV
-from agilerl.output import emit_result, json_output_enabled
+from agilerl.output import emit_done, emit_result, json_output_enabled
 
 timeout_option = click.option(
     "--timeout",
@@ -203,7 +203,7 @@ def keys_revoke(settings: Settings, agent: str, key: str, yes: bool) -> None:
         path = agent_path(agent, "keys", key_id(client, agent, key))
         confirm(f"Revoke key {key}?", yes)
         client.request("DELETE", path)
-    console.print(f"Revoked {key}.")
+    emit_done(f"Revoked {key}.", revoked=key)
 
 
 def key_id(client: ArenaClient, agent: str, key: str) -> str:

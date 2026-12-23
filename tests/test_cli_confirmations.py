@@ -79,13 +79,25 @@ def serve_cluster(arena: FakeArena) -> None:
 
 
 def serve_dataset(arena: FakeArena) -> None:
+    """A dataset another agent shares with this one."""
     arena.routes[("GET", f"{ROOT}/datasets")] = [{"id": DATASET, "name": "calls"}]
+    arena.routes[("GET", f"{ROOT}/datasets/{DATASET}")] = {
+        "id": DATASET,
+        "ownerAgentId": "01JA0000000000000000000009",
+        "sharedWith": [],
+    }
 
 
 def serve_environment(arena: FakeArena) -> None:
+    """An environment another agent shares with this one."""
     arena.routes[("GET", f"{ROOT}/environments")] = {
         "items": [{"id": ENV, "name": "gsm"}],
         "nextCursor": None,
+    }
+    arena.routes[("GET", f"{ROOT}/environments/{ENV}")] = {
+        "id": ENV,
+        "ownerAgentId": "01JA0000000000000000000009",
+        "sharedWith": [],
     }
 
 

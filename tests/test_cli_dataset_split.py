@@ -20,18 +20,33 @@ AGENT = "01JA0000000000000000000001"
 DATASET = "01JD0000000000000000000001"
 DATASETS = f"/api/agents/{AGENT}/datasets"
 VERSIONS = f"{DATASETS}/{DATASET}/versions"
+ROW_KEYS = ("k1", "k2")
 
 
 class FakeArena:
     """Lists one dataset named ``calls`` and records the versions asked for."""
 
-    def __init__(self, held_out: dict[str, object] | None = None) -> None:
+    def __init__(
+        self,
+        held_out: dict[str, object] | None = None,
+        unsealed_error: str | None = None,
+    ) -> None:
         self.bodies: list[object] = []
+        self.unsealed_error = unsealed_error
         self.held_out = held_out or {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if (request.method, request.url.path) == ("GET", DATASETS):
             return httpx.Response(200, json=[{"id": DATASET, "name": "calls"}])
+        if (request.method, request.url.path) == ("GET", f"{DATASETS}/{DATASET}/rows"):
+            key = request.url.params["key"]
+            rows = [{"key": key}] if key in ROW_KEYS else []
+            page = {
+                "rows": rows,
+                "nextCursor": None,
+                "unsealedError": self.unsealed_error,
+            }
+            return httpx.Response(200, json=page)
         assert (request.method, request.url.path) == ("POST", VERSIONS)
         self.bodies.append(json.loads(request.content))
         return httpx.Response(201, json={"reference": "calls:v2", **self.held_out})
@@ -41,9 +56,10 @@ def run(
     args: list[str],
     monkeypatch: pytest.MonkeyPatch,
     held_out: dict[str, object] | None = None,
+    unsealed_error: str | None = None,
 ) -> tuple[Result, FakeArena]:
-    """Run ``agent datasets ARGS`` against a fake Arena whose new version has ``held_out``."""
-    fake = FakeArena(held_out)
+    """Run ``agent datasets ARGS`` against a fake Arena whose new version has ``held_out`` and whose rows route reports ``unsealed_error``."""
+    fake = FakeArena(held_out, unsealed_error)
 
     def client(**_: object) -> ArenaClient:
         built = ArenaClient(api_key="cli-key", base_url="https://arena.test")
@@ -135,6 +151,67 @@ def test_split_with_a_file_sends_the_files_split_and_overrides(
             ],
         }
     ]
+
+
+def test_pin_refuses_a_key_no_row_has_and_saves_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, fake = run(
+        ["pin", "calls", "k1", "typo", "--state", "exclude"], monkeypatch
+    )
+
+    assert result.exit_code == 1
+    assert "has the key 'typo'" in result.output
+    assert fake.bodies == []
+
+
+def test_pin_says_when_arena_could_not_read_the_rows_a_key_may_be_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, fake = run(
+        ["pin", "calls", "typo", "--state", "exclude"],
+        monkeypatch,
+        unsealed_error="The store is down.",
+    )
+
+    assert result.exit_code == 1
+    assert "The store is down." in result.output
+    assert "No row" not in result.output
+    assert fake.bodies == []
+
+
+def test_pin_state_none_clears_a_pin_whose_key_no_row_has(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, fake = run(["pin", "calls", "typo", "--state", "none"], monkeypatch)
+
+    assert result.exit_code == 0, result.output
+    assert fake.bodies == [
+        {"overrides": [{"rowKey": "typo", "state": None, "reason": None}]}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("held_out: 0.25\n", "unknown held_out"),
+        ("overrides: {k1: {stat: exclude}}\n", "unknown stat"),
+        ("overrides: {k1: exclude}\n", "'k1' must be a mapping"),
+        ("overrides: [k1]\n", "must map each row key"),
+        ("- k1\n", "must be a mapping of fields"),
+    ],
+)
+def test_split_refuses_a_file_it_would_not_apply_in_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, message: str
+) -> None:
+    path = tmp_path / "split.yaml"
+    path.write_text(text, encoding="utf-8")
+
+    result, fake = run(["split", "calls", "-f", str(path)], monkeypatch)
+
+    assert result.exit_code == 2, result.output
+    assert message in result.output
+    assert fake.bodies == []
 
 
 def test_a_change_to_a_pinned_version_is_refused(

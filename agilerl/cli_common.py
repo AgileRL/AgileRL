@@ -46,7 +46,7 @@ from agilerl.manifest_flags import (
     is_schema,
     store_schema,
 )
-from agilerl.output import emit_result, handle_error, json_output_enabled
+from agilerl.output import emit_done, emit_result, handle_error, json_output_enabled
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -102,6 +102,39 @@ class SectionedGroup(click.Group):
             ]
             with formatter.section(title):
                 formatter.write_dl(rows)
+
+
+class RootGroup(SectionedGroup):
+    """The ``arena`` group: any Arena error a command lets out is printed, and a root option given too late is named."""
+
+    def invoke(self, ctx: click.Context) -> object:
+        """Run the command.
+
+        :param ctx: Click's context.
+        :return: What the command returned.
+        :raises click.UsageError: For a root option given after the command.
+        """
+        try:
+            return super().invoke(ctx)
+        except ArenaError as exc:
+            handle_error(exc)
+        except click.NoSuchOption as exc:
+            # An eager option, --version, stops there, so it goes before no command.
+            misplaced = next(
+                (
+                    param
+                    for param in self.params
+                    if not param.is_eager and exc.option_name in param.opts
+                ),
+                None,
+            )
+            if misplaced is None or exc.ctx is None:
+                raise
+            _, _, command = exc.ctx.command_path.partition(" ")
+            takes_value = isinstance(misplaced, click.Option) and not misplaced.is_flag
+            shown = exc.option_name + (" VALUE" if takes_value else "")
+            msg = f"{exc.option_name} goes before the command: arena {shown} {command}"
+            raise click.UsageError(msg, exc.ctx) from exc
 
 
 @dataclass(frozen=True)
@@ -180,6 +213,21 @@ def yes_option(func: F) -> F:
     """
     return click.option(
         "--yes", "-y", is_flag=True, help="Don't ask for confirmation."
+    )(func)
+
+
+def yes_unneeded_option(func: F) -> F:
+    """Accept ``--yes/-y`` on a command that never asks, so a script can pass it everywhere.
+
+    :param func: The command callback.
+    :return: The decorated callback.
+    """
+    return click.option(
+        "--yes",
+        "-y",
+        is_flag=True,
+        expose_value=False,
+        help="Accepted for scripts; this command never asks.",
     )(func)
 
 
@@ -731,6 +779,46 @@ def read_manifest(path: Path) -> dict[str, Any]:
         msg = f"{path} must be a mapping of fields, not {type(document).__name__}."
         raise click.BadParameter(msg, param_hint="-f")
     return document
+
+
+def unshare(
+    client: ArenaClient,
+    agent: str,
+    kind: str,
+    item_id: str,
+    name: str,
+    from_agent: str | None,
+    yes: bool,
+) -> None:
+    """Stop sharing an item with *from_agent*, else with *agent*, after asking.
+
+    :param client: The client.
+    :param agent: The agent's id.
+    :param kind: ``datasets`` or ``environments``.
+    :param item_id: The item's id.
+    :param name: The item, as the user named it.
+    :param from_agent: The agent that loses the item, by id or name.
+    :param yes: ``--yes``.
+    :raises click.UsageError: No *from_agent*, and *agent* owns the item, so it has no link to remove.
+    """
+    if from_agent is None:
+        item = client.request("GET", agent_path(agent, kind, item_id))
+        if item["ownerAgentId"] == agent:
+            linked = ", ".join(link["agentId"] for link in item["sharedWith"])
+            msg = f"This agent owns {name}. " + (
+                f"Pass --from AGENT; it is shared with: {linked}."
+                if linked
+                else "It isn't shared with another agent."
+            )
+            raise click.UsageError(msg)
+        loser = agent
+    else:
+        loser = agent_id(client, from_agent)
+    confirm(
+        f"Stop sharing {name} with {from_agent or agent}? That agent loses access.", yes
+    )
+    client.request("DELETE", agent_path(loser, kind, item_id, "link"))
+    emit_done(f"Unshared {name}.", unshared=name)
 
 
 def file_option(func: F) -> F:

@@ -291,28 +291,31 @@ def test_revoking_by_label_skips_revoked_and_expired_keys_of_that_label(
 
 
 @pytest.mark.parametrize(
-    "args",
+    ("args", "message"),
     [
-        ("deploy", "--yes"),
+        (("deploy", "--yes"), "Give --version or --base-model."),
         (
-            "deploy",
-            "--version",
-            "best",
-            "--base-model",
-            "Qwen/Qwen3.6-35B-A3B",
-            "--yes",
+            (
+                "deploy",
+                "--version",
+                "best",
+                "--base-model",
+                "Qwen/Qwen3.6-35B-A3B",
+                "--yes",
+            ),
+            "Give --version or --base-model, not both.",
         ),
     ],
 )
 def test_a_deploy_names_a_version_or_a_catalog_model(
-    monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+    monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...], message: str
 ) -> None:
     fake = FakeArena()
 
     result = run(fake, monkeypatch, *args)
 
     assert result.exit_code == 2, result.output
-    assert "Give a model version or --base-model, not both." in result.output
+    assert message in result.output
     assert fake.sent == []
 
 

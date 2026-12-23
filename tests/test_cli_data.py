@@ -416,7 +416,7 @@ def test_a_failed_part_aborts_the_upload_and_deletes_the_dataset(
         "uploadId": "u1",
     }
     assert "The store refused a part: HTTP 500." in result.output
-    assert f"Deleted dataset {DATASET}" in result.output
+    assert "No dataset was created." in result.output
 
 
 def test_a_file_within_the_limit_goes_in_one_request(
@@ -470,12 +470,18 @@ ENV = "01JE0000000000000000000001"
 class FakeLinks:
     """Answers the routes sharing a dataset or environment uses, and records each request."""
 
-    def __init__(self) -> None:
+    def __init__(self, owner: str = "01JA0000000000000000000009") -> None:
         self.requests: list[httpx.Request] = []
+        self.item = {
+            "ownerAgentId": owner,
+            "sharedWith": [{"agentId": OTHER_AGENT, "name": "faq"}],
+        }
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         answers = {
+            ("GET", DATASET_PATH): (200, self.item),
+            ("GET", f"/api/agents/{AGENT}/environments/{ENV}"): (200, self.item),
             ("GET", f"/api/agents/{AGENT}/datasets"): (
                 200,
                 [{"id": DATASET, "name": "faq"}],
@@ -568,6 +574,22 @@ def test_unshare_removes_this_or_the_named_agents_link(
 
     assert result.exit_code == 0, result.output
     assert fake.sent() == [("DELETE", f"/api/agents/{linked}/{item}/link", None)]
+
+
+@pytest.mark.parametrize(
+    "args", [("datasets", "unshare", "faq"), ("environments", "unshare", "tickets")]
+)
+def test_unshare_on_the_owner_names_from_and_the_agents_it_is_shared_with(
+    monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+) -> None:
+    fake = FakeLinks(owner=AGENT)
+
+    result = run_links(fake, monkeypatch, *args, "--yes")
+
+    assert result.exit_code == 2, result.output
+    assert "Pass --from AGENT" in result.output
+    assert OTHER_AGENT in result.output
+    assert fake.sent() == []
 
 
 def test_share_refuses_a_dataset_name_the_agent_does_not_have(
@@ -977,7 +999,7 @@ def test_three_uncertain_sends_keep_the_dataset(
     assert fake.steps() == ["create", *["file", "read"] * 3]
     assert waits == [0.25, 0.5]
     assert f"The file upload timed out, {KEPT}" in printed(result)
-    assert "Deleted dataset" not in result.output
+    assert "No dataset was created" not in result.output
 
 
 @pytest.mark.parametrize(
@@ -1008,7 +1030,7 @@ def test_cli_single_put_uncertain_response_reads_get_and_protects_unresolved_dat
     assert fake.steps().count("file") == 1
     assert "read" in fake.steps()
     assert "delete" not in fake.steps()
-    assert "Deleted dataset" not in result.output
+    assert "No dataset was created" not in result.output
 
 
 @pytest.mark.parametrize(
@@ -1143,7 +1165,7 @@ def test_a_resend_that_is_refused_with_no_file_is_not_stored(
     assert result.exit_code == 1
     assert fake.steps() == ["create", "file", "read", "file", "read", "delete"]
     assert "Row 12 isn't valid." in printed(result)
-    assert f"Deleted dataset {DATASET}" in printed(result)
+    assert "No dataset was created." in printed(result)
 
 
 @pytest.mark.parametrize(
@@ -1787,7 +1809,7 @@ def test_a_dataset_whose_delete_fails_is_not_called_deleted(
 
     assert result.exit_code == 1
     assert "Row 12 isn't valid." in printed(result)
-    assert "Deleted dataset" not in printed(result)
+    assert "No dataset was created" not in printed(result)
 
 
 @pytest.mark.parametrize(

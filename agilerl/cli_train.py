@@ -33,11 +33,17 @@ from agilerl.cli_common import (
     read_manifest,
     window_options,
     yes_option,
+    yes_unneeded_option,
 )
 from agilerl.client import ArenaClient
 from agilerl.exceptions import ArenaResumeNotConfirmedError
 from agilerl.manifest_flags import merge
-from agilerl.output import emit_result, emit_validation, json_output_enabled
+from agilerl.output import (
+    emit_done,
+    emit_result,
+    emit_validation,
+    json_output_enabled,
+)
 
 
 def training_manifest(
@@ -516,8 +522,7 @@ def checkpoints_delete(
             yes,
         )
         client.request("DELETE", path)
-    if not json_output_enabled():
-        console.print(f"Deleted {checkpoint_id}.")
+    emit_done(f"Deleted {checkpoint_id}.", deleted=checkpoint_id)
 
 
 @runs_group.command("logs")
@@ -546,6 +551,7 @@ def runs_metrics(settings: Settings, agent: str, run: str) -> None:
 
 @runs_group.command("stop")
 @click.argument("run")
+@yes_unneeded_option
 @agent_command
 @click.pass_obj
 def runs_stop(settings: Settings, agent: str, run: str) -> None:

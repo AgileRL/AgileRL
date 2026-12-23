@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import httpx
+import pytest
 
 from tests.test_sdk import arena_recording
 
@@ -41,3 +43,25 @@ def test_versions_lists_the_datasets_versions() -> None:
         "GET",
         "/api/agents/a1/datasets/d1/versions",
     )
+
+
+def test_upload_takes_the_files_path_as_a_string(tmp_path: Path) -> None:
+    path = tmp_path / "rows.jsonl"
+    path.write_text("{}\n", encoding="utf-8")
+    sent: list[httpx.Request] = []
+
+    arena_recording(sent).datasets.upload("a1", str(path), "faq", "sft")
+
+    assert sent[1].url.params["fileName"] == "rows.jsonl"
+    assert sent[1].content == b"{}\n"
+
+
+def test_upload_of_a_missing_file_creates_no_dataset(tmp_path: Path) -> None:
+    sent: list[httpx.Request] = []
+
+    with pytest.raises(FileNotFoundError, match=r"missing\.jsonl"):
+        arena_recording(sent).datasets.upload(
+            "a1", tmp_path / "missing.jsonl", "faq", "sft"
+        )
+
+    assert sent == []

@@ -81,7 +81,7 @@ from agilerl.harness_connect import (
     env_lines,
     harness_setup,
 )
-from agilerl.output import emit_result, json_output_enabled
+from agilerl.output import emit_done, emit_result, json_output_enabled
 
 AGENT_KEY_PREFIX = "arena_agt_"
 
@@ -477,8 +477,9 @@ def agent_use(settings: Settings, agent: str) -> None:
     with arena(settings) as client:
         found = agent_id(client, agent)
     save_agent(found)
-    console.print(
-        f"Current agent: {agent if found == agent else f'{agent} ({found})'}."
+    emit_done(
+        f"Current agent: {agent if found == agent else f'{agent} ({found})'}.",
+        currentAgentId=found,
     )
 
 
@@ -489,13 +490,12 @@ def agent_endpoint(settings: Settings, agent: str) -> None:
     """Print the agent's URL and how to call it with an OpenAI client and an agent key."""
     with arena(settings) as client:
         url = serving_url(client, client.request("GET", agent_path(agent)))
-    console.print(f"Base URL: {url}/v1", soft_wrap=True)
-    console.print(
+    emit_done(
+        f"Base URL: {url}/v1\n"
         "from openai import OpenAI\n"
         f'client = OpenAI(base_url="{url}/v1", api_key="<agent key>")\n'
         'client.chat.completions.create(model="agent", messages=[{"role": "user", "content": "Hi"}])',
-        markup=False,
-        soft_wrap=True,
+        baseUrl=f"{url}/v1",
     )
 
 
@@ -514,7 +514,7 @@ def serving_url(client: ArenaClient, view: dict) -> str:
 @click.option(
     "--key",
     default=None,
-    help=f"An agent key; else {AGENT_KEY_ENV}. Make one with 'arena agent keys create' or in the Arena UI (the agent's Keys); a CLI key won't work.",
+    help=f"An agent key; else {AGENT_KEY_ENV}. Make one with 'arena agent keys create' or on the agent's Agent keys tab in the Arena UI; a CLI key won't work.",
 )
 @agent_command
 @click.pass_obj
@@ -522,7 +522,10 @@ def agent_chat(settings: Settings, agent: str, message: str, key: str | None) ->
     """Send MESSAGE to the agent with an agent key, and print its reply."""
     token = key or os.environ.get(AGENT_KEY_ENV)
     if not token:
-        msg = f"Pass --key or set {AGENT_KEY_ENV} to an agent key from the agent's Keys in the Arena UI."
+        msg = (
+            f"Pass --key or set {AGENT_KEY_ENV} to an agent key. Make one with "
+            "'arena agent keys create' or on the agent's Agent keys tab in the Arena UI."
+        )
         raise click.UsageError(msg)
     with arena(settings) as client:
         url = serving_url(client, client.request("GET", agent_path(agent)))
@@ -732,7 +735,9 @@ def served_model(
     :raises click.UsageError: Both or neither are given.
     """
     if (model_version is None) == (base_model is None):
-        msg = "Give a model version or --base-model, not both."
+        msg = "Give --version or --base-model" + (
+            "." if model_version is None else ", not both."
+        )
         raise click.UsageError(msg)
     if base_model is not None:
         return {"baseModel": base_model}

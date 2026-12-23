@@ -17,7 +17,6 @@ from typing import Any
 
 import click
 import httpx
-import yaml
 from rich.markup import escape
 
 from agilerl import console, error_console
@@ -37,13 +36,20 @@ from agilerl.cli_common import (
     call,
     confirm,
     emit_page,
+    read_manifest,
+    unshare,
     window_options,
     yes_option,
 )
 from agilerl.cli_data import EXISTING_FILE
 from agilerl.client import ArenaClient, JsonValue
 from agilerl.exceptions import ArenaAPIError, ArenaConflictError
-from agilerl.output import emit_result, held_out_shown, json_output_enabled
+from agilerl.output import (
+    emit_done,
+    emit_result,
+    held_out_shown,
+    json_output_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -157,8 +163,8 @@ def datasets_upload(
         "description": description,
     }
 
-    def say_deleted(dataset_id: str) -> None:
-        error_console.print(f"Deleted dataset {dataset_id}: its file didn't upload.")
+    def say_deleted() -> None:
+        error_console.print("No dataset was created.")
 
     with arena(settings) as client:
         try:
@@ -199,7 +205,7 @@ def upload_new_dataset(
     agent_id: str,
     body: dict[str, object],
     path: Path,
-    on_deleted: Callable[[str], None] | None = None,
+    on_deleted: Callable[[], None] | None = None,
 ) -> JsonValue:
     """Create a dataset and upload PATH into it; delete it again when the file is not stored.
 
@@ -207,7 +213,7 @@ def upload_new_dataset(
     :param agent_id: The agent's id.
     :param body: The dataset to create.
     :param path: The file.
-    :param on_deleted: Called with the dataset's id once it is deleted.
+    :param on_deleted: Called once the dataset is deleted.
     :return: The dataset.
     :raises ArenaAPIError: If the dataset or its file was refused.
     :raises UploadUnresolvedError: If Arena may have stored the file but didn't say so; the dataset is kept.
@@ -231,7 +237,7 @@ def upload_new_dataset(
             )
         else:
             if on_deleted:
-                on_deleted(dataset["id"])
+                on_deleted()
         raise
 
 
@@ -735,7 +741,7 @@ def datasets_archive(settings: Settings, agent: str, dataset: str, yes: bool) ->
         path = dataset_path(client, agent, dataset)
         confirm(f"Archive dataset {dataset}?", yes)
         client.request("DELETE", path)
-    console.print(f"Archived {dataset}.")
+    emit_done(f"Archived {dataset}.", archived=dataset)
 
 
 @datasets_group.command("update")
@@ -1000,17 +1006,9 @@ def datasets_unshare(
     settings: Settings, agent: str, dataset: str, from_agent: str | None, yes: bool
 ) -> None:
     """Stop sharing DATASET with an agent; its owner keeps it."""
-    confirm(
-        f"Stop sharing {dataset} with {from_agent or agent}? That agent loses access.",
-        yes,
-    )
     with arena(settings) as client:
-        linked = agent if from_agent is None else agent_id(client, from_agent)
-        path = agent_path(
-            linked, "datasets", dataset_id(client, agent, dataset), "link"
-        )
-        client.request("DELETE", path)
-    console.print(f"Unshared {dataset}.")
+        item_id = dataset_id(client, agent, dataset)
+        unshare(client, agent, "datasets", item_id, dataset, from_agent, yes)
 
 
 VERSION_REF = re.compile(r"(?P<name>.+):v(?P<version>\d+)")
@@ -1291,13 +1289,39 @@ def datasets_show_row(settings: Settings, agent: str, name: str, key: str) -> No
 
 
 def new_version(
-    settings: Settings, agent: str, name: str, body: dict[str, object]
+    settings: Settings,
+    agent: str,
+    name: str,
+    body: dict[str, object],
+    keys: tuple[str, ...] = (),
 ) -> None:
-    """Save dataset ``name``'s split with ``body``'s changes as its new current version."""
+    """Save dataset ``name``'s split with ``body``'s changes as its new current version.
+
+    :param settings: The root options.
+    :param agent: The agent's id.
+    :param name: The dataset's name or id.
+    :param body: The new version's changes.
+    :param keys: Row keys that must each name a row, or nothing is saved.
+    """
     with arena(settings) as client:
         dataset, version = dataset_ref(client, agent, name)
         if version is not None:
             msg = "Changes apply to the current version: name the dataset without :vN."
+            raise click.ClickException(msg)
+        missing = []
+        for key in keys:
+            page = version_rows(client, agent, dataset, {"limit": 1, "key": key})
+            if page["rows"]:
+                continue
+            if page.get("unsealedError"):
+                msg = f"Can't tell whether {key!r} has a row, so nothing was changed: {page['unsealedError']}"
+                raise click.ClickException(msg)
+            missing.append(key)
+        if missing:
+            msg = (
+                f"No row of {name} has the key {', '.join(map(repr, missing))}, so nothing "
+                f"was changed. 'arena agent datasets rows {name}' shows each row's key."
+            )
             raise click.ClickException(msg)
         created = client.request(
             "POST", agent_path(agent, "datasets", dataset, "versions"), json=body
@@ -1336,7 +1360,8 @@ def datasets_pin(
     """Pin rows KEY... of NAME to one side of its split, as a new version."""
     pinned = PIN_STATES[state]
     overrides = [{"rowKey": key, "state": pinned, "reason": reason} for key in keys]
-    new_version(settings, agent, name, {"overrides": overrides})
+    # Clearing a pin needs no row: it may be one on a key that never had any.
+    new_version(settings, agent, name, {"overrides": overrides}, keys if pinned else ())
 
 
 @datasets_group.command("split")
@@ -1388,20 +1413,45 @@ def datasets_split(
     new_version(settings, agent, name, body)
 
 
+def refuse_unknown(fields: dict, known: tuple[str, ...], path: Path) -> None:
+    """Refuse a field a split file can't set.
+
+    :param fields: A mapping of the file.
+    :param known: The fields it takes.
+    :param path: The file, for the error.
+    :raises click.BadParameter: It has another.
+    """
+    unknown = [str(field) for field in fields if field not in known]
+    if unknown:
+        msg = f"{path} has unknown {', '.join(unknown)}; it takes {', '.join(known)}."
+        raise click.BadParameter(msg, param_hint="-f")
+
+
 def split_file_body(path: Path) -> dict[str, object]:
     """A new version's body from a split file.
 
     :param path: The YAML file.
     :return: Its fraction, reshuffle and overrides.
+    :raises click.BadParameter: It is not such a file, or has a field it doesn't take.
     """
-    document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    document = read_manifest(path)
+    refuse_unknown(document, ("held_out_fraction", "reshuffle", "overrides"), path)
+    changes = document.get("overrides") or {}
+    if not isinstance(changes, dict):
+        msg = f"{path}: overrides must map each row key to its state."
+        raise click.BadParameter(msg, param_hint="-f")
+    for key, change in changes.items():
+        if not isinstance(change, dict):
+            msg = f"{path}: overrides {str(key)!r} must be a mapping, such as {{state: exclude}}."
+            raise click.BadParameter(msg, param_hint="-f")
+        refuse_unknown(change, ("state", "reason"), path)
     overrides = [
         {
             "rowKey": str(key),
             "state": change.get("state"),
             "reason": change.get("reason"),
         }
-        for key, change in (document.get("overrides") or {}).items()
+        for key, change in changes.items()
     ]
     return {
         "heldOutFraction": document.get("held_out_fraction"),

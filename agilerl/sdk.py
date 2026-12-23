@@ -867,7 +867,7 @@ class Datasets:
     def upload(
         self,
         agent_id: str,
-        path: Path,
+        path: Path | str,
         name: str,
         kind: str,
         columns: dict[str, Any] | None = None,
@@ -886,8 +886,11 @@ class Datasets:
             didn't say so; the dataset is kept. ``KeyboardInterrupt`` and
             ``SystemExit`` come out as themselves, with this error as their cause.
         """
+        file = Path(path)
+        # Opened first, so a file that can't be read creates no dataset.
+        file.open("rb").close()
         body = {"name": name, "kind": kind, "source": "upload", "columns": columns}
-        return upload_new_dataset(self.client, agent_id, body, path)
+        return upload_new_dataset(self.client, agent_id, body, file)
 
     def rows(
         self,
@@ -1035,7 +1038,7 @@ class AgentFiles:
         self,
         agent_id: str,
         name: str,
-        path: Path,
+        path: Path | str,
         title: str | None = None,
         tags: tuple[str, ...] = (),
     ) -> AgentFileVersionDetail:
@@ -1050,13 +1053,15 @@ class AgentFiles:
         """
         body = {
             "name": name,
-            "body": path.read_text(encoding="utf-8"),
+            "body": Path(path).read_text(encoding="utf-8"),
             "title": title,
             "tags": list(tags),
         }
         return self.client.request("POST", agent_path(agent_id, self.kind), json=body)
 
-    def push(self, agent_id: str, name: str, path: Path) -> AgentFileVersionDetail:
+    def push(
+        self, agent_id: str, name: str, path: Path | str
+    ) -> AgentFileVersionDetail:
         """Save *path* as file *name*'s next version, or get the current one when unchanged.
 
         :param agent_id: The agent's id.
@@ -1064,7 +1069,7 @@ class AgentFiles:
         :param path: The file, read as UTF-8.
         :return: The new current version.
         """
-        body = {"body": path.read_text(encoding="utf-8")}
+        body = {"body": Path(path).read_text(encoding="utf-8")}
         return self.client.request(
             "POST", agent_path(agent_id, self.kind, name, "versions"), json=body
         )

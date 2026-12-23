@@ -110,6 +110,18 @@ def emit_result(
     print_rich(cell(result))
 
 
+def emit_done(message: str, /, **fields: object) -> None:
+    """Print what a command that shows no record did: *fields* under ``--json``, otherwise *message*.
+
+    :param message: The line for a person.
+    :param fields: The same outcome as JSON fields, e.g. ``deleted="NAME"``.
+    """
+    if json_output_enabled():
+        emit_result(fields)
+        return
+    console.print(message, markup=False, soft_wrap=True)
+
+
 def emit_validation(view: dict[str, Any]) -> None:
     """Print Arena's verdict on a manifest: ``ok``, or each error with its field, then each warning.
 

@@ -206,9 +206,8 @@ class FakeArena(ThreadingHTTPServer):
         return [q for m, p, q, _ in self.calls if (m, p) == ("GET", path)]
 
 
-@pytest.fixture
-def arena() -> Iterator[FakeArena]:
-    server = FakeArena()
+def serve(server: FakeArena) -> Iterator[FakeArena]:
+    """Run ``server`` while a test uses it."""
     # A short poll, so shutdown returns at once.
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
@@ -217,6 +216,11 @@ def arena() -> Iterator[FakeArena]:
     yield server
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture
+def arena() -> Iterator[FakeArena]:
+    yield from serve(FakeArena())
 
 
 def warm_cli() -> None:
@@ -631,6 +635,10 @@ DATASET_VERSIONS = f"{DATASETS}/{DATASET}/versions"
 def serve_dataset(arena: FakeArena) -> None:
     arena.routes[("GET", DATASETS)] = [{"id": DATASET, "name": "calls"}]
     arena.routes[("POST", DATASET_VERSIONS)] = {"reference": "calls:v2"}
+    arena.routes[("GET", f"{DATASETS}/{DATASET}/rows")] = {
+        "rows": [{"key": "k1"}],
+        "nextCursor": None,
+    }
 
 
 @pytest.mark.parametrize(

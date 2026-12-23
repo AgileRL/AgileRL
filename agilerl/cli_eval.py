@@ -22,6 +22,7 @@ from agilerl.cli_common import (
     page_options,
     window_options,
     yes_option,
+    yes_unneeded_option,
 )
 from agilerl.cli_data import versioned_file_group
 from agilerl.exceptions import ArenaConfigError
@@ -286,6 +287,7 @@ def eval_runs_show(
 
 @eval_runs_group.command("stop")
 @click.argument("eval_run_id")
+@yes_unneeded_option
 @agent_command
 @click.pass_obj
 def eval_runs_stop(settings: Settings, agent: str, eval_run_id: str) -> None:

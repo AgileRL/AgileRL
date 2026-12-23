@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
 from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.metadata import entry_points
@@ -16,13 +17,14 @@ from urllib.parse import quote
 import click
 import yaml
 
-from agilerl import console
+from agilerl import console, error_console
 from agilerl.auth import KEYCLOAK_URL_ENV, browser_sign_in, login_server
 from agilerl.choices import find_row, given, usage_period
 from agilerl.cli_agent import agent_group, base_model_option, served_model
 from agilerl.cli_cluster import clusters_group
 from agilerl.cli_common import (
     DATE_FORMATS,
+    RootGroup,
     SectionedGroup,
     Settings,
     agent_command,
@@ -45,6 +47,7 @@ from agilerl.exceptions import (
 from agilerl.manifest_flags import field_options
 from agilerl.output import (
     JSON_OUTPUT_META_KEY,
+    emit_done,
     emit_result,
     handle_error,
     json_output_enabled,
@@ -67,7 +70,7 @@ ROOT_SECTIONS = (
 
 
 @click.group(
-    cls=SectionedGroup,
+    cls=RootGroup,
     sections=ROOT_SECTIONS,
     invoke_without_command=True,
     context_settings={"help_option_names": ["-h", "--help"]},
@@ -185,7 +188,7 @@ def logout(settings: Settings) -> None:
     """Revoke this machine's stored CLI key at the server that issued it, and forget it."""
     key = stored_key()
     if not key:
-        console.print("No CLI key is stored.")
+        emit_done("No CLI key is stored.", signedOut=False)
         return
     # Only the stored key, at the server that issued it, can revoke itself.
     own = Settings(key["token"], key["base_url"], None, settings.timeout)
@@ -198,7 +201,7 @@ def logout(settings: Settings) -> None:
                 raise
     forget_key()
     save_agent(None)
-    console.print("Signed out.")
+    emit_done("Signed out.", signedOut=True)
 
 
 @main.command()
@@ -235,8 +238,9 @@ def org_use(settings: Settings, org: str) -> None:
             "PUT", "users/me/current-org", json={"organizationId": found["id"]}
         )
     save_agent(None)
-    console.print(
-        f"Current organization: {found['name']}. Pick an agent with 'arena agent use'."
+    emit_done(
+        f"Current organization: {found['name']}. Pick an agent with 'arena agent use'.",
+        currentOrganizationId=found["id"],
     )
 
 
@@ -414,11 +418,23 @@ def secrets_list(settings: Settings) -> None:
 
 @secrets_group.command("set")
 @click.argument("name")
-@click.option("--value", prompt=True, hide_input=True, help="The secret's value.")
+@click.option(
+    "--value",
+    default=None,
+    help="The secret's value; without it, read from a pipe, or asked for on the terminal and not shown.",
+)
 @yes_option
 @click.pass_obj
-def secrets_set(settings: Settings, name: str, value: str, yes: bool) -> None:
+def secrets_set(settings: Settings, name: str, value: str | None, yes: bool) -> None:
     """Create or replace secret NAME; replacing one asks first."""
+    if value is None:
+        if sys.stdin.isatty():
+            value = click.prompt("Value", hide_input=True)
+        else:
+            value = sys.stdin.read().rstrip("\r\n")
+        if not value:
+            msg = "There is no terminal to ask on; pipe the value in, or pass --value."
+            raise click.UsageError(msg)
     with arena(settings) as client:
         # The list only words the question, which --yes skips.
         if not yes and any(
@@ -431,7 +447,7 @@ def secrets_set(settings: Settings, name: str, value: str, yes: bool) -> None:
             f"organizations/current/secrets/{segment(name)}",
             json={"value": value},
         )
-    console.print(f"Saved {name}.")
+    emit_done(f"Saved {name}.", saved=name)
 
 
 @secrets_group.command("delete")
@@ -443,7 +459,7 @@ def secrets_delete(settings: Settings, name: str, yes: bool) -> None:
     confirm(f"Delete secret {name}?", yes)
     with arena(settings) as client:
         client.request("DELETE", f"organizations/current/secrets/{segment(name)}")
-    console.print(f"Deleted {name}.")
+    emit_done(f"Deleted {name}.", deleted=name)
 
 
 @main.group("cli-keys")
@@ -472,11 +488,13 @@ def cli_keys_revoke(settings: Settings, key: str, yes: bool) -> None:
         found = live_key_id(client, CLI_KEYS_PATH, key, "CLI key")
         confirm(f"Revoke CLI key {key}?", yes)
         client.request("DELETE", f"{CLI_KEYS_PATH}/{segment(found)}")
-    console.print(f"Revoked {key}.")
+    emit_done(f"Revoked {key}.", revoked=found)
     if found == stored_key().get("id"):
         forget_key()
         save_agent(None)
-        console.print("It was this machine's key, now forgotten: run 'arena login'.")
+        error_console.print(
+            "It was this machine's key, now forgotten: run 'arena login'."
+        )
 
 
 @main.command("credits")

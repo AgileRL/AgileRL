@@ -13,7 +13,6 @@ from typing import Any
 
 import click
 
-from agilerl import console
 from agilerl.choices import name_description_patch
 from agilerl.cli_common import (
     Settings,
@@ -27,11 +26,17 @@ from agilerl.cli_common import (
     emit_page,
     page_options,
     paged_id,
+    unshare,
     yes_option,
 )
 from agilerl.client import ArenaClient, segment
 from agilerl.env_versions import image_command, upload_files, version_body
-from agilerl.output import JSON_OUTPUT_META_KEY, emit_result, json_output_enabled
+from agilerl.output import (
+    JSON_OUTPUT_META_KEY,
+    emit_done,
+    emit_result,
+    json_output_enabled,
+)
 
 EXISTING_FILE = click.Path(exists=True, dir_okay=False, path_type=Path)
 
@@ -183,7 +188,7 @@ def env_archive(settings: Settings, agent: str, env: str, yes: bool) -> None:
     confirm(f"Archive environment {env}?", yes)
     with arena(settings) as client:
         client.request("POST", f"{environment_path(client, agent, env)}/archive")
-    console.print(f"Archived {env}.")
+    emit_done(f"Archived {env}.", archived=env)
 
 
 @environments_group.command("share")
@@ -217,16 +222,9 @@ def env_unshare(
     settings: Settings, agent: str, env: str, from_agent: str | None, yes: bool
 ) -> None:
     """Stop sharing environment ENV with an agent; its owner keeps it."""
-    confirm(
-        f"Stop sharing {env} with {from_agent or agent}? That agent loses access.", yes
-    )
     with arena(settings) as client:
-        linked = agent if from_agent is None else agent_id(client, from_agent)
-        path = agent_path(
-            linked, "environments", environment_id(client, agent, env), "link"
-        )
-        client.request("DELETE", path)
-    console.print(f"Unshared {env}.")
+        item_id = environment_id(client, agent, env)
+        unshare(client, agent, "environments", item_id, env, from_agent, yes)
 
 
 @environments_group.command("set-current")
@@ -250,7 +248,11 @@ def env_versions_group() -> None:
 @env_versions_group.command("list")
 @click.argument("env")
 @click.option("--include-archived", is_flag=True, help="Also list archived versions.")
-@click.option("--include-failed", is_flag=True, help="Also list Failed versions.")
+@click.option(
+    "--include-failed/--hide-failed",
+    default=True,
+    help="List versions whose check failed too (the default), or hide them.",
+)
 @page_options
 @agent_command
 @click.pass_obj
@@ -263,7 +265,7 @@ def env_versions_list(
     cursor: str | None,
     page_size: int | None,
 ) -> None:
-    """List environment ENV's versions, each with why training refuses it (``trainingRefusal``)."""
+    """List environment ENV's versions, those that failed their check too, each with its state (``checkState``) and why training refuses it (``trainingRefusal``)."""
     params = {
         "cursor": cursor,
         "pageSize": page_size,
@@ -330,7 +332,7 @@ def env_versions_delete(
     confirm(f"Delete version {version} of environment {env}?", yes)
     with arena(settings) as client:
         client.request("DELETE", env_version_path(client, agent, env, version))
-    console.print(f"Deleted {version}.")
+    emit_done(f"Deleted {version}.", deleted=version)
 
 
 @env_versions_group.command("archive")
@@ -367,7 +369,7 @@ def env_versions_archive(
 )
 @click.option("--image", default=None, help="A container image that serves it.")
 @click.option("--url", "urls", multiple=True, help="Where it runs; repeat for more.")
-@click.option("--port", type=int, default=None, help="The image's port.")
+@click.option("--port", type=int, default=None, help="The image's port; default: 8000.")
 @click.option(
     "--command",
     default=None,
