@@ -2051,17 +2051,16 @@ def test_slow_answers_are_waited_for(
     assert result.exit_code == 0, result.output
 
 
-# AF14.440 P5: a live dataset's rows and preview say how many conversations were left out, and why.
+# AF14.440 P5 and AF14.970: a live dataset's rows and preview say how many
+# conversations were left out, and why, in words whose noun agrees with the count.
 
 LIVE_PREVIEW = {"file": "live", "rows": [], "split": []}
 LIVE_ROWS = {"rows": [], "total": 0, "scanned": 0, "nextCursor": None}
-# Counts no other part of the output holds.
-LEFT_OUT = {"no_content": 11, "side_call": 7}
-# What the CLI may call each reason: Arena's code or its readable words.
-REASON_WORDS = {
-    "no_content": ("no_content", "no usable reply"),
-    "side_call": ("side_call", "side call"),
-}
+LIVE_PAGES = pytest.mark.parametrize(
+    ("route", "page"),
+    [("preview", LIVE_PREVIEW), ("rows", LIVE_ROWS)],
+    ids=["preview", "rows"],
+)
 
 
 def run_live(
@@ -2088,21 +2087,66 @@ def run_live(
     )
 
 
-def names_reason(output: str, reason: str) -> bool:
-    lowered = output.lower()
-    return any(word in lowered for word in REASON_WORDS[reason])
+def left_out_lines(
+    monkeypatch: pytest.MonkeyPatch, route: str, page: dict, left_out: dict[str, int]
+) -> list[str]:
+    """The output lines, stripped, of a live ``route`` whose page left out ``left_out``."""
+    result = run_live(monkeypatch, route, {**page, "skippedByReason": left_out})
+    assert result.exit_code == 0, result.output
+    return [line.strip() for line in result.output.splitlines()]
 
 
-@pytest.mark.parametrize(
-    ("route", "page"), [("preview", LIVE_PREVIEW), ("rows", LIVE_ROWS)]
-)
-def test_live_skipped_counts_print_each_reason_with_its_count(
+@LIVE_PAGES
+def test_one_left_out_conversation_and_one_side_call_are_singular(
     monkeypatch: pytest.MonkeyPatch, route: str, page: dict
 ) -> None:
-    result = run_live(monkeypatch, route, {**page, "skippedByReason": LEFT_OUT})
+    lines = left_out_lines(monkeypatch, route, page, {"no_content": 1, "side_call": 1})
 
-    assert result.exit_code == 0, result.output
-    assert "11" in result.output
-    assert names_reason(result.output, "no_content"), result.output
-    assert "7" in result.output
-    assert names_reason(result.output, "side_call"), result.output
+    assert "Left out: 1 conversation with no usable reply" in lines
+    assert "Left out: 1 side call your agent's harness made for itself" in lines
+    output = "\n".join(lines)
+    assert "1 conversations" not in output
+    assert "1 side calls" not in output
+
+
+@LIVE_PAGES
+def test_many_left_out_conversations_and_side_calls_are_plural(
+    monkeypatch: pytest.MonkeyPatch, route: str, page: dict
+) -> None:
+    lines = left_out_lines(monkeypatch, route, page, {"no_content": 11, "side_call": 7})
+
+    assert "Left out: 11 conversations with no usable reply" in lines
+    assert "Left out: 7 side calls your agent's harness made for itself" in lines
+
+
+@LIVE_PAGES
+def test_each_known_left_out_reason_reads_as_a_phrase(
+    monkeypatch: pytest.MonkeyPatch, route: str, page: dict
+) -> None:
+    lines = left_out_lines(
+        monkeypatch,
+        route,
+        page,
+        {"error_or_cancelled": 1, "invalid": 2, "with_images": 1},
+    )
+
+    assert "Left out: 1 conversation that ended in an error or a cancellation" in lines
+    assert "Left out: 2 conversations that couldn't be read as a conversation" in lines
+    assert "Left out: 1 conversation that included images" in lines
+
+
+@LIVE_PAGES
+@pytest.mark.parametrize(
+    ("count", "line"),
+    [
+        (1, "Left out: 1 conversation (new_reason)"),
+        (1234, "Left out: 1,234 conversations (new_reason)"),
+    ],
+    ids=["singular", "plural"],
+)
+def test_an_unknown_left_out_reason_keeps_its_code(
+    monkeypatch: pytest.MonkeyPatch, route: str, page: dict, count: int, line: str
+) -> None:
+    lines = left_out_lines(monkeypatch, route, page, {"new_reason": count})
+
+    assert line in lines

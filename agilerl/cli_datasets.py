@@ -76,13 +76,14 @@ FILE_POLL_SECONDS = 5
 UPLOAD_TIMEOUT_SECONDS = 75.0
 # A range copy of the live traces seals them first, which Arena waits up to 50 s for.
 COPY_TIMEOUT_SECONDS = 75.0
-# What the live traces left out, by Arena's reason; one this CLI has no words for prints with its code.
+# What the live traces left out, by Arena's reason: the singular noun, then the rest of
+# the phrase. A reason this CLI has no words for prints as a conversation with its code.
 LEFT_OUT_REASONS = {
-    "no_content": "conversations with no usable reply",
-    "error_or_cancelled": "conversations that ended in an error or a cancellation",
-    "invalid": "conversations that couldn't be read as a conversation",
-    "with_images": "conversations that included images",
-    "side_call": "side calls your agent's harness made for itself",
+    "no_content": ("conversation", "with no usable reply"),
+    "error_or_cancelled": ("conversation", "that ended in an error or a cancellation"),
+    "invalid": ("conversation", "that couldn't be read as a conversation"),
+    "with_images": ("conversation", "that included images"),
+    "side_call": ("side call", "your agent's harness made for itself"),
 }
 
 
@@ -829,8 +830,10 @@ def print_left_out(page: dict) -> None:
     # Null when Arena couldn't count them, and older Arenas don't send the field.
     left_out = page.get("skippedByReason") or {}
     for reason, count in sorted(left_out.items(), key=lambda item: -item[1]):
-        words = LEFT_OUT_REASONS.get(reason, f"conversations ({reason})")
-        console.print(f"Left out: {count:,} {escape(words)}")
+        noun, rest = LEFT_OUT_REASONS.get(reason, ("conversation", f"({reason})"))
+        if count != 1:
+            noun += "s"
+        console.print(f"Left out: {count:,} {noun} {escape(rest)}")
 
 
 @datasets_group.command("skipped")
