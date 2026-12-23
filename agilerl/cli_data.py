@@ -976,7 +976,7 @@ RUBRIC_METADATA_OPTIONS = (
         "--judge-max-output-tokens",
         type=click.IntRange(min=1),
         default=None,
-        help="Most output tokens per judge reply, thinking included; default 4096. Too few cuts the verdict off and scores 0.",
+        help="Most output tokens per judge reply, thinking included; default 8192. Too few cuts the verdict off and scores 0.",
     ),
 )
 
