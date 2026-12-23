@@ -45,6 +45,7 @@ from agilerl.cli_common import (
     call,
     chosen_agent,
     confirm,
+    confirmed,
     emit_deployment,
     emit_page,
     file_option,
@@ -76,6 +77,7 @@ from agilerl.exceptions import (
     ArenaAPIError,
     ArenaAuthError,
     ArenaConfigError,
+    ArenaRouteMissingError,
 )
 from agilerl.harness_connect import (
     AGENT_KEY_ENV,
@@ -820,6 +822,12 @@ prompt_option = click.option(
     default=None,
     help="Release the machines after this many idle minutes (1 to 60); the next call wakes the agent. Dedicated GPUs only.",
 )
+@click.option(
+    "--quote",
+    "quote_only",
+    is_flag=True,
+    help="Print what the deploy bills an hour; never starts it, also with --yes.",
+)
 @yes_option
 @agent_command
 @click.pass_obj
@@ -835,6 +843,7 @@ def deploy(
     eval_run_id: str | None,
     prompt: str | None,
     scale_to_zero: int | None,
+    quote_only: bool,
     yes: bool,
 ) -> None:
     """Serve a model version or a catalog model behind the agent's URL: its first deployment, or a swap of the live one."""
@@ -854,11 +863,49 @@ def deploy(
             body["evalRunId"] = eval_run_id
         if scale_to_zero is not None:
             body["scaleToZero"] = {"idleMinutes": scale_to_zero}
-        confirm(f"Deploy {model_version or base_model} on agent {agent}?", yes)
-        reply = post_confirming_price(
-            client, agent_path(agent, "deployments"), body, yes
-        )
+        path = agent_path(agent, "deployments")
+        if quote_only:
+            quote = client.request("POST", f"{path}/quote", json=body)
+            emit_done(f"This deploy bills {billed(quote)}.", **quote)
+            return
+        if not yes:
+            body = confirm_deploy(
+                client, path, body, f"Deploy {model_version or base_model} on {agent}"
+            )
+        reply = post_confirming_price(client, path, body, yes)
     emit_deployment(agent, reply)
+
+
+def billed(quote: dict) -> str:
+    """A deploy's price as a sentence ends with it.
+
+    :param quote: ``POST deployments/quote``.
+    :return: Such as ``$3.6 an hour on l4x1``.
+    """
+    price = quote["pricePerHourUsd"]
+    if price is None:
+        return "no hourly price"
+    return f"${price:g} an hour on {quote['resourceClassName']}"
+
+
+def confirm_deploy(client: ArenaClient, path: str, body: dict, deploy: str) -> dict:
+    """Ask to go ahead with a deploy, naming its hourly price when Arena can quote it.
+
+    :param client: The client.
+    :param path: The agent's ``deployments`` route.
+    :param body: The deploy's body.
+    :param deploy: What it does, for the question.
+    :return: The body, confirming the price the user agreed to.
+    """
+    try:
+        quote = client.request("POST", f"{path}/quote", json=body)
+    except ArenaRouteMissingError:
+        # An Arena server without the route names the price when the deploy is sent.
+        confirm(f"{deploy}?", yes=False)
+        return body
+    confirm(f"{deploy}? It bills {billed(quote)}.", yes=False)
+    price = quote["pricePerHourUsd"]
+    return body if price is None else confirmed(body, price)
 
 
 @agent_group.command("stop")

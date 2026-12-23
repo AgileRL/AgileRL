@@ -32,6 +32,7 @@ class Server(NamedTuple):
     posted: list[dict]
     refusals: list[dict]
     accepted: dict
+    quotes: list[dict]
 
 
 def price_refusal(price: float) -> dict:
@@ -53,9 +54,18 @@ class Promotes(BaseHTTPRequestHandler):
     posted: list[dict]
     refusals: list[dict]
     accepted: dict
+    quotes: list[dict]
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", 0))
+        if self.path.endswith("/deployments/quote"):
+            # With no quote, an Arena server without the route, which names the price in its 409.
+            self.rfile.read(length)
+            if self.quotes:
+                self.reply(self.quotes[0], 200)
+            else:
+                self.reply({}, 405)
+            return
         self.posted.append(json.loads(self.rfile.read(length) or b"{}"))
         if self.refusals:
             self.reply(self.refusals.pop(0), 409)
@@ -93,15 +103,21 @@ def server() -> Iterator[Server]:
     posted: list[dict] = []
     refusals: list[dict] = []
     accepted: dict = {}
+    quotes: list[dict] = []
     handler = type(
         "Handler",
         (Promotes,),
-        {"posted": posted, "refusals": refusals, "accepted": accepted},
+        {
+            "posted": posted,
+            "refusals": refusals,
+            "accepted": accepted,
+            "quotes": quotes,
+        },
     )
     http = HTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=http.serve_forever, daemon=True).start()
     yield Server(
-        f"http://127.0.0.1:{http.server_address[1]}", posted, refusals, accepted
+        f"http://127.0.0.1:{http.server_address[1]}", posted, refusals, accepted, quotes
     )
     http.shutdown()
     http.server_close()
@@ -293,6 +309,15 @@ def test_cli_gpu_without_yes_asks_and_resends_after_yes(
     assert result.exit_code == 0, result.output
     assert "Start billing at $2.5" in result.stdout
     assert server.posted[1]["confirmPricePerHourUsd"] == 2.5
+
+
+def test_cli_deploy_sends_the_quoted_price_the_user_agreed_to(server, terminal) -> None:
+    server.quotes.append({"pricePerHourUsd": 3.6, "resourceClassName": "l4x1"})
+
+    result = run_cli(server.url, "agent", "deploy", "--version", VERSION, input="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert [sent["confirmPricePerHourUsd"] for sent in server.posted] == [3.6]
 
 
 @pytest.mark.parametrize("command", [("deploy", "--version", VERSION), ("rollback",)])
