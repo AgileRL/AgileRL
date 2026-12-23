@@ -1072,7 +1072,7 @@ rubric_group = versioned_file_group(
         options=RUBRIC_METADATA_OPTIONS,
         build=rubric_metadata,
         push_help="Without --entrypoint, Arena finds the scorer in the new file again. "
-        "Without judge flags it keeps the current version's judge.",
+        "Without judge flags it keeps the current version's judge, if the new scorer takes one.",
     ),
     archive_whole=True,
 )
