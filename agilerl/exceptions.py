@@ -21,6 +21,24 @@ def field_error_line(error: dict[str, str]) -> str:
     return f"{error['path']}: {error['message']}" if error["path"] else error["message"]
 
 
+def field_errors(body: dict[str, Any] | None) -> list[dict[str, str]]:
+    """The field errors in an error body, leaving out what only a gateway's body holds.
+
+    :param body: The body, when there is one.
+    :return: Its ``{"path", "message"}`` items.
+    """
+    errors = body.get("errors") if body else None
+    if not isinstance(errors, list):
+        return []
+    return [
+        error
+        for error in errors
+        if isinstance(error, dict)
+        and isinstance(error.get("path"), str)
+        and isinstance(error.get("message"), str)
+    ]
+
+
 class ArenaError(Exception):
     """Base class for every Arena client error."""
 
@@ -85,7 +103,7 @@ class ArenaAPIError(ArenaError):
         self.detail = detail
         self.status_code = status_code
         self.body = body
-        self.errors: list[dict[str, str]] = body.get("errors", []) if body else []
+        self.errors = field_errors(body)
         if self._label is None:
             message = detail
         else:
@@ -177,10 +195,8 @@ def error_body(raw: str) -> dict[str, Any] | None:
         return None
     # The managed /v1 routes answer as OpenAI does: {"error": {"message", "type"}}.
     if isinstance(body, dict) and isinstance(body.get("error"), dict):
-        body = {
-            "description": body["error"].get("message"),
-            "error": body["error"].get("type"),
-        }
+        error = body["error"]
+        body = {**body, "description": error.get("message") or error.get("type")}
     if isinstance(body, dict) and any(
         isinstance(body.get(k), str) for k in MESSAGE_KEYS
     ):

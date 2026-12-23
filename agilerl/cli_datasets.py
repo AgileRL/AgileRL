@@ -6,7 +6,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +42,10 @@ from agilerl.cli_common import (
 )
 from agilerl.cli_data import EXISTING_FILE
 from agilerl.client import ArenaClient, JsonValue
-from agilerl.exceptions import ArenaAPIError
+from agilerl.exceptions import ArenaAPIError, ArenaConflictError
 from agilerl.output import emit_result, held_out_shown, json_output_enabled
+
+logger = logging.getLogger(__name__)
 
 DATASET_KINDS = ("traces", "sft", "preference", "reasoning")
 # The largest file one request takes; a larger one goes in parts.
@@ -46,6 +53,14 @@ SINGLE_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024
 # Part URLs asked for at once, as many as an upload's start gives.
 PART_URL_BATCH = 64
 MB = 1024 * 1024
+# Sends of one file, part or completion, and reads to settle one send; the wait between them doubles from the base.
+TRANSFER_ATTEMPTS = 3
+RETRY_BASE_SECONDS = 0.25
+# Reads that wait for an earlier send to finish storing: Arena cuts a request off at 60 s.
+FILE_POLLS = 12
+FILE_POLL_SECONDS = 5
+# Longer than Arena's own 60 s, so its answer arrives before the client gives up.
+UPLOAD_TIMEOUT_SECONDS = 75.0
 # A range copy of the live traces seals them first, which Arena waits up to 50 s for.
 COPY_TIMEOUT_SECONDS = 75.0
 
@@ -126,52 +141,338 @@ def datasets_upload(
         "columns": columns_option(columns),
         "description": description,
     }
+
+    def say_deleted(dataset_id: str) -> None:
+        error_console.print(f"Deleted dataset {dataset_id}: its file didn't upload.")
+
     with arena(settings) as client:
-        dataset = client.request("POST", agent_path(agent, "datasets"), json=body)
-        dataset_path = agent_path(agent, "datasets", dataset["id"])
         try:
-            uploaded = upload_dataset_file(client, dataset_path, path)
-        except BaseException:
-            if clean_up(client, "DELETE", dataset_path):
-                error_console.print(
-                    f"Deleted dataset {dataset['id']}: its file didn't upload."
-                )
+            dataset = upload_new_dataset(client, agent, body, path, say_deleted)
+        except (KeyboardInterrupt, SystemExit) as stop:
+            # Click prints only "Aborted!" for Ctrl-C; this error names the dataset that was kept.
+            if isinstance(stop.__cause__, UploadUnresolvedError):
+                raise stop.__cause__ from None
             raise
-    emit_result(uploaded)
+        emit_result(dataset)
+
+
+class UploadUnresolvedError(ArenaAPIError):
+    """Arena may have stored the file but didn't say so, so its dataset is kept."""
+
+    _label = None
+
+    def __init__(self, detail: str, status_code: int, dataset_id: str) -> None:
+        """Build the error.
+
+        :param detail: What happened and what to do.
+        :param status_code: The last send's HTTP status, 0 without an answer.
+        :param dataset_id: The dataset that was kept.
+        """
+        super().__init__(detail, status_code)
+        self.dataset_id = dataset_id
+
+
+@dataclass
+class FileOutcome:
+    """What is known of a dataset's file. Clean-up goes by this, not by the error: Ctrl-C can replace any error."""
+
+    may_be_stored: bool = False
+
+
+def upload_new_dataset(
+    client: ArenaClient,
+    agent_id: str,
+    body: dict[str, object],
+    path: Path,
+    on_deleted: Callable[[str], None] | None = None,
+) -> JsonValue:
+    """Create a dataset and upload PATH into it; delete it again when the file is not stored.
+
+    :param client: The client.
+    :param agent_id: The agent's id.
+    :param body: The dataset to create.
+    :param path: The file.
+    :param on_deleted: Called with the dataset's id once it is deleted.
+    :return: The dataset.
+    :raises ArenaAPIError: If the dataset or its file was refused.
+    :raises UploadUnresolvedError: If Arena may have stored the file but didn't say so; the dataset is kept.
+        ``KeyboardInterrupt`` and ``SystemExit`` come out as themselves, with this error as their cause.
+    """
+    dataset = client.request("POST", agent_path(agent_id, "datasets"), json=body)
+    dataset_path = agent_path(agent_id, "datasets", dataset["id"])
+    outcome = FileOutcome()
+    try:
+        return upload_dataset_file(client, dataset_path, path, outcome)
+    except BaseException:
+        if outcome.may_be_stored:
+            raise
+        try:
+            client.send("DELETE", dataset_path)
+        except ArenaAPIError as exc:
+            logger.warning(
+                "Dataset %s has no file, but couldn't be deleted: %s",
+                dataset["id"],
+                exc,
+            )
+        else:
+            if on_deleted:
+                on_deleted(dataset["id"])
+        raise
 
 
 def upload_dataset_file(
-    client: ArenaClient, dataset_path: str, path: Path
+    client: ArenaClient,
+    dataset_path: str,
+    path: Path,
+    outcome: FileOutcome | None = None,
 ) -> JsonValue:
     """Send PATH as the dataset's file: in one request up to 50 MB, else in parts.
 
-    A failed upload in parts is aborted, so the store keeps none of them.
+    An upload in parts whose file is not stored is aborted, so the store keeps none of them.
 
     :param client: The client.
-    :param dataset_path: The dataset's route.
+    :param dataset_path: The route of a dataset the caller created, with no file.
     :param path: The file.
+    :param outcome: Told whether the file may be stored.
     :return: The dataset.
+    :raises ArenaAPIError: If the file is not stored.
+    :raises UploadUnresolvedError: If Arena may have stored the file but didn't say so.
     """
+    outcome = outcome or FileOutcome()
     size = path.stat().st_size
     if size <= SINGLE_UPLOAD_LIMIT_BYTES:
-        return client.request(
-            "PUT",
-            f"{dataset_path}/file",
-            params={"fileName": path.name},
-            content=path.read_bytes(),
-        )
-    upload = client.request(
-        "POST", f"{dataset_path}/uploads", json={"fileName": path.name, "size": size}
+        content = path.read_bytes()
+
+        def put_file() -> dict[str, Any]:
+            return ask(
+                client,
+                "PUT",
+                f"{dataset_path}/file",
+                params={"fileName": path.name},
+                content=content,
+                min_timeout=UPLOAD_TIMEOUT_SECONDS,
+            )
+
+        return send_until_settled(client, dataset_path, path.name, put_file, outcome)
+    upload = ask(
+        client,
+        "POST",
+        f"{dataset_path}/uploads",
+        json={"fileName": path.name, "size": size},
     )
     names = {"fileName": upload["fileName"], "uploadId": upload["uploadId"]}
     try:
         parts = send_parts(client, dataset_path, upload, path, size)
-        return client.request(
-            "POST", f"{dataset_path}/uploads/complete", json={**names, "parts": parts}
+
+        def complete() -> dict[str, Any]:
+            return ask(
+                client,
+                "POST",
+                f"{dataset_path}/uploads/complete",
+                json={**names, "parts": parts},
+                min_timeout=UPLOAD_TIMEOUT_SECONDS,
+            )
+
+        return send_until_settled(
+            client, dataset_path, path.name, complete, outcome, completion=True
         )
     except BaseException:
-        clean_up(client, "POST", f"{dataset_path}/uploads/abort", names)
+        if not outcome.may_be_stored:
+            # Arena aborts an abandoned upload itself, so a failure here leaves nothing behind.
+            with suppress(ArenaAPIError):
+                client.send("POST", f"{dataset_path}/uploads/abort", json=names)
         raise
+
+
+def ask(client: ArenaClient, method: str, path: str, **request: Any) -> dict[str, Any]:
+    """Send a request that is answered with a JSON object; any other answer counts as none.
+
+    :param client: The client.
+    :param method: HTTP method.
+    :param path: Path under ``/api``.
+    :param request: What else :meth:`ArenaClient.request` takes.
+    :return: The object.
+    :raises ArenaAPIError: If Arena refused the request, can't be reached or its answer can't be read.
+    """
+    try:
+        answer = client.request(method, path, **request)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict):
+        msg = "Arena's answer couldn't be read."
+        raise ArenaAPIError(msg)
+    return answer
+
+
+def uncertain(failure: ArenaAPIError) -> bool:
+    """Whether a failed request may have been done, or may pass when sent again.
+
+    :param failure: The request's error.
+    :return: ``True`` with no answer, a timeout, rate limiting or a server error.
+    """
+    return failure.status_code in (0, 408, 429) or failure.status_code >= 500
+
+
+def send_is_over(failure: ArenaAPIError, completion: bool) -> bool:
+    """Whether a failed send is final: Arena refused it, or undid the file's write.
+
+    :param failure: The send's error.
+    :param completion: Whether it sent a completion.
+    :return: ``True`` for a refusal, and for a file's 5xx with Arena's own error code.
+    """
+    # Arena's own 5xx says it undid the file's write; a completion's says nothing.
+    undone = (
+        not completion
+        and failure.status_code >= 500
+        and failure.body is not None
+        and isinstance(failure.body.get("error"), str)
+    )
+    return undone or not uncertain(failure)
+
+
+def back_off(failures: int) -> None:
+    """Wait before trying again, twice as long after each failure.
+
+    :param failures: Tries that failed so far, 1 or more.
+    """
+    time.sleep(RETRY_BASE_SECONDS * 2 ** (failures - 1))
+
+
+def send_until_settled(
+    client: ArenaClient,
+    dataset_path: str,
+    file_name: str,
+    send: Callable[[], dict[str, Any]],
+    outcome: FileOutcome,
+    completion: bool = False,
+) -> dict[str, Any]:
+    """Store the file with SEND, reading the dataset and sending again while the outcome is unknown.
+
+    :param client: The client.
+    :param dataset_path: The dataset's route.
+    :param file_name: The file's name; on a dataset the caller created with no file, it means this file is stored.
+    :param send: Sends the file, or the completion of its parts.
+    :param outcome: Told that the file may be stored, before it is sent, and when it turns out not to be.
+    :param completion: Whether SEND is a completion.
+    :return: The dataset.
+    :raises ArenaAPIError: If the file is not stored.
+    :raises UploadUnresolvedError: If the file may be stored; the cause when the program is being stopped.
+    """
+    # What a repeated send can be refused with only when no earlier one stored the file.
+    not_stored = (400, 404) if completion else (400, 404, 413, 422)
+    step = "upload's completion" if completion else "file upload"
+    sent_before = False
+    outcome.may_be_stored = True
+    # Errors are raised outside `except`, so none is chained to one that could quote a signed URL.
+    try:
+        for sends in range(1, TRANSFER_ATTEMPTS + 1):
+            try:
+                return send()
+            except ArenaAPIError as exc:
+                failure = exc
+            conflict = failure.status_code == httpx.codes.CONFLICT
+            if not (sent_before or conflict or uncertain(failure)):
+                outcome.may_be_stored = False
+                raise failure
+            if conflict and sent_before:
+                dataset = poll_for_file(client, dataset_path, file_name)
+            else:
+                dataset = read_dataset(client, dataset_path)
+            if dataset is None:
+                break
+            if dataset.get("fileName") == file_name:
+                return dataset
+            if send_is_over(failure, completion):
+                if not sent_before or failure.status_code in not_stored:
+                    outcome.may_be_stored = False
+                    raise failure
+                break
+            sent_before = True
+            if sends < TRANSFER_ATTEMPTS:
+                back_off(sends)
+    except ArenaAPIError:
+        raise
+    except (KeyboardInterrupt, SystemExit) as stop:
+        if not outcome.may_be_stored:
+            raise
+        raise stop from unresolved(stop, step, dataset_path)
+    except BaseException as exc:
+        raise unresolved(exc, step, dataset_path) from exc
+    raise unresolved(failure, step, dataset_path)
+
+
+def read_dataset(
+    client: ArenaClient, dataset_path: str, attempts: int = TRANSFER_ATTEMPTS
+) -> dict[str, Any] | None:
+    """Read the dataset, trying again when that fails.
+
+    :param client: The client.
+    :param dataset_path: The dataset's route.
+    :param attempts: Reads before giving up.
+    :return: The dataset, or ``None`` when it can't be read.
+    """
+    reads = 0
+    while True:
+        try:
+            return ask(client, "GET", dataset_path)
+        except ArenaAPIError:
+            reads += 1
+        if reads == attempts:
+            return None
+        back_off(reads)
+
+
+def poll_for_file(
+    client: ArenaClient, dataset_path: str, file_name: str
+) -> dict[str, Any] | None:
+    """Wait for an earlier send to finish storing the file.
+
+    :param client: The client.
+    :param dataset_path: The dataset's route.
+    :param file_name: The file's name.
+    :return: The dataset once it holds the file, or ``None`` when it never did.
+    """
+    for _ in range(FILE_POLLS):
+        time.sleep(FILE_POLL_SECONDS)
+        dataset = read_dataset(client, dataset_path, attempts=1)
+        if dataset is not None and dataset.get("fileName") == file_name:
+            return dataset
+    return None
+
+
+def unresolved(
+    failure: BaseException, step: str, dataset_path: str
+) -> UploadUnresolvedError:
+    """The error for a file that may be stored, saying what to do.
+
+    It quotes only a conflict's reason: another failure's text could hold anything.
+
+    :param failure: The last send's error, or what stopped the upload.
+    :param step: What failed, e.g. ``"file upload"``.
+    :param dataset_path: The dataset's route.
+    :return: The error, with the failure's status.
+    """
+    status = failure.status_code if isinstance(failure, ArenaAPIError) else 0
+    if isinstance(failure, KeyboardInterrupt):
+        how = "was interrupted"
+    elif not isinstance(failure, ArenaAPIError):
+        how = f"stopped on {type(failure).__name__}"
+    elif status in (408, 504) or isinstance(failure.__cause__, httpx.TimeoutException):
+        how = "timed out"
+    elif status == 0:
+        how = "got no answer"
+    else:
+        how = f"got HTTP {status}"
+    dataset_id = dataset_path.rsplit("/", 1)[-1]
+    msg = (
+        f"The {step} {how}, so Arena may still store the file. "
+        f"Dataset {dataset_id} was kept. "
+        "Check it with 'arena agent datasets show'. If it still has no file after "
+        "5 minutes, delete it and upload again."
+    )
+    if isinstance(failure, ArenaConflictError):
+        msg = f"{msg} Arena's reason: {failure.detail}"
+    return UploadUnresolvedError(msg, status, dataset_id)
 
 
 def send_parts(
@@ -195,7 +496,10 @@ def send_parts(
     urls = {part["partNumber"]: part["url"] for part in parts if "url" in part}
     sent: list[dict[str, object]] = []
     bytes_sent = 0
-    show_progress = not json_output_enabled()
+    # Progress is for the command line, not for Python callers.
+    show_progress = (
+        click.get_current_context(silent=True) is not None and not json_output_enabled()
+    )
     if show_progress:
         error_console.print(
             f"Uploading {escape(path.name)} ({size / MB:.0f} MB) in {len(parts)} parts."
@@ -203,20 +507,22 @@ def send_parts(
     with path.open("rb") as file:
         for index, part in enumerate(parts):
             number = part["partNumber"]
-            if number not in urls:
-                batch = parts[index : index + PART_URL_BATCH]
-                request = {
-                    "fileName": upload["fileName"],
-                    "uploadId": upload["uploadId"],
-                    "size": size,
-                    "partNumbers": [p["partNumber"] for p in batch],
-                }
-                renewed = client.request(
-                    "POST", f"{dataset_path}/uploads/part-urls", json=request
-                )
-                urls.update({p["partNumber"]: p["url"] for p in renewed["parts"]})
-            chunk = file.read(part["size"])
-            etag = put_part(client, upload["partDelivery"], urls[number], chunk)
+            url_request = {
+                "fileName": upload["fileName"],
+                "uploadId": upload["uploadId"],
+                "size": size,
+                "partNumbers": [
+                    p["partNumber"] for p in parts[index : index + PART_URL_BATCH]
+                ],
+            }
+            etag = send_part(
+                client,
+                dataset_path,
+                upload["partDelivery"],
+                urls,
+                url_request,
+                file.read(part["size"]),
+            )
             sent.append({"partNumber": number, "etag": etag})
             bytes_sent += part["size"]
             if show_progress:
@@ -225,6 +531,80 @@ def send_parts(
                     f"({bytes_sent / MB:.0f} of {size / MB:.0f} MB)."
                 )
     return sent
+
+
+class PartURLExpiredError(ArenaAPIError):
+    """The store refused a part because its URL expired."""
+
+
+class PartURLUnusableError(ArenaAPIError):
+    """No request can be sent to a part's URL."""
+
+
+def send_part(
+    client: ArenaClient,
+    dataset_path: str,
+    delivery: str,
+    urls: dict[int, str],
+    url_request: dict[str, Any],
+    body: bytes,
+) -> str:
+    """PUT one part, sending it again when that may help and renewing its URL if it expired.
+
+    :param client: The client.
+    :param dataset_path: The dataset's route.
+    :param delivery: The upload's ``partDelivery``.
+    :param urls: Each part's URL by number; new ones are added.
+    :param url_request: Asks for new URLs for this part and the next ones.
+    :param body: The part's bytes.
+    :return: The part's ``ETag``.
+    :raises ArenaAPIError: If the part didn't upload.
+    """
+    number = url_request["partNumbers"][0]
+    # Whether the URL is new and no send has used it yet: refused then, another won't help.
+    renewed = False
+    sends = 0
+    while True:
+        try:
+            if number not in urls:
+                path = f"{dataset_path}/uploads/part-urls"
+                answer = ask(client, "POST", path, json=url_request)
+                urls.update({p["partNumber"]: p["url"] for p in answer["parts"]})
+            return put_part(client, delivery, urls[number], body)
+        except ArenaAPIError as exc:
+            failure = exc
+        if isinstance(failure, PartURLExpiredError) and not renewed:
+            renewed = True
+            del urls[number]
+            continue
+        sends += 1
+        unusable = isinstance(failure, PartURLUnusableError)
+        if sends == TRANSFER_ATTEMPTS or unusable or not uncertain(failure):
+            raise failure
+        # Without a URL, it was the request for one that failed.
+        if number in urls:
+            renewed = False
+        back_off(sends)
+
+
+def usable_url(url: str, base_url: str) -> httpx.URL:
+    """A part's URL, once it is known that a request can be sent to it.
+
+    The URL is a credential, so the error neither holds it nor is chained to one that quotes it.
+
+    :param url: The URL, or a path on ``base_url``.
+    :param base_url: What a path is on; empty when the URL must be a full one.
+    :return: The full URL.
+    :raises PartURLUnusableError: If no request can be sent to it.
+    """
+    with suppress(httpx.InvalidURL, UnicodeError):
+        part = httpx.URL(base_url).join(url)
+        # A socket encodes the host like this, and fails on an empty or too long label.
+        part.raw_host.decode("ascii").encode("idna")
+        if part.scheme in ("http", "https") and part.host:
+            return part
+    msg = "Arena gave a part a URL that can't be used."
+    raise PartURLUnusableError(msg)
 
 
 def put_part(client: ArenaClient, delivery: str, url: str, body: bytes) -> str:
@@ -238,45 +618,56 @@ def put_part(client: ArenaClient, delivery: str, url: str, body: bytes) -> str:
     :return: The part's ``ETag``.
     :raises ArenaAPIError: If the part didn't upload.
     """
+    part = usable_url(url, client.base_url if delivery == "api" else "")
     if delivery == "api":
-        part = httpx.URL(url)
         response = client.send(
             "PUT",
             f"{client.base_url}{part.path}",
             params=dict(part.params),
             content=body,
+            min_timeout=UPLOAD_TIMEOUT_SECONDS,
         )
-        return response.headers["ETag"]
-    try:
-        response = client.http.put(url, content=body)
-    except httpx.HTTPError as exc:
-        msg = f"Could not reach the store: {exc}"
-        raise ArenaAPIError(msg) from exc
-    if response.is_error:
-        msg = f"The store refused a part: HTTP {response.status_code}."
+    else:
+        response = put_to_store(client, url, body)
+    etag = response.headers.get("ETag")
+    if not etag:
+        msg = "The store took a part but gave no ETag."
         raise ArenaAPIError(msg, status_code=response.status_code)
-    return response.headers["ETag"]
+    return etag
 
 
-def clean_up(
-    client: ArenaClient, method: str, path: str, body: object | None = None
-) -> bool:
-    """Undo what a failed upload left; a failure here is printed, so the upload's own error is the one raised.
+def put_to_store(client: ArenaClient, url: str, body: bytes) -> httpx.Response:
+    """PUT a part to a presigned URL with no Arena credentials or cookies, following no redirect.
 
-    :param client: The client.
-    :param method: HTTP method.
-    :param path: Path under ``/api``.
-    :param body: JSON body.
-    :return: Whether it was undone.
+    The URL is a credential, so no error holds it or is chained to one that does.
+
+    :param client: The client, whose connections it uses.
+    :param url: The presigned URL.
+    :param body: The part's bytes.
+    :return: The store's successful response.
+    :raises PartURLExpiredError: If the URL expired.
+    :raises ArenaAPIError: If the store can't be reached, redirects or refuses the part.
     """
+    request = client.http.build_request("PUT", url, content=body)
+    request.headers.pop("Cookie", None)
+    response = None
     try:
-        client.request(method, path, json=body)
-    except ArenaAPIError as exc:
-        error_console.print(
-            f"Couldn't clean up after the failed upload: {escape(str(exc))}"
-        )
-        return False
-    return True
+        response = client.http.send(request, follow_redirects=False)
+    except httpx.HTTPError as exc:
+        reason = type(exc).__name__
+    if response is None:
+        msg = f"Could not reach the store: {reason}."
+        raise ArenaAPIError(msg)
+    if response.is_success:
+        return response
+    status = response.status_code
+    msg = f"The store refused a part: HTTP {status}."
+    # S3 answers an expired URL 403, and Google Cloud Storage 400 with this code.
+    if status == 403 or (
+        status == 400 and "<Code>ExpiredToken</Code>" in response.text
+    ):
+        raise PartURLExpiredError(msg, status_code=status)
+    raise ArenaAPIError(msg, status_code=status)
 
 
 @datasets_group.command("import")

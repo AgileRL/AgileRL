@@ -27,6 +27,7 @@ from typing_extensions import NotRequired, Self
 
 from agilerl.choices import TraceWindow, given
 from agilerl.cli_common import agent_path
+from agilerl.cli_datasets import upload_new_dataset
 from agilerl.client import ArenaClient
 
 
@@ -871,7 +872,9 @@ class Datasets:
         kind: str,
         columns: dict[str, Any] | None = None,
     ) -> Dataset:
-        """Create a dataset and upload *path* (JSONL, CSV or Parquet) into it.
+        """Create a dataset and upload *path* (JSONL, CSV or Parquet) into it, in parts over 50 MB.
+
+        The dataset is deleted again when its file is not stored.
 
         :param agent_id: The agent's id.
         :param path: The file.
@@ -879,17 +882,12 @@ class Datasets:
         :param kind: ``traces``, ``sft``, ``preference`` or ``reasoning``.
         :param columns: Column roles; an SFT dataset needs ``format``.
         :return: The dataset.
+        :raises UploadUnresolvedError: If Arena may have stored the file but
+            didn't say so; the dataset is kept. ``KeyboardInterrupt`` and
+            ``SystemExit`` come out as themselves, with this error as their cause.
         """
         body = {"name": name, "kind": kind, "source": "upload", "columns": columns}
-        dataset = self.client.request(
-            "POST", agent_path(agent_id, "datasets"), json=body
-        )
-        return self.client.request(
-            "PUT",
-            agent_path(agent_id, "datasets", dataset["id"], "file"),
-            params={"fileName": path.name},
-            content=path.read_bytes(),
-        )
+        return upload_new_dataset(self.client, agent_id, body, path)
 
     def versions(self, agent_id: str, dataset_id: str) -> list[DatasetVersion]:
         """The dataset's versions, newest first, each with its held-out split.

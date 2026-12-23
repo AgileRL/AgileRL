@@ -90,20 +90,20 @@ def response_error(status: int, raw: str) -> ArenaAPIError:
         ctx = click.get_current_context(silent=True)
         command = f"'{ctx.command_path}'" if ctx else "this request"
         msg = f"This Arena server doesn't support {command} yet."
-        return ArenaRouteMissingError(msg, status_code=status)
+        return ArenaRouteMissingError(msg, status_code=status, body=body)
     if status == 404:
-        return ArenaNotFoundError(detail, status_code=status)
+        return ArenaNotFoundError(detail, status_code=status, body=body)
     if status == 401:
         msg = "Your CLI key was refused. Run 'arena login'."
-        return ArenaAPIError(msg, status_code=status)
+        return ArenaAPIError(msg, status_code=status, body=body)
     if status == 403:
-        return ArenaPermissionError(detail, status_code=status)
+        return ArenaPermissionError(detail, status_code=status, body=body)
     if (
         status == 426
         and body is not None
         and body.get("error") == UPGRADE_REQUIRED_ERROR
     ):
-        return ArenaClientUpgradeRequiredError(detail, status_code=status)
+        return ArenaClientUpgradeRequiredError(detail, status_code=status, body=body)
     if status == 409 and body is not None:
         if body.get("error") == "resume_not_confirmed":
             return ArenaResumeNotConfirmedError(detail, status, body)
@@ -113,7 +113,7 @@ def response_error(status: int, raw: str) -> ArenaAPIError:
         return ArenaConflictError(detail, status_code=status, body=body)
     if status in VALIDATION_STATUSES:
         return ArenaValidationError(detail, status_code=status, body=body)
-    return ArenaAPIError(detail, status_code=status)
+    return ArenaAPIError(detail, status_code=status, body=body)
 
 
 def auth_header(token: str | None) -> dict[str, str]:
