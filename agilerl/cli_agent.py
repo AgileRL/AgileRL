@@ -18,6 +18,7 @@ import httpx
 from agilerl import console, error_console
 from agilerl.choices import (
     HOSTED,
+    given,
     is_ulid,
     manifest_create,
     manifest_settings,
@@ -1263,16 +1264,25 @@ def model_versions_remove(
 
 @model_versions_group.command("compare")
 @click.argument("model_versions", nargs=-1, required=True)
+@click.option(
+    "--suite",
+    default=None,
+    help="Take each version's latest eval from this eval suite, by name without :vN.",
+)
 @agent_command
 @click.pass_obj
 def model_versions_compare(
-    settings: Settings, agent: str, model_versions: tuple[str, ...]
+    settings: Settings,
+    agent: str,
+    model_versions: tuple[str, ...],
+    suite: str | None,
 ) -> None:
     """Compare up to three MODEL_VERSIONS (labels or ids): latest eval, feature check and serving history."""
     with arena(settings) as client:
         ids = [model_version_id(client, agent, version) for version in model_versions]
         path = agent_path(agent, "model-versions", "compare")
-        compared = client.request("GET", path, params={"ids": ",".join(ids)})
+        params = {"ids": ",".join(ids), **given(suite=suite)}
+        compared = client.request("GET", path, params=params)
     if json_output_enabled():
         print_json(compared)
         return

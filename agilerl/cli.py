@@ -29,9 +29,10 @@ from agilerl.cli_common import (
     RootGroup,
     SectionedGroup,
     Settings,
-    agent_command,
     agent_names,
+    agent_option,
     arena,
+    chosen_agent,
     cluster_id_of,
     confirm,
     current_organization,
@@ -414,20 +415,22 @@ def class_row(cls: dict) -> dict:
     default=None,
     help="The context to size the model at, up to and by default its base model's context.",
 )
-@agent_command
+@agent_option
 @click.pass_obj
 def compute_serving_fit(
     settings: Settings,
-    agent: str,
+    agent_flag: str | None,
     model_version: str | None,
     base_model: str | None,
     compute: str | None,
     max_context_length: int | None,
 ) -> None:
     """Show where a model serves: each class's fit, why not and price, and per GPU type the class 'arena agent deploy --gpu-type' gets."""
+    # A catalog model belongs to no agent.
+    agent = None if model_version is None else chosen_agent(agent_flag)
     with arena(settings) as client:
         body = {
-            "agentId": agent,
+            **given(agentId=agent),
             **served_model(client, agent, model_version, base_model),
             **given(compute=compute, maxModelLen=max_context_length),
         }
