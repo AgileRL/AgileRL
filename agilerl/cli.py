@@ -355,7 +355,15 @@ def org_storage(
         return
     cluster = storage["cluster"]
     where = f"cluster {cluster['name']}'s bucket" if cluster else "Arena's storage"
-    console.print(f"New data goes to {where}.")
+    # Cluster names are text, not markup: "lab [east]" prints whole.
+    console.print(f"New data goes to {where}.", markup=False)
+    if cluster and cluster.get("offCloudReason"):
+        console.print(
+            f"{cluster['offCloudReason']} If the cluster does run on that cloud, Arena can't read "
+            "its nodes: check the cluster's health. Move storage to Arena ('arena org storage --arena') "
+            "or to a cluster on that cloud ('arena org storage --cluster <cluster-id>').",
+            markup=False,
+        )
 
 
 @main.group("compute", invoke_without_command=True)

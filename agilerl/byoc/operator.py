@@ -518,6 +518,13 @@ def storage_notice(cluster: dict[str, Any]) -> str | None:
     if state is None:
         return None
     if not cluster["orgStorage"]:
+        if state == "pending_cloud":
+            return (
+                f"Cluster {cluster['name']!r} will take your organization's storage once its "
+                "operator connects and its first health report confirms its nodes are on your "
+                "marketplace's cloud. Until then new datasets, runs and models go to Arena's "
+                "storage."
+            )
         return (
             f"Cluster {cluster['name']!r} takes your organization's storage once its "
             "agent connects. Until then new datasets, runs and models go to Arena's storage."

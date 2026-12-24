@@ -1073,6 +1073,52 @@ def test_org_storage_with_no_flags_reads_and_prints_where_new_data_goes(
     assert says in result.output
 
 
+OFF_CLOUD_REASON = (
+    "Cluster 'lab [east]' can't hold your organisation's storage. Your organisation is billed "
+    "through {cloud} Marketplace, so it can store only on its own {cloud} clusters or on "
+    "Arena's storage."
+)
+UNREAD_NODES = (
+    "If the cluster does run on that cloud, Arena can't read its nodes: check the cluster's "
+    "health."
+)
+MOVE_STORAGE = (
+    "Move storage to Arena ('arena org storage --arena') or to a cluster on that cloud "
+    "('arena org storage --cluster <cluster-id>')."
+)
+
+
+@pytest.mark.parametrize("cloud", ["AWS", "Google Cloud", "Azure"])
+def test_org_storage_off_the_marketplaces_cloud_says_why_and_how_to_move(
+    arena: FakeArena, cloud: str
+) -> None:
+    """The reason is Arena's own words, so a cluster name in it prints as it is.
+
+    Arena gives the same reason when it can't read the cluster's nodes, so the text covers that too.
+    """
+    reason = OFF_CLOUD_REASON.format(cloud=cloud)
+    cluster = {"id": CLUSTER, "name": "lab [east]", "offCloudReason": reason}
+    arena.routes[("GET", STORAGE)] = {"cluster": cluster}
+
+    result = org("storage")
+
+    assert result.exit_code == 0, result.output
+    says = f"{reason} {UNREAD_NODES} {MOVE_STORAGE}"
+    assert says in " ".join(result.output.split())
+
+
+def test_org_storage_on_the_marketplaces_cloud_says_nothing_about_moving(
+    arena: FakeArena,
+) -> None:
+    cluster = {"id": CLUSTER, "name": "lab", "offCloudReason": None}
+    arena.routes[("GET", STORAGE)] = {"cluster": cluster}
+
+    result = org("storage")
+
+    assert result.exit_code == 0, result.output
+    assert " ".join(result.output.split()) == "New data goes to cluster lab's bucket."
+
+
 def test_org_storage_takes_one_place(arena: FakeArena) -> None:
     result = org("storage", "--cluster", CLUSTER, "--arena")
 
@@ -1466,6 +1512,78 @@ def test_a_failed_install_after_connect_registers_says_how_to_finish(
         "Cluster 'acme-gpu' takes your organization's storage once its agent connects. "
         "Until then new datasets, runs and models go to Arena's storage." in output
     )
+
+
+TAKES_STORAGE_ON_THE_CLOUD = (
+    "Cluster 'acme-gpu' will take your organization's storage once its operator connects and its "
+    "first health report confirms its nodes are on your marketplace's cloud. Until then new "
+    "datasets, runs and models go to Arena's storage."
+)
+TAKES_STORAGE_ONCE_CONNECTED = (
+    "Cluster 'acme-gpu' takes your organization's storage once its agent connects. "
+    "Until then new datasets, runs and models go to Arena's storage."
+)
+
+
+def connect_with_storage_state(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> Result:
+    """``arena clusters connect`` of a cluster that connects while Arena still gives it *state*."""
+    monkeypatch.setattr(
+        cli_cluster,
+        "run_preflight",
+        lambda *_: [PreflightCheck("version", CheckStatus.PASS, "1.33")],
+    )
+    view = {**CLUSTER_VIEW, "orgStorage": False, "orgStorageState": state}
+    arena.routes[("POST", "clusters")] = {"cluster": view, "install": INSTALL}
+    arena.routes[("POST", f"clusters/{CLUSTER}/install-package")] = package({})
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = view
+    arena.routes[("GET", f"clusters/{CLUSTER}/resource-classes/suggested")] = {
+        "suggestions": []
+    }
+    return run("connect", "-f", write(tmp_path, {"name": "acme-gpu"}), "--yes")
+
+
+@pytest.mark.usefixtures("kubernetes")
+def test_connect_says_the_storage_moves_once_a_report_confirms_the_nodes_cloud(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = connect_with_storage_state(arena, tmp_path, monkeypatch, "pending_cloud")
+
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert TAKES_STORAGE_ON_THE_CLOUD in output
+    assert "once its agent connects" not in output
+
+
+@pytest.mark.usefixtures("kubernetes")
+def test_a_failed_install_says_the_storage_waits_for_the_nodes_cloud(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No install package route, so the install fails after the cluster registers."""
+    monkeypatch.setattr(
+        cli_cluster,
+        "run_preflight",
+        lambda *_: [PreflightCheck("version", CheckStatus.PASS, "1.33")],
+    )
+    view = {**CLUSTER_VIEW, "orgStorage": False, "orgStorageState": "pending_cloud"}
+    arena.routes[("POST", "clusters")] = {"cluster": view, "install": INSTALL}
+
+    result = run("connect", "-f", write(tmp_path, {"name": "acme-gpu"}), "--yes")
+
+    assert result.exit_code == 1
+    assert TAKES_STORAGE_ON_THE_CLOUD in " ".join(result.output.split())
+
+
+@pytest.mark.usefixtures("kubernetes")
+def test_connect_with_a_storage_state_it_does_not_know_prints_the_connect_notice(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Arena can add states, so a version of the CLI older than one still connects."""
+    result = connect_with_storage_state(arena, tmp_path, monkeypatch, "a_newer_state")
+
+    assert result.exit_code == 0, result.output
+    assert TAKES_STORAGE_ONCE_CONNECTED in " ".join(result.output.split())
 
 
 def test_create_without_a_terminal_asks_for_yes_before_anything_else(
