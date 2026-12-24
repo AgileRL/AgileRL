@@ -474,7 +474,13 @@ ENV = "01JE0000000000000000000001"
 class FakeLinks:
     """Answers the routes sharing a dataset or environment uses, and records each request."""
 
-    def __init__(self, owner: str = "01JA0000000000000000000009") -> None:
+    def __init__(
+        self,
+        owner: str = "01JA0000000000000000000009",
+        agents: tuple[int, list[dict]] = (200, []),
+    ) -> None:
+        """:param agents: The agent list's status and rows."""
+        self.agents = agents
         self.requests: list[httpx.Request] = []
         self.item = {
             "ownerAgentId": owner,
@@ -502,6 +508,11 @@ class FakeLinks:
         }
         if request.method == "DELETE":
             return httpx.Response(204)
+        status, rows = self.agents
+        answers[("GET", "/api/agents")] = (
+            status,
+            {"items": rows, "nextCursor": None, "hasMore": False, "total": len(rows)},
+        )
         status, body = answers[(request.method, request.url.path)]
         return httpx.Response(status, json=body)
 
@@ -586,12 +597,35 @@ def test_unshare_removes_this_or_the_named_agents_link(
 def test_unshare_on_the_owner_names_from_and_the_agents_it_is_shared_with(
     monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
 ) -> None:
-    fake = FakeLinks(owner=AGENT)
+    fake = FakeLinks(
+        owner=AGENT, agents=(200, [{"id": OTHER_AGENT, "name": "support-bot"}])
+    )
 
     result = run_links(fake, monkeypatch, *args, "--yes")
 
     assert result.exit_code == 2, result.output
     assert "Pass --from AGENT" in result.output
+    assert "support-bot" in result.output
+    assert OTHER_AGENT not in result.output
+    assert fake.sent() == []
+
+
+@pytest.mark.parametrize(
+    "agents", [(200, []), (403, [])], ids=["not listed", "list refused"]
+)
+@pytest.mark.parametrize(
+    "args", [("datasets", "unshare", "faq"), ("environments", "unshare", "tickets")]
+)
+def test_unshare_on_the_owner_shows_the_id_of_an_agent_with_no_name_to_read(
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+    agents: tuple[int, list[dict]],
+) -> None:
+    fake = FakeLinks(owner=AGENT, agents=agents)
+
+    result = run_links(fake, monkeypatch, *args, "--yes")
+
+    assert result.exit_code == 2, result.output
     assert OTHER_AGENT in result.output
     assert fake.sent() == []
 

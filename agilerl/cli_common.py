@@ -32,6 +32,7 @@ from agilerl.choices import (
     target_choices,
     trace_window,
 )
+from agilerl.cli_data_views import shared_with
 from agilerl.client import ArenaClient, segment
 from agilerl.config import AGENT_ENV, resolve_agent, saved_agent, saved_agent_name
 from agilerl.exceptions import (
@@ -932,7 +933,8 @@ def unshare(
     if from_agent is None:
         item = client.request("GET", agent_path(agent, kind, item_id))
         if item["ownerAgentId"] == agent:
-            linked = ", ".join(link["agentId"] for link in item["sharedWith"])
+            names = agent_names(client) if item["sharedWith"] else {}
+            linked = shared_with(item, names)
             msg = f"This agent owns {name}. " + (
                 f"Pass --from AGENT to revoke access; currently shared with: {linked}."
                 if linked
