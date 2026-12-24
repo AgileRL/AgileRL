@@ -5,7 +5,8 @@
 
 Promises: docs/design/af7-8-eval-suites.md L4, and docs/design/cli-command-cleanup.md 43 to 45
 (AF14.304: ``eval-suite-runs`` became ``eval`` and ``eval-runs``). The system prompt:
-docs/design/af7-22-evals-send-the-system-prompt.md.
+docs/design/af7-22-evals-send-the-system-prompt.md. ``--base-model``:
+docs/design/af7-25-eval-base-model.md.
 
 Arena is a loopback HTTP server that answers the suite-run routes and records each call.
 """
@@ -299,6 +300,18 @@ def posts(arena: FakeArena) -> list[tuple[str, Any]]:
     ]
 
 
+# What the CLI says of a run with no price when Arena gives no reason for it.
+NO_REASON_GIVEN = (
+    "Arena cannot price every eval in this suite yet, so the run cannot start: "
+    "an eval's rows have not been counted yet, or its GPUs have no price."
+)
+
+
+def unwrapped(result: click.testing.Result) -> str:
+    """All ``result`` printed, on one line: click and the console wrap long text."""
+    return " ".join(result.output.split())
+
+
 def test_run_quotes_then_creates_with_the_same_body(fake_arena: FakeArena) -> None:
     """L4."""
     result = run(
@@ -432,7 +445,7 @@ def test_run_refuses_a_quote_it_cannot_price_before_asking(
 
     assert result.exit_code != 0
     assert [path for path, _ in posts(unpriced_arena)] == [f"{SUITE_RUNS}/quote"]
-    assert "price" in result.output
+    assert NO_REASON_GIVEN in unwrapped(result)
 
 
 def _assert_refused(fake_arena: FakeArena) -> None:
@@ -1114,3 +1127,152 @@ def test_eval_with_json_prints_the_system_prompts_on_stderr(
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["id"] == RUN
     assert "refunds: system prompt support:v4" in result.stderr
+
+
+# AF7.25, "What the user sees": ``--base-model`` scores a catalog model by Hub id.
+
+BASE_MODEL = "Qwen/Qwen3.5-4B"
+NO_FIT = "No GPU class your organization can use fits Qwen/Qwen3.5-4B."
+
+
+def test_eval_with_a_base_model_quotes_and_creates_with_its_hub_id(
+    fake_arena: FakeArena,
+) -> None:
+    """The Hub id goes to Arena as given: no version is looked up first."""
+    result = run(
+        fake_arena, "eval", "--base-model", BASE_MODEL, "--suite", "gsm8k", "--yes"
+    )
+
+    assert result.exit_code == 0, result.output
+    body = {"baseModel": BASE_MODEL, "suite": "gsm8k"}
+    assert fake_arena.requests == [
+        ("POST", f"{SUITE_RUNS}/quote", body),
+        ("POST", SUITE_RUNS, body),
+    ]
+
+
+def test_eval_quote_with_a_base_model_only_quotes(fake_arena: FakeArena) -> None:
+    """``--quote`` prints the quote and saves nothing."""
+    result = run(fake_arena, "eval", "--base-model", BASE_MODEL, "--quote")
+
+    assert result.exit_code == 0, result.output
+    assert posts(fake_arena) == [(f"{SUITE_RUNS}/quote", {"baseModel": BASE_MODEL})]
+    assert columns(result.stdout.splitlines(), "Eval", "Estimate")[-1] == (
+        "Total",
+        "$4.65",
+    )
+
+
+@pytest.mark.parametrize(
+    "models",
+    [("--version", MODEL, "--base-model", BASE_MODEL), ()],
+    ids=["both", "neither"],
+)
+def test_eval_without_exactly_one_of_version_and_base_model_sends_nothing(
+    fake_arena: FakeArena, models: tuple[str, ...]
+) -> None:
+    """``--version`` is not required, but one of the two is."""
+    result = run(fake_arena, "eval", *models, "--suite", "gsm8k", "--yes")
+
+    assert result.exit_code != 0
+    assert "Specify either --version or --base-model, not both." in unwrapped(result)
+    assert fake_arena.requests == []
+
+
+def test_eval_with_a_base_model_asks_and_says_where_the_score_is_saved(
+    fake_arena: FakeArena,
+) -> None:
+    """The question names the version the score is saved under."""
+    result = run(fake_arena, "eval", "--base-model", BASE_MODEL, "--suite", "gsm8k")
+
+    assert (
+        f"Run gsm8k on {BASE_MODEL}: ~$4.65. New evals are billed. The score is saved "
+        f"under this agent's model version {BASE_MODEL}. Start this run?"
+    ) in unwrapped(result)
+
+
+def test_eval_with_a_version_asks_without_naming_gpus_or_where_the_score_is_saved(
+    fake_arena: FakeArena,
+) -> None:
+    """A managed model uses no GPUs, so the question names none."""
+    result = run(fake_arena, "eval", "--version", MODEL, "--suite", "gsm8k")
+
+    assert (
+        f"Run gsm8k on {MODEL}: ~$4.65. New evals are billed. Start this run?"
+    ) in unwrapped(result)
+
+
+@pytest.mark.parametrize(
+    "unpriced",
+    [
+        {"gpus": [{**QUOTE["gpus"][0], "hourlyUsd": None, "reason": NO_FIT}]},
+        {"gpus": [], "cpuNode": {"shape": None, "hourlyUsd": None, "reason": NO_FIT}},
+    ],
+    ids=["gpu", "cpu node"],
+)
+def test_eval_that_cannot_be_priced_prints_arenas_reason(
+    fake_arena: FakeArena, unpriced: dict[str, Any]
+) -> None:
+    """The reason a line has no price reaches the user, and nothing starts."""
+    line = {**QUOTE["evals"][0], "estimateUsd": None}
+    fake_arena.quote = {**QUOTE, **unpriced, "evals": [line], "complete": False}
+
+    result = run(fake_arena, "eval", "--version", MODEL, "--yes")
+
+    assert result.exit_code != 0
+    said = f"Arena cannot price this run, so it cannot start: {NO_FIT}"
+    assert said in unwrapped(result)
+    assert [path for path, _ in posts(fake_arena)] == [f"{SUITE_RUNS}/quote"]
+
+
+def test_eval_with_uncounted_rows_does_not_blame_a_priced_lines_reason(
+    fake_arena: FakeArena,
+) -> None:
+    """A priced line's reason is the offline cluster's note, not why an eval has no price."""
+    offline = "The cluster is offline."
+    fake_arena.quote = {
+        **QUOTE,
+        "complete": False,
+        "gpus": [{**QUOTE["gpus"][0], "reason": offline}],
+        "evals": [{**QUOTE["evals"][0], "estimateUsd": None}],
+    }
+
+    result = run(fake_arena, "eval", "--version", MODEL, "--yes")
+
+    assert result.exit_code != 0
+    assert NO_REASON_GIVEN in unwrapped(result)
+    assert f"it cannot start: {offline}" not in unwrapped(result)
+    assert [path for path, _ in posts(fake_arena)] == [f"{SUITE_RUNS}/quote"]
+
+
+def test_eval_prints_a_reason_two_unpriced_versions_share_once(
+    fake_arena: FakeArena,
+) -> None:
+    """Two versions scored in one job have no price for the same reason."""
+    ours = {**QUOTE["gpus"][0], "hourlyUsd": None, "reason": NO_FIT}
+    live = {**ours, "modelVersionId": "01JF8Z5R2M3N4P5Q6R7S8T9V0N"}
+    line = {**QUOTE["evals"][0], "estimateUsd": None}
+    fake_arena.quote = {
+        **QUOTE,
+        "complete": False,
+        "gpus": [ours, live],
+        "evals": [
+            line,
+            {**line, "modelVersionId": live["modelVersionId"], "forComparison": True},
+        ],
+    }
+
+    result = run(fake_arena, "eval", "--version", MODEL, "--yes")
+
+    assert result.exit_code != 0
+    assert unwrapped(result).count(NO_FIT) == 1
+
+
+def test_eval_help_says_what_base_model_scores(fake_arena: FakeArena) -> None:
+    """Its own help text: deploy's ``--base-model`` says "Serve"."""
+    result = run(fake_arena, "eval", "--help")
+
+    assert (
+        "Score a catalog model instead, before any training, specified by Hugging Face "
+        "ID (e.g., Qwen/Qwen3.5-4B)."
+    ) in unwrapped(result)

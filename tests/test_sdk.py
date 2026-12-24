@@ -384,6 +384,43 @@ def test_eval_suite_run_quote_and_create_leave_the_prompt_to_arena_unless_given(
     assert [json.loads(request.content) for request in sent] == [{"model": model}] * 2
 
 
+def test_eval_suite_run_quote_and_create_send_the_base_model() -> None:
+    """AF7.25: ``base_model`` goes in place of the model version."""
+    sent: list[httpx.Request] = []
+    arena = arena_recording(sent)
+
+    arena.eval_suite_runs.quote(AGENT, suite="gsm8k", base_model="Qwen/Qwen3.5-4B")
+    arena.eval_suite_runs.create(AGENT, suite="gsm8k", base_model="Qwen/Qwen3.5-4B")
+
+    assert [request.url.path for request in sent] == [
+        f"/api/agents/{AGENT}/eval-suite-runs/quote",
+        f"/api/agents/{AGENT}/eval-suite-runs",
+    ]
+    body = {"baseModel": "Qwen/Qwen3.5-4B", "suite": "gsm8k"}
+    assert [json.loads(request.content) for request in sent] == [body, body]
+
+
+@pytest.mark.parametrize("method", ["quote", "create"])
+@pytest.mark.parametrize(
+    "models",
+    [{"model_version_id": VERSION, "base_model": "Qwen/Qwen3.5-4B"}, {}],
+    ids=["both", "neither"],
+)
+def test_eval_suite_run_without_exactly_one_of_version_and_base_model_sends_nothing(
+    models: dict[str, str], method: str
+) -> None:
+    """AF7.25."""
+    sent: list[httpx.Request] = []
+    send = getattr(arena_recording(sent).eval_suite_runs, method)
+
+    with pytest.raises(
+        ValueError, match=r"^Give model_version_id or base_model, not both\.$"
+    ):
+        send(AGENT, suite="gsm8k", **models)
+
+    assert sent == []
+
+
 def test_eval_suite_run_stop_posts_the_stop_route() -> None:
     sent: list[httpx.Request] = []
     agent = "01JA0000000000000000000001"

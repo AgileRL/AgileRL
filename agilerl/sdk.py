@@ -1234,7 +1234,7 @@ class EvalSuiteRuns:
     def quote(
         self,
         agent_id: str,
-        model_version_id: str,
+        model_version_id: str | None = None,
         suite: str | None = None,
         compute: str | None = None,
         rerun: bool = False,
@@ -1242,11 +1242,12 @@ class EvalSuiteRuns:
         harness: str | None = None,
         harness_config: str | None = None,
         prompt: str | None = None,
+        base_model: str | None = None,
     ) -> dict[str, Any]:
-        """What running *suite* on a model version costs, making nothing.
+        """What running *suite* on a model version, or a catalog model, costs, making nothing.
 
         :param agent_id: The agent's id.
-        :param model_version_id: The model version to score.
+        :param model_version_id: The model version to score; give this or ``base_model``.
         :param suite: ``NAME`` or ``NAME:vN``; ``None`` is the agent's ``default`` suite.
         :param compute: ``hosted`` or a cluster's name; Arena's default is ``hosted``.
         :param rerun: Price a new eval run for every eval, reusing none.
@@ -1254,6 +1255,7 @@ class EvalSuiteRuns:
         :param harness: The harness environment evals play, ``NAME`` or ``NAME@VERSION``; ``None`` plays none unless ``harness_config`` names one.
         :param harness_config: ``NAME``, ``NAME:vN`` or ``NAME:v0``.
         :param prompt: The system prompt its evals on prompt-and-answer datasets send, ``NAME`` or ``NAME:vN``; ``"none"`` sends none, ``None`` is Arena's default.
+        :param base_model: A catalog model to score, by Hub id, in place of ``model_version_id``.
         :return: Each eval's line with the judge that scores it and that judge's prices, each scored model version's GPU price, and the total.
         """
         body = suite_run_body(
@@ -1265,6 +1267,7 @@ class EvalSuiteRuns:
             harness,
             harness_config,
             prompt,
+            base_model,
         )
         return self.client.request(
             "POST", agent_path(agent_id, "eval-suite-runs", "quote"), json=body
@@ -1273,7 +1276,7 @@ class EvalSuiteRuns:
     def create(
         self,
         agent_id: str,
-        model_version_id: str,
+        model_version_id: str | None = None,
         suite: str | None = None,
         compute: str | None = None,
         rerun: bool = False,
@@ -1281,14 +1284,15 @@ class EvalSuiteRuns:
         harness: str | None = None,
         harness_config: str | None = None,
         prompt: str | None = None,
+        base_model: str | None = None,
     ) -> dict[str, Any]:
-        """Start a run of *suite* on a model version, as the Evals page's Run does.
+        """Start a run of *suite* on a model version, as the Evals page's Run does, or on a catalog model.
 
-        New evals run on GPUs and are billed at their :meth:`quote` lines; the
-        organization's balance must cover the total.
+        New evals are billed at their :meth:`quote` lines; the organization's
+        balance must cover the total.
 
         :param agent_id: The agent's id.
-        :param model_version_id: The model version to score.
+        :param model_version_id: The model version to score; give this or ``base_model``.
         :param suite: ``NAME`` or ``NAME:vN``; ``None`` is the agent's ``default`` suite.
         :param compute: ``hosted`` or a cluster's name; Arena's default is ``hosted``.
         :param rerun: Make a new eval run for every eval, reusing none.
@@ -1296,6 +1300,7 @@ class EvalSuiteRuns:
         :param harness: The harness environment evals play, ``NAME`` or ``NAME@VERSION``; ``None`` plays none unless ``harness_config`` names one.
         :param harness_config: ``NAME``, ``NAME:vN`` or ``NAME:v0``.
         :param prompt: The system prompt its evals on prompt-and-answer datasets send, ``NAME`` or ``NAME:vN``; ``"none"`` sends none, ``None`` is Arena's default.
+        :param base_model: A catalog model to score, by Hub id, in place of ``model_version_id``; its score is saved under the agent's base version of it.
         :return: The new suite run.
         """
         body = suite_run_body(
@@ -1307,6 +1312,7 @@ class EvalSuiteRuns:
             harness,
             harness_config,
             prompt,
+            base_model,
         )
         return self.client.request(
             "POST", agent_path(agent_id, "eval-suite-runs"), json=body
@@ -1325,7 +1331,7 @@ class EvalSuiteRuns:
 
 
 def suite_run_body(
-    model_version_id: str,
+    model_version_id: str | None,
     suite: str | None,
     compute: str | None,
     rerun: bool,
@@ -1333,10 +1339,11 @@ def suite_run_body(
     harness: str | None,
     harness_config: str | None,
     prompt: str | None,
+    base_model: str | None,
 ) -> dict[str, Any]:
     """The body a suite run's quote and create both send, leaving Arena's defaults to Arena.
 
-    :param model_version_id: The model version to score.
+    :param model_version_id: The model version to score, or ``None`` with ``base_model``.
     :param suite: ``NAME`` or ``NAME:vN``; ``None`` leaves the agent's ``default`` suite to Arena.
     :param compute: ``hosted`` or a cluster's name; ``None`` leaves Arena's default.
     :param rerun: Make a new eval run for every eval, reusing none.
@@ -1344,10 +1351,16 @@ def suite_run_body(
     :param harness: ``NAME`` or ``NAME@VERSION``; ``None`` runs no harness unless ``harness_config`` names one.
     :param harness_config: ``NAME``, ``NAME:vN`` or ``NAME:v0``.
     :param prompt: ``NAME`` or ``NAME:vN``; ``"none"`` sends no prompt, ``None`` leaves Arena's default.
+    :param base_model: The Hub id of the catalog model to score, or ``None`` with ``model_version_id``.
     :return: The body.
+    :raises ValueError: Both or neither of ``model_version_id`` and ``base_model`` are given.
     """
+    if (model_version_id is None) == (base_model is None):
+        msg = "Give model_version_id or base_model, not both."
+        raise ValueError(msg)
     body = given(
         model=model_version_id,
+        baseModel=base_model,
         suite=suite,
         compute=compute,
         rerun=rerun or None,

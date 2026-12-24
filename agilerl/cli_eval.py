@@ -89,8 +89,13 @@ def prompt_line(line: dict[str, Any]) -> str | None:
 @click.option(
     "--version",
     "model_version",
-    required=True,
-    help="Model version to score (label or ID).",
+    default=None,
+    help="Model version to score (label or ID). Specify this or --base-model.",
+)
+@click.option(
+    "--base-model",
+    default=None,
+    help="Score a catalog model instead, before any training, specified by Hugging Face ID (e.g., Qwen/Qwen3.5-4B).",
 )
 @click.option(
     "--suite",
@@ -138,7 +143,8 @@ def prompt_line(line: dict[str, Any]) -> str | None:
 def eval_start(
     settings: Settings,
     agent: str,
-    model_version: str,
+    model_version: str | None,
+    base_model: str | None,
     suite: str | None,
     compute: str | None,
     rerun: bool,
@@ -149,7 +155,7 @@ def eval_start(
     prompt: str | None,
     yes: bool,
 ) -> None:
-    """Run an eval suite on a model version. Displays the cost quote and each eval's system prompt, then asks for confirmation before starting. New evals run on GPUs and are billed.
+    """Run an eval suite on a model version or a catalog model. Displays the cost quote and each eval's system prompt, then asks for confirmation before starting. New evals are billed.
 
     --from and --to restrict evals on traces datasets to held-out conversations
     started in that range. Without them, evals on live traces (traffic) score
@@ -161,11 +167,14 @@ def eval_start(
     present, omitting source.from starts at the beginning, and source.last
     (e.g. 7d, 12h) defines a rolling window ending now.
     """
+    if (model_version is None) == (base_model is None):
+        msg = "Specify either --version or --base-model, not both."
+        raise click.UsageError(msg)
     with arena(settings) as client:
-        version = model_version_id(client, agent, model_version)
+        version = model_version and model_version_id(client, agent, model_version)
         suite_runs = EvalSuiteRuns(client)
         run = (version, suite, compute, rerun, window, harness, harness_config, prompt)
-        quote = suite_runs.quote(agent, *run)
+        quote = suite_runs.quote(agent, *run, base_model=base_model)
         lines = [*quote["gpus"], *filter(None, [quote.get("cpuNode")])]
         reasons = [line["reason"] for line in lines if line.get("reason")]
         if quote_only:
@@ -175,35 +184,66 @@ def eval_start(
             emit_rows(quote, quote_rows(quote), QUOTE_COLUMNS)
             print_quote_notes(quote, reasons)
             return
-        priced = all(line["hourlyUsd"] is not None for line in lines) and all(
-            eval_line["estimateUsd"] is not None for eval_line in quote["evals"]
-        )
-        # Everything priced yet a reason given is the cluster's offline note: the run waits, so go on.
-        noted = bool(reasons) and priced
-        if not quote["complete"] and not noted:
-            message = (
-                "Arena cannot price every eval in this suite yet, so the run cannot start: "
-                "an eval's rows have not been counted yet, or its GPUs have no price."
-            )
-            raise click.ClickException(message)
+        refuse_unpriced(quote, lines)
         print_quote_notes(quote, reasons)
-        for eval_line in quote["evals"]:
-            if skip := eval_line["skipped"]:
-                said = f"{eval_line['name']} is skipped: {skip['message']}"
-                print_text(said if said.endswith(".") else f"{said}.", err=True)
-            elif said := prompt_line(eval_line):
-                print_text(said, err=True)
+        print_eval_notes(quote["evals"])
         total = money(quote["totalUsd"])
+        saved = (
+            f" The score is saved under this agent's model version {base_model}."
+            if base_model
+            else ""
+        )
         confirm(
-            f"Run {suite or 'the default suite'} on {version}: ~{total}. New evals run on GPUs and are billed. Start this run?",
+            f"Run {suite or 'the default suite'} on {base_model or version}: ~{total}. New evals are billed.{saved} Start this run?",
             yes,
         )
-        created = suite_runs.create(agent, *run)
+        created = suite_runs.create(agent, *run, base_model=base_model)
     follow = suggested("eval-runs", "show", created["id"])
     emit_change(
         created,
         f"Started eval run {created['id']} (~{total}).\nCheck status: {follow}",
     )
+
+
+def refuse_unpriced(quote: dict[str, Any], lines: list[dict[str, Any]]) -> None:
+    """Refuse a quote that has no price for part of its run.
+
+    :param quote: Arena's quote.
+    :param lines: Its machines: the GPU lines and the CPU node.
+    :raises click.ClickException: A machine or an eval has no price; it says Arena's reasons.
+    """
+    unpriced = [line for line in lines if line["hourlyUsd"] is None]
+    priced = not unpriced and all(
+        eval_line["estimateUsd"] is not None for eval_line in quote["evals"]
+    )
+    # Everything priced yet a reason given is the cluster's offline note: the run waits, so go on.
+    noted = priced and any(line.get("reason") for line in lines)
+    if quote["complete"] or noted:
+        return
+    # Versions on one job share its reason: say it once.
+    why = " ".join(
+        dict.fromkeys(line["reason"] for line in unpriced if line.get("reason"))
+    )
+    message = (
+        f"Arena cannot price this run, so it cannot start: {why}"
+        if why
+        else "Arena cannot price every eval in this suite yet, so the run cannot start: "
+        "an eval's rows have not been counted yet, or its GPUs have no price."
+    )
+    raise click.ClickException(message)
+
+
+def print_eval_notes(evals: list[dict[str, Any]]) -> None:
+    """Print why each skipped eval is skipped and the system prompt each other one sends, on stderr.
+
+    :param evals: The quote's eval lines.
+    """
+    for eval_line in evals:
+        if skip := eval_line["skipped"]:
+            said = f"{eval_line['name']} is skipped: {skip['message']}"
+            print_text(said if said.endswith(".") else f"{said}.", err=True)
+        elif said := prompt_line(eval_line):
+            print_text(said, err=True)
 
 
 def print_quote_notes(quote: dict, reasons: list[str]) -> None:
