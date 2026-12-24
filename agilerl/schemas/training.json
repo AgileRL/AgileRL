@@ -30,6 +30,46 @@
       "title": "CheckpointExportSpec",
       "type": "object"
     },
+    "EvalSuiteRef": {
+      "additionalProperties": false,
+      "description": "``eval`` when it names a suite.",
+      "properties": {
+        "suite": {
+          "description": "The eval suite: NAME, or NAME:vN for a version.",
+          "title": "Suite",
+          "type": "string"
+        }
+      },
+      "required": [
+        "suite"
+      ],
+      "title": "EvalSuiteRef",
+      "type": "object"
+    },
+    "TraceWindow": {
+      "additionalProperties": false,
+      "description": "The sessions a run on a range trains on: those that started in ``[from, to)``.",
+      "properties": {
+        "from": {
+          "description": "The first hour in the range, UTC.",
+          "format": "date-time",
+          "title": "From",
+          "type": "string"
+        },
+        "to": {
+          "description": "The hour the range ends before, UTC.",
+          "format": "date-time",
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "title": "TraceWindow",
+      "type": "object"
+    },
     "TrainingOptions": {
       "additionalProperties": false,
       "description": "The training manifest's ``training`` block: the trainer settings a user may set.",
@@ -303,6 +343,35 @@
       "default": null,
       "description": "Reinforcement on a traces dataset only: how its simulated sessions run, with the eval file's keys (max_turns, max_simulated, tool_simulator, user_simulator, no_simulate). Default: the eval file's defaults.",
       "title": "Simulation"
+    },
+    "eval": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EvalSuiteRef"
+        },
+        {
+          "const": "none",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The eval suite Arena runs on the run's best checkpoint, or none to skip it. Default: the agent's default suite.",
+      "title": "Eval"
+    },
+    "window": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TraceWindow"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Train only on the live traces (the traffic dataset) that started in this range. Default: all of the dataset."
     }
   },
   "required": [

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import re
+
 from agilerl.cli_views import CLASS_COLUMNS
 from agilerl.formatting import (
     count,
@@ -70,6 +72,75 @@ def run_lines(run: dict) -> Lines:
     ]
 
 
+# The wording below mirrors the web app's (agent-app src/training/runWaiting.ts).
+def blocker_text(blocker: str) -> str | None:
+    """What keeps a pod from starting, in words.
+
+    :param blocker: The operator's message about the pod.
+    :return: The words, or ``None`` for a message this CLI doesn't know.
+    """
+    # Who a blocker is about, as the operator names a pod, and an init container in it.
+    pod = r"(?:the Ray head|a trainer worker|the inference server)(?:'s init container \"[^\"]*\")?"
+    # Matched right after the pod's name; Kubernetes' own text follows the lead-in.
+    pod_blockers = (
+        (" can't be scheduled", "The cluster can't place the run on a machine yet."),
+        (
+            " can't pull its container image",
+            "The cluster can't download the trainer yet.",
+        ),
+        (
+            " runs out of memory",
+            "The trainer runs out of memory as it starts. Try more GPUs or a shorter context.",
+        ),
+        (" keeps crashing", "The trainer keeps stopping as it starts."),
+        (" can't start its container", "The cluster can't start the trainer."),
+        (
+            " is missing a Secret or ConfigMap",
+            "The trainer is missing settings it reads from the cluster.",
+        ),
+        (" can't mount its volume", "The cluster can't attach the run's storage."),
+        (" is waiting in init container", "Waiting for the trainer to come up."),
+    )
+    if blocker.startswith("Kubernetes refused a pod"):
+        return "The cluster's security settings refused the run's trainer."
+    who = re.match(pod, blocker)
+    if who is None:
+        return None
+    rest = blocker[who.end() :]
+    download = re.match(
+        r" is downloading the trainer: (\d+\.\d of \d+\.\d GB|unpacking \d+\.\d GB)$",
+        rest,
+    )
+    if download:
+        return f"Downloading the trainer: {download[1]}."
+    if re.match(r"'s \w+ probe is failing", rest):
+        return "The trainer isn't answering its health checks yet."
+    return next((said for lead, said in pod_blockers if rest.startswith(lead)), None)
+
+
+def starting_text(message: str) -> str:
+    """Why a starting run hasn't started, in words.
+
+    :param message: What the run's cluster says.
+    :return: Its blocker, else the workers it waits for, else a plain line.
+    """
+    # The operator writes this one for people, and the plain line would hide it.
+    if message == "The machines for this job are not answering. Arena keeps trying.":
+        return message
+    if message.startswith(
+        "the cluster's operator failed to install it and is retrying"
+    ):
+        return "The cluster couldn't set up the training job yet. Arena keeps trying."
+    workers = re.match(r"waiting for (\d+) trainer workers? to join(?:: )?", message)
+    known = blocker_text(message[workers.end() :] if workers else message)
+    if known is not None:
+        return known
+    if workers:
+        noun = "worker" if workers[1] == "1" else "workers"
+        return f"Waiting for {workers[1]} trainer {noun} to join."
+    return "Starting your run. Setting up on the cluster can take a few minutes."
+
+
 def run_status(run: dict) -> str:
     """A run's phase, and why it failed or what it waits for.
 
@@ -78,7 +149,22 @@ def run_status(run: dict) -> str:
     """
     # A run that starts or finishes as it should has its phase as the reason.
     reason = None if run["waitingReason"] == run["phase"] else run["waitingReason"]
-    why = run["failureReason"] or run["waitingMessage"] or status(reason).lower()
+    # The ``waitingReason`` values whose ``waitingMessage`` Arena already writes for people.
+    named_waits = (
+        "InsufficientCredits",
+        "NoClusterAvailable",
+        "ClusterDraining",
+        "WaitingForCapacity",
+        "WaitingForDataset",
+        "WaitingForTrainerImage",
+        "ClusterDisabled",
+        "Restarting",
+        "ClearingCheckpoints",
+    )
+    message = run["waitingMessage"]
+    if message and run["phase"] == "Starting" and reason not in named_waits:
+        message = starting_text(message)
+    why = run["failureReason"] or message or status(reason).lower()
     return with_reason(run["phase"], why)
 
 

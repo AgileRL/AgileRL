@@ -146,6 +146,26 @@ def test_train_says_what_it_started_and_how_to_follow_it_after_the_quote(
     assert "Idempotency key" not in result.stderr
 
 
+def test_train_with_a_used_key_says_nothing_new_started(
+    arena: FakeArena, manifest: str
+) -> None:
+    replayed = {**RUN_DETAIL, "orgFirstTrainingRun": False, "alreadyStarted": True}
+    arena.routes[("POST", RUNS)] = replayed
+
+    result = arena.agent(
+        "train", "-f", manifest, "--yes", "--idempotency-key", "retry-7"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[len(QUOTE_LINES) :] == [
+        (
+            "Run support-cispo was already started with this idempotency key; "
+            "nothing new started."
+        ),
+        f"Follow it: arena agent runs show support-cispo --agent {AGENT}",
+    ]
+
+
 def test_train_follows_the_run_without_an_agent_nobody_passed(
     arena: FakeArena, manifest: str
 ) -> None:
@@ -526,20 +546,142 @@ def test_runs_show_prints_every_line_of_a_run_that_has_them_all(
             "waiting for dataset",
         ),
         (
-            {"phase": "Starting", "waitingMessage": "It can't pull its image."},
-            "It can't pull its image.",
-        ),
-        (
             {"phase": "Stopping", "waitingMessage": "Saving a checkpoint."},
             "Saving a checkpoint.",
         ),
     ],
-    ids=["failed", "message", "reason", "starting", "stopping"],
+    ids=["failed", "message", "reason", "stopping"],
 )
 def test_runs_show_says_why_a_run_failed_or_waits(
     arena: FakeArena, changes: dict[str, Any], status: str
 ) -> None:
     assert show(arena, **changes)["status"] == f"{changes['phase']}: {status}"
+
+
+STARTING = "Starting your run. Setting up on the cluster can take a few minutes."
+
+
+@pytest.mark.parametrize(
+    ("message", "shown"),
+    [
+        (
+            'a trainer worker is waiting in init container "prefetch-model-0"',
+            "Waiting for the trainer to come up.",
+        ),
+        (
+            "the Ray head's readiness probe is failing",
+            "The trainer isn't answering its health checks yet.",
+        ),
+        (
+            (
+                "waiting for 2 trainer workers to join: "
+                "a trainer worker's readiness probe is failing"
+            ),
+            "The trainer isn't answering its health checks yet.",
+        ),
+        (
+            "waiting for 1 trainer worker to join",
+            "Waiting for 1 trainer worker to join.",
+        ),
+        (
+            "waiting for 2 trainer workers to join: something new",
+            "Waiting for 2 trainer workers to join.",
+        ),
+        (
+            "a trainer worker can't be scheduled: 0/3 nodes are available.",
+            "The cluster can't place the run on a machine yet.",
+        ),
+        (
+            "the inference server can't pull its container image: denied",
+            "The cluster can't download the trainer yet.",
+        ),
+        (
+            'the Ray head\'s init container "setup" runs out of memory',
+            (
+                "The trainer runs out of memory as it starts. "
+                "Try more GPUs or a shorter context."
+            ),
+        ),
+        ("a trainer worker keeps crashing", "The trainer keeps stopping as it starts."),
+        (
+            "a trainer worker can't start its container: no such file",
+            "The cluster can't start the trainer.",
+        ),
+        (
+            "a trainer worker is missing a Secret or ConfigMap: secret x",
+            "The trainer is missing settings it reads from the cluster.",
+        ),
+        (
+            "a trainer worker can't mount its volume: timeout",
+            "The cluster can't attach the run's storage.",
+        ),
+        (
+            "the Ray head is downloading the trainer: 0.2 of 9.5 GB",
+            "Downloading the trainer: 0.2 of 9.5 GB.",
+        ),
+        (
+            "Kubernetes refused a pod: violates PodSecurity",
+            "The cluster's security settings refused the run's trainer.",
+        ),
+        (
+            "the cluster's operator failed to install it and is retrying: helm",
+            "The cluster couldn't set up the training job yet. Arena keeps trying.",
+        ),
+        ("an operator message of a later version", STARTING),
+    ],
+)
+def test_runs_show_says_in_words_what_holds_a_starting_run(
+    arena: FakeArena, message: str, shown: str
+) -> None:
+    lines = show(
+        arena,
+        phase="Starting",
+        waitingReason="Starting",
+        waitingMessage=message,
+    )
+
+    assert lines["status"] == f"Starting: {shown}"
+
+
+def test_runs_show_keeps_the_message_of_a_named_wait_while_starting(
+    arena: FakeArena,
+) -> None:
+    lines = show(
+        arena,
+        phase="Starting",
+        waitingReason="WaitingForCapacity",
+        waitingMessage="No h100 is free.",
+    )
+
+    assert lines["status"] == "Starting: No h100 is free."
+
+
+def test_runs_show_says_the_machines_are_not_answering_while_starting(
+    arena: FakeArena,
+) -> None:
+    message = "The machines for this job are not answering. Arena keeps trying."
+
+    lines = show(
+        arena,
+        phase="Starting",
+        waitingReason="Starting",
+        waitingMessage=message,
+    )
+
+    assert lines["status"] == f"Starting: {message}"
+
+
+def test_runs_show_as_json_keeps_the_clusters_words(arena: FakeArena) -> None:
+    message = "the Ray head's readiness probe is failing"
+    arena.routes[("GET", RUN_ROUTE)] = {
+        **RUN_DETAIL,
+        "phase": "Starting",
+        "waitingMessage": message,
+    }
+
+    result = arena.agent("runs", "show", RUN, json_output=True)
+
+    assert json.loads(result.stdout)["waitingMessage"] == message
 
 
 @pytest.mark.parametrize("phase", ["Failed", "Pending"])

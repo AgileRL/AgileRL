@@ -164,11 +164,15 @@ def emit_started(run: dict) -> None:
 
     :param run: Arena's ``CreatedTrainingRunView``.
     """
+    follow = f"Follow it: {suggested('runs', 'show', run['name'])}"
+    if run.get("alreadyStarted"):
+        said = f"Run {run['name']} was already started with this idempotency key; nothing new started."
+        emit_change(run, f"{said}\n{follow}")
+        return
     quote = run["quote"]
     on = f" on {quote['resourceClass']}" if quote else ""
     cost = "" if run["estimateUsd"] is None else f": about {money(run['estimateUsd'])}"
-    follow = suggested("runs", "show", run["name"])
-    emit_change(run, f"Started run {run['name']}{on}{cost}.\nFollow it: {follow}")
+    emit_change(run, f"Started run {run['name']}{on}{cost}.\n{follow}")
 
 
 def one_input(func: F) -> F:

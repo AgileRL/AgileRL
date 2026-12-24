@@ -626,18 +626,36 @@ def schema(settings: Settings, name: str) -> None:
 @click.argument("training_type")
 @click.pass_obj
 def template(settings: Settings, training_type: str) -> None:
-    """Print a starting training manifest: TRAINING_TYPE (supervised, preference, reinforcement or distillation) set, the other top-level fields commented."""
+    """Print a starting training manifest: TRAINING_TYPE (supervised, preference, reinforcement or distillation) set, then the fields that kind takes, commented, what you must set first."""
     schema = served_schema(settings, "training", offline_ok=True)
     kinds = schema["properties"]["training_type"]["enum"]
     if training_type not in kinds:
         msg = f"{training_type!r} is not a kind of training: {', '.join(kinds)}."
         raise click.BadParameter(msg, param_hint="TRAINING_TYPE")
+    # Per kind: the fields of which it sets one, those it sets, those it doesn't take.
+    template_fields = {
+        "supervised": ((), ("dataset",), ("environment", "rubric", "teacher")),
+        "preference": ((), ("dataset",), ("environment", "rubric", "teacher")),
+        "reinforcement": (("dataset", "environment"), ("rubric",), ("teacher",)),
+        "distillation": ((), ("dataset", "teacher"), ("environment",)),
+    }
+    # A kind Arena added after this release lists every field as optional.
+    one_of, must, not_taken = template_fields.get(training_type, ((), (), ()))
+    options = {option.field: option for option in field_options(schema)}
+    optional = [
+        field
+        for field in options
+        if field not in (*one_of, *must, *not_taken, "training_type")
+    ]
     lines = [yaml.safe_dump({"training_type": training_type}).strip()]
-    lines.extend(
-        f"# {option.field}:   # {option.help}"
-        for option in field_options(schema)
-        if option.field != "training_type"
-    )
+    for heading, fields in (
+        ("Set one of", one_of),
+        ("Set", must),
+        ("Optional", optional),
+    ):
+        said = [f"# {f}:   # {options[f].help}" for f in fields if f in options]
+        if said:
+            lines.extend([f"# {heading}:", *said])
     click.echo("\n".join(lines))
 
 

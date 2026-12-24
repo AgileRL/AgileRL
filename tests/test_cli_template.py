@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -22,23 +23,42 @@ SCHEMA = files("agilerl").joinpath("schemas/training.json").read_bytes()
 class SchemaServer(BaseHTTPRequestHandler):
     """Answers every GET with the training schema this CLI bundles, as Arena serves it."""
 
+    schema = SCHEMA
+
     def do_GET(self) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(SCHEMA)))
+        self.send_header("Content-Length", str(len(self.schema)))
         self.end_headers()
-        self.wfile.write(SCHEMA)
+        self.wfile.write(self.schema)
 
     def log_message(self, *args: object) -> None:
         pass
 
 
-@pytest.fixture
-def arena_url() -> Iterator[str]:
-    server = HTTPServer(("127.0.0.1", 0), SchemaServer)
+def serve_schema(handler: type[SchemaServer]) -> Iterator[str]:
+    server = HTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
+
+
+@pytest.fixture
+def arena_url() -> Iterator[str]:
+    yield from serve_schema(SchemaServer)
+
+
+@pytest.fixture
+def newer_arena_url() -> Iterator[str]:
+    """An Arena whose schema lists a kind this CLI release does not know."""
+    schema = json.loads(SCHEMA)
+    schema["properties"]["training_type"]["enum"].append("ranking")
+
+    class NewerSchemaServer(SchemaServer):
+        pass
+
+    NewerSchemaServer.schema = json.dumps(schema).encode()
+    yield from serve_schema(NewerSchemaServer)
 
 
 def template(url: str, training_type: str) -> Result:
@@ -57,6 +77,15 @@ def test_a_template_for_a_kind_sets_its_training_type(
     assert f"training_type: {kind}" in result.output.splitlines()
 
 
+def test_a_template_prints_for_a_kind_the_cli_does_not_know(
+    newer_arena_url: str,
+) -> None:
+    result = template(newer_arena_url, "ranking")
+
+    assert result.exit_code == 0, result.output
+    assert "training_type: ranking" in result.output.splitlines()
+
+
 @pytest.mark.parametrize("training_type", ["grpo", "sft", "opd", "rl"])
 def test_a_template_for_anything_else_is_a_usage_error_naming_the_four_kinds(
     arena_url: str, training_type: str
@@ -72,3 +101,69 @@ def test_a_template_for_anything_else_prints_no_manifest(arena_url: str) -> None
     result = template(arena_url, "grpo")
 
     assert "training_type:" not in result.output
+
+
+MUST_SET = {
+    "supervised": ["dataset"],
+    "preference": ["dataset"],
+    "reinforcement": ["dataset", "environment", "rubric"],
+    "distillation": ["dataset", "teacher"],
+}
+
+
+def fields_under(output: str, heading: str) -> list[str]:
+    """The commented fields between ``heading`` and the next heading."""
+    lines = output.splitlines()
+    fields = []
+    for line in lines[lines.index(heading) + 1 :]:
+        if not line.startswith("# ") or ":   # " not in line:
+            break
+        fields.append(line.removeprefix("# ").split(":", 1)[0])
+    return fields
+
+
+@pytest.mark.parametrize(
+    ("kind", "heading", "fields"),
+    [
+        ("supervised", "# Set:", ["dataset"]),
+        ("preference", "# Set:", ["dataset"]),
+        ("distillation", "# Set:", ["dataset", "teacher"]),
+        ("reinforcement", "# Set one of:", ["dataset", "environment"]),
+        ("reinforcement", "# Set:", ["rubric"]),
+    ],
+)
+def test_a_template_lists_what_its_kind_must_set(
+    arena_url: str, kind: str, heading: str, fields: list[str]
+) -> None:
+    result = template(arena_url, kind)
+
+    assert fields_under(result.output, heading) == fields
+
+
+@pytest.mark.parametrize(
+    ("kind", "left_out"),
+    [
+        ("supervised", ["environment", "rubric", "teacher"]),
+        ("preference", ["environment", "rubric", "teacher"]),
+        ("reinforcement", ["teacher"]),
+        ("distillation", ["environment"]),
+    ],
+)
+def test_a_template_leaves_out_what_its_kind_does_not_take(
+    arena_url: str, kind: str, left_out: list[str]
+) -> None:
+    result = template(arena_url, kind)
+
+    listed = [line.split(":", 1)[0] for line in result.output.splitlines()]
+    assert [field for field in left_out if f"# {field}" in listed] == []
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_template_keeps_the_other_fields_as_optional(
+    arena_url: str, kind: str
+) -> None:
+    result = template(arena_url, kind)
+
+    optional = fields_under(result.output, "# Optional:")
+    assert optional[:3] == ["name", "description", "start_model"]
+    assert not set(MUST_SET[kind]) & set(optional)
