@@ -49,7 +49,7 @@
             }
           ],
           "default": null,
-          "description": "Traces only: sessions that started at or after this whole hour, UTC, e.g. 2026-12-01T00:00:00Z. Default: from the start.",
+          "description": "For the live traces (traffic): sessions that started at or after this whole hour, UTC, e.g. 2026-12-01T00:00:00Z. Left out: from the start.",
           "title": "From"
         },
         "to": {
@@ -62,7 +62,7 @@
             }
           ],
           "default": null,
-          "description": "Traces only: sessions that started before this whole hour, UTC. Default: up to now.",
+          "description": "For the live traces (traffic): sessions that started before this whole hour, UTC. Left out: up to the present.",
           "title": "To"
         },
         "last": {
@@ -76,7 +76,7 @@
             }
           ],
           "default": null,
-          "description": "Traces only, instead of from and to: the last <n>d days or <n>h hours.",
+          "description": "For the live traces (traffic), instead of from and to: a rolling window ending now, such as 7d (days) or 12h (hours).",
           "title": "Last"
         },
         "model_versions": {
@@ -93,7 +93,7 @@
             }
           ],
           "default": null,
-          "description": "Traces only: rows served by these versions of the agent's model, by label or id. Default: all.",
+          "description": "For the live traces (traffic), and older datasets saved from them: rows served by these versions of the agent's model, by label or id. Left out: all.",
           "title": "Model Versions"
         }
       },
@@ -220,7 +220,7 @@
         }
       ],
       "default": null,
-      "description": "The dataset to train on: name or id, or in a file an object with name and filters. Set this or environment, not both.",
+      "description": "The dataset to train on: name or id, or in a file an object with name and, for the live traces (traffic), filters: from, to, last, model_versions. Set this or environment, not both.",
       "title": "Dataset"
     },
     "environment": {

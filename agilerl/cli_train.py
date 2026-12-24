@@ -144,9 +144,12 @@ def train(
 ) -> None:
     """Start a training run from -f run.yaml and/or flags (the manifest fields Arena serves); flags override the file's fields. Shows the run's quote and asks first.
 
-    --from and --to train on the conversations of the manifest's traces
-    dataset, such as the live traces (traffic), that started in that range
-    (the manifest's dataset.from and dataset.to, replacing the file's range).
+    --from and --to train on the conversations of the live traces (traffic)
+    that started in that range (the manifest's dataset.from and dataset.to,
+    replacing the file's range). Give both or neither. For an open end or a
+    rolling window, leave the flags out and set them in the -f file: without
+    dataset.to the range runs up to the present, without dataset.from it starts
+    at the beginning, and dataset.last (7d, 12h) is a window ending now.
     """
     if eval_suite is not None:
         fields["eval"] = eval_field(eval_suite)

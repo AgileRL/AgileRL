@@ -154,6 +154,11 @@ def eval_start(
     traces (traffic) score the last 7 days and other evals all their held-out
     rows. Each quote line shows the range it scores.
 
+    Give both flags or neither. For an open end or a rolling window, set it in
+    the eval file for traffic: without source.to the range runs up to the
+    present, without source.from it starts at the beginning, and source.last
+    (7d, 12h) is a window ending now.
+
     Before it asks, it prints the system prompt each eval sends.
     """
     with arena(settings) as client:
