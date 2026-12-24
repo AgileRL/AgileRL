@@ -90,6 +90,22 @@ def test_a_conflict_shows_arenas_message_alone() -> None:
     assert isinstance(error, ArenaValidationError)
 
 
+def test_a_change_to_a_moving_agent_shows_arenas_words_and_keeps_the_move() -> None:
+    """AF4.8c part 0c, P1: the SDK's words and code are the API's."""
+    refusal = {
+        "error": "agent_moving",
+        "description": "This agent is currently moving to another location.",
+        "moveId": "01KC000000E0080000000019Q7",
+    }
+
+    error = response_error(409, json.dumps(refusal))
+
+    assert type(error) is ArenaConflictError
+    assert str(error) == "This agent is currently moving to another location."
+    assert error.status_code == 409
+    assert error.body == refusal
+
+
 def test_a_malformed_id_shows_arenas_description() -> None:
     refused = json.dumps(
         {

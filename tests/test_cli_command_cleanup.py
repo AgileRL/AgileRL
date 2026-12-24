@@ -1637,6 +1637,26 @@ def test_model_versions_remove_prints_arenas_refusal_unchanged(
     assert text in " ".join(result.output.split())
 
 
+def test_a_change_to_a_moving_agent_prints_arenas_description_alone(
+    arena: FakeArena,
+) -> None:
+    """AF4.8c part 0c, P1: the CLI's words are the API's, without its code or the move's id."""
+    description = "This agent is currently moving to another location."
+    move = "01KC000000E0080000000019Q7"
+    arena.routes[("PATCH", VERSION_ROUTE)] = lambda _query: (
+        409,
+        {"error": "agent_moving", "description": description, "moveId": move},
+    )
+
+    result = arena.agent("model-versions", "remove", VERSION, "--yes")
+
+    assert result.exit_code != 0
+    printed = " ".join(result.output.split())
+    assert description in printed
+    assert "agent_moving" not in printed
+    assert move not in printed
+
+
 @pytest.mark.usefixtures("terminal")
 def test_model_versions_remove_of_an_unknown_name_is_refused_without_asking(
     arena: FakeArena,
