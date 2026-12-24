@@ -41,8 +41,11 @@ class Unset(enum.Enum):
 UNSET = Unset.UNSET
 
 
+ServedBy = Literal["managed", "hostedGpu", "clusterGpu", "clusterLlm"]
+
+
 class Replicas(TypedDict):
-    """A dedicated or BYOC deployment's server replicas, as its cluster last reported them."""
+    """A ``hostedGpu`` or ``clusterGpu`` deployment's server replicas, as its cluster last reported them."""
 
     desired: int
     ready: int
@@ -55,6 +58,7 @@ class Deployment(TypedDict):
     modelVersionId: str
     revision: int
     servingMode: str
+    servedBy: NotRequired[ServedBy]
     managedModel: NotRequired[str | None]
     phase: str
     compute: str
@@ -63,6 +67,40 @@ class Deployment(TypedDict):
     # error; ``unreachableReason`` says why.
     reachable: NotRequired[bool]
     unreachableReason: NotRequired[str | None]
+
+
+class DeploymentStatus(TypedDict):
+    """One deployment revision from ``GET /api/agents/{id}/deployments/{deployment_id}``."""
+
+    id: str
+    revision: int
+    modelVersionId: str
+    modelVersionLabel: str | None
+    servingMode: Literal["managed", "dedicated", "byoc"]
+    servedBy: NotRequired[ServedBy]
+    phase: str
+    scaleToZero: dict[str, Any] | None
+    idleSince: str | None
+    wakingSince: str | None
+    wakeError: str | None
+    suspendedBy: Literal["credits", "user"] | None
+    live: bool
+    compute: str
+    replacesDeploymentId: str | None
+    targetClusterId: str | None
+    resourceClassName: str | None
+    pricePerHourUsd: float | None
+    conditions: list[dict[str, Any]]
+    createdAt: str
+    startedAt: str | None
+    stoppedAt: str | None
+    promptVersionId: str | None
+    promptReference: str | None
+    billedFrom: str | None
+    replicas: Replicas | None
+    change: dict[str, Any] | None
+    reachable: bool
+    unreachableReason: str | None
 
 
 class Agent(TypedDict):
@@ -706,6 +744,17 @@ class Deployments:
         path = agent_path(agent_id, "deployments")
         params = {"cursor": cursor, "pageSize": page_size}
         return self.client.request("GET", path, params=params)
+
+    def get(self, agent_id: str, deployment_id: str) -> DeploymentStatus:
+        """One deployment revision of the agent.
+
+        :param agent_id: The agent's id.
+        :param deployment_id: The deployment's id.
+        :return: The deployment.
+        """
+        return self.client.request(
+            "GET", agent_path(agent_id, "deployments", deployment_id)
+        )
 
     def deploy(
         self,

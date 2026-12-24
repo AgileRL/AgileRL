@@ -45,6 +45,14 @@ SERVING_VIEW = {
     "billedFrom": "2026-12-17T07:19:41Z",
     "replicas": {"desired": 2, "ready": 1},
 }
+# What a revision on a cluster's own provider account has, in either view: no GPUs, so no replicas.
+ON_PROVIDER_ACCOUNT = {
+    "servingMode": "byoc",
+    "servedBy": "clusterLlm",
+    "compute": "lab",
+    "billedFrom": None,
+    "replicas": None,
+}
 FOLLOW = f"arena agent deployments show {DEPLOYMENT} --agent {AGENT}"
 
 
@@ -175,8 +183,34 @@ def test_deployments_show_names_the_model_it_serves(
     assert show(arena, **changes)["model"] == model
 
 
-def test_deployments_show_says_managed_serving(arena: FakeArena) -> None:
-    assert show(arena, servingMode="managed", replicas=None)["serving"] == "managed"
+@pytest.mark.parametrize(
+    ("changes", "serving"),
+    [
+        ({"servingMode": "managed", "replicas": None}, "managed"),
+        (
+            {"servingMode": "managed", "servedBy": "managed", "replicas": None},
+            "managed",
+        ),
+        ({"servingMode": "dedicated", "servedBy": "hostedGpu"}, "dedicated"),
+        (
+            {"servingMode": "byoc", "servedBy": "clusterGpu", "compute": "lab"},
+            "on your cluster",
+        ),
+        (ON_PROVIDER_ACCOUNT, "on your cluster's provider account"),
+    ],
+    ids=[
+        "managed, older Arena",
+        "managed",
+        "dedicated",
+        "cluster GPUs",
+        "provider account",
+    ],
+)
+def test_deployments_show_says_how_it_is_served(
+    arena: FakeArena, changes: dict[str, Any], serving: str
+) -> None:
+    """The Serving line for each way of serving. The every-line test above has a cluster on an older Arena, which sends no servedBy."""
+    assert show(arena, **changes)["serving"] == serving
 
 
 @pytest.mark.parametrize(
@@ -394,8 +428,19 @@ def test_json_of_a_deployment_update_is_arenas_reply(arena: FakeArena) -> None:
     [
         (("list",), DEPLOYMENTS, page({**REVISION_VIEW, "change": CHANGE_VIEW})),
         (("show", DEPLOYMENT), SHOW_ROUTE, SERVING_VIEW),
+        (("list",), DEPLOYMENTS, page({**REVISION_VIEW, **ON_PROVIDER_ACCOUNT})),
+        (
+            ("show", DEPLOYMENT),
+            SHOW_ROUTE,
+            {
+                **SERVING_VIEW,
+                **ON_PROVIDER_ACCOUNT,
+                "resourceClassName": None,
+                "pricePerHourUsd": None,
+            },
+        ),
     ],
-    ids=["list", "show"],
+    ids=["list", "show", "list, provider account", "show, provider account"],
 )
 def test_json_of_the_history_is_arenas_reply(
     arena: FakeArena, args: tuple[str, ...], path: str, reply: Any

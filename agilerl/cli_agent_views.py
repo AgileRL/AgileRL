@@ -96,7 +96,10 @@ def served_model(deployment: dict, version: str | None) -> str:
     if deployment["servingMode"] == "managed":
         return f"{deployment['managedModel']}, managed"
     where = {"dedicated": "dedicated on", "byoc": "on your cluster"}
-    return f"{version}, {where[deployment['servingMode']]} {deployment['compute']}"
+    place = f"{where[deployment['servingMode']]} {deployment['compute']}"
+    if deployment.get("servedBy") == "clusterLlm":
+        place = f"{place}'s provider account"
+    return f"{version}, {place}"
 
 
 def settings_lines(settings: dict) -> Lines:

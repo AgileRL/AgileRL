@@ -39,6 +39,12 @@ DEDICATED = {
     "servingMode": "dedicated",
     "managedModel": None,
 }
+ON_PROVIDER_ACCOUNT = {
+    **DEDICATED,
+    "servingMode": "byoc",
+    "servedBy": "clusterLlm",
+    "compute": "lab-a100",
+}
 
 
 @pytest.fixture
@@ -155,17 +161,32 @@ def test_agent_show_status_says_why_it_does_not_answer(
 
 
 @pytest.mark.parametrize(
-    ("mode", "compute", "where"),
+    ("deployment", "where"),
     [
-        ("dedicated", "hosted", "dedicated on hosted"),
-        ("byoc", "lab-a100", "on your cluster lab-a100"),
+        (DEDICATED, "dedicated on hosted"),
+        ({**DEDICATED, "servedBy": "hostedGpu"}, "dedicated on hosted"),
+        (
+            {**DEDICATED, "servingMode": "byoc", "compute": "lab-a100"},
+            "on your cluster lab-a100",
+        ),
+        (
+            {**ON_PROVIDER_ACCOUNT, "servedBy": "clusterGpu"},
+            "on your cluster lab-a100",
+        ),
+        (ON_PROVIDER_ACCOUNT, "on your cluster lab-a100's provider account"),
+    ],
+    ids=[
+        "dedicated, older Arena",
+        "dedicated",
+        "cluster, older Arena",
+        "cluster GPUs",
+        "provider account",
     ],
 )
 def test_agent_show_names_the_model_version_and_where_it_runs(
-    arena: FakeArena, mode: str, compute: str, where: str
+    arena: FakeArena, deployment: dict[str, Any], where: str
 ) -> None:
-    deployment = {**DEDICATED, "servingMode": mode, "compute": compute}
-
+    """The ``Model`` line tells a cluster's provider account from its GPUs."""
     assert show(arena, deployment=deployment)[2] == f"model: sft, best, {where}"
 
 
@@ -472,6 +493,11 @@ def test_a_failed_request_prints_arenas_error_and_nothing_on_stdout(
             ("show", *ON_AGENT),
             ("GET", ROOT),
             {**AGENT_DETAIL, "deployment": DEDICATED},
+        ),
+        (
+            ("show", *ON_AGENT),
+            ("GET", ROOT),
+            {**AGENT_DETAIL, "deployment": ON_PROVIDER_ACCOUNT},
         ),
         (("rename", "helpdesk", *ON_AGENT), ("PATCH", ROOT), AGENT_VIEW),
         (("archive", "--yes", *ON_AGENT), ("POST", f"{ROOT}/archive"), AGENT_VIEW),

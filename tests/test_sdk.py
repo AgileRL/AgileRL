@@ -8,16 +8,23 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import get_args, get_type_hints
 
 import httpx
 import pytest
 
+from agilerl import sdk
 from agilerl.client import ArenaClient
 from agilerl.exceptions import ArenaAPIError
 from agilerl.sdk import Arena
 
 AGENT = "01JA0000000000000000000001"
 VERSION = "01JV0000000000000000000001"
+# The type of one deployment's reply, generated from Arena's API.
+DEPLOYMENT_STATUS_VIEW = (
+    Path(__file__).parents[3]
+    / "platform/frontend/src/api-types/DeploymentStatusView.ts"
+)
 
 
 def arena_recording(sent: list[httpx.Request]) -> Arena:
@@ -546,3 +553,81 @@ def test_datasets_rows_sends_every_parameter_its_route_takes() -> None:
             "since": "2026-12-14T17:05:00Z",
         }
     ]
+
+
+# A DeploymentStatusView of an agent on its cluster's own provider account.
+ON_PROVIDER_ACCOUNT = {
+    "id": "01JP0000000000000000000001",
+    "modelVersionId": VERSION,
+    "revision": 1,
+    "phase": "Serving",
+    "servingMode": "byoc",
+    "servedBy": "clusterLlm",
+    "compute": "gpu-east",
+    "resourceClassName": None,
+    "pricePerHourUsd": None,
+    "replicas": None,
+}
+
+
+def test_served_by_names_every_way_an_agent_is_served() -> None:
+    """The SDK exports the four values of ``servedBy``."""
+    assert get_args(sdk.ServedBy) == (
+        "managed",
+        "hostedGpu",
+        "clusterGpu",
+        "clusterLlm",
+    )
+
+
+def test_a_deployment_has_served_by() -> None:
+    """``Deployment`` types ``servedBy``."""
+    assert get_type_hints(sdk.Deployment)["servedBy"] == sdk.ServedBy
+
+
+def test_deployments_get_returns_arenas_answer_unchanged() -> None:
+    """The SDK adds, drops and renames nothing."""
+    arena = arena_answering([], ON_PROVIDER_ACCOUNT)
+
+    got = arena.deployments.get(AGENT, ON_PROVIDER_ACCOUNT["id"])
+
+    assert got == ON_PROVIDER_ACCOUNT
+
+
+def test_agents_get_says_how_the_agent_is_served() -> None:
+    """``servedBy`` is on the agent's own deployment too."""
+    arena = arena_answering([], {"id": AGENT, "deployment": ON_PROVIDER_ACCOUNT})
+
+    assert arena.agents.get(AGENT)["deployment"]["servedBy"] == "clusterLlm"
+
+
+def arena_deployment_fields() -> dict[str, bool]:
+    """Each field of Arena's ``DeploymentStatusView``, and whether it can be null."""
+    source = DEPLOYMENT_STATUS_VIEW.read_text(encoding="utf-8")
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    fields = re.search(r"DeploymentStatusView = \{(.*)\}", source, re.DOTALL)
+    assert fields is not None
+    return {
+        name: "null" in kind.split(" | ")
+        for name, kind in re.findall(r"(\w+): ([^,]+),", fields[1])
+    }
+
+
+@pytest.mark.skipif(
+    not DEPLOYMENT_STATUS_VIEW.is_file(), reason="Arena's API is not in this tree."
+)
+def test_deployment_status_has_the_fields_arena_answers_with() -> None:
+    """``DeploymentStatus`` has the API's fields, and the same ones can be ``None``."""
+    fields = {
+        name: type(None) in get_args(kind)
+        for name, kind in get_type_hints(sdk.DeploymentStatus).items()
+    }
+
+    assert fields == arena_deployment_fields()
+
+
+def test_deployments_get_returns_a_deployment_status() -> None:
+    """``deployments.get`` is typed to return ``DeploymentStatus``."""
+    returned = get_type_hints(sdk.Deployments.get)["return"]
+
+    assert returned is sdk.DeploymentStatus

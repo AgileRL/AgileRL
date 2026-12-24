@@ -198,6 +198,17 @@ DEPLOYMENT_COLUMNS: Columns = {
 }
 
 
+def serving_text(deployment: dict) -> str:
+    """How a deployment is served.
+
+    :param deployment: Arena's reply for one deployment.
+    :return: The words.
+    """
+    if deployment.get("servedBy") == "clusterLlm":
+        return "on your cluster's provider account"
+    return SERVING[deployment["servingMode"]]
+
+
 def deployment_lines(deployment: dict) -> Lines:
     """What ``arena agent deployments show`` shows.
 
@@ -211,7 +222,7 @@ def deployment_lines(deployment: dict) -> Lines:
         ("Revision", deployment["revision"]),
         ("Model", deployed_model(deployment)),
         ("Status", with_reach(status(deployment["phase"]), deployment)),
-        ("Serving", SERVING[deployment["servingMode"]]),
+        ("Serving", serving_text(deployment)),
         ("Compute", deployment["compute"]),
         ("System prompt", deployment["promptReference"]),
         (
