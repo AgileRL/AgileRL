@@ -42,6 +42,11 @@ def field_type(prop: dict[str, Any]) -> tuple[str | None, tuple[Any, ...] | None
     """
     branches = prop.get("anyOf", [prop])
     concrete = [b for b in branches if b.get("type") != "null"]
+    # A name, or in a file an object (dataset): the flag takes the name.
+    if {"type": "string"} in concrete and all(
+        b == {"type": "string"} or "$ref" in b for b in concrete
+    ):
+        concrete = [{"type": "string"}]
     if len(concrete) != 1:
         return None, None
     branch = {**prop, **concrete[0]}

@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import click
 
-from agilerl.choices import TraceWindow
+from agilerl.choices import TraceWindow, dataset_in_range
 from agilerl.cli_common import (
     F,
     ServedSchemaGroup,
@@ -144,13 +144,14 @@ def train(
 
     --from and --to train on the conversations of the manifest's traces
     dataset, such as the live traces (traffic), that started in that range
-    (the manifest's window); without them, on all of it.
+    (the manifest's dataset.from and dataset.to, replacing the file's range).
     """
     if eval_suite is not None:
         fields["eval"] = eval_field(eval_suite)
-    fields["window"] = window
     with arena(settings) as client:
         manifest = training_manifest(client, file, fields)
+        if window is not None:
+            manifest["dataset"] = dataset_in_range(manifest.get("dataset"), window)
         if quote_only:
             dry_run_report(client, agent, manifest)
             return

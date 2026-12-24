@@ -30,6 +30,79 @@
       "title": "CheckpointExportSpec",
       "type": "object"
     },
+    "DatasetFilter": {
+      "additionalProperties": false,
+      "description": "``dataset`` as an object: the dataset and which of its sessions to use.",
+      "properties": {
+        "name": {
+          "description": "The dataset: name, name:vN or id.",
+          "title": "Name",
+          "type": "string"
+        },
+        "from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Traces only: sessions that started at or after this whole hour, UTC, e.g. 2026-12-01T00:00:00Z. Default: from the start.",
+          "title": "From"
+        },
+        "to": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Traces only: sessions that started before this whole hour, UTC. Default: up to now.",
+          "title": "To"
+        },
+        "last": {
+          "anyOf": [
+            {
+              "pattern": "^[1-9][0-9]*[dh]$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Traces only, instead of from and to: the last <n>d days or <n>h hours.",
+          "title": "Last"
+        },
+        "model_versions": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Traces only: rows served by these versions of the agent's model, by label or id. Default: all.",
+          "title": "Model Versions"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "DatasetFilter",
+      "type": "object"
+    },
     "EvalSuiteRef": {
       "additionalProperties": false,
       "description": "``eval`` when it names a suite.",
@@ -44,30 +117,6 @@
         "suite"
       ],
       "title": "EvalSuiteRef",
-      "type": "object"
-    },
-    "TraceWindow": {
-      "additionalProperties": false,
-      "description": "The sessions a run on a range trains on: those that started in ``[from, to)``.",
-      "properties": {
-        "from": {
-          "description": "The first hour in the range, UTC.",
-          "format": "date-time",
-          "title": "From",
-          "type": "string"
-        },
-        "to": {
-          "description": "The hour the range ends before, UTC.",
-          "format": "date-time",
-          "title": "To",
-          "type": "string"
-        }
-      },
-      "required": [
-        "from",
-        "to"
-      ],
-      "title": "TraceWindow",
       "type": "object"
     },
     "TrainingOptions": {
@@ -164,11 +213,14 @@
           "type": "string"
         },
         {
+          "$ref": "#/$defs/DatasetFilter"
+        },
+        {
           "type": "null"
         }
       ],
       "default": null,
-      "description": "The dataset to train on: name or id. Set this or environment, not both.",
+      "description": "The dataset to train on: name or id, or in a file an object with name and filters. Set this or environment, not both.",
       "title": "Dataset"
     },
     "environment": {
@@ -360,18 +412,6 @@
       "default": null,
       "description": "The eval suite Arena runs on the run's best checkpoint, or none to skip it. Default: the agent's default suite.",
       "title": "Eval"
-    },
-    "window": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/TraceWindow"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Train only on the live traces (the traffic dataset) that started in this range. Default: all of the dataset."
     }
   },
   "required": [

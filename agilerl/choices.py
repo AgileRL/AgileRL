@@ -125,7 +125,7 @@ def given(**fields: Any) -> dict[str, Any]:
 
 
 def trace_window(start: datetime | None, end: datetime | None) -> TraceWindow | None:
-    """The ``window`` of a run, eval or copy on a time range of a traces dataset, by the hour each conversation started.
+    """A time range of a traces dataset for a run, eval or copy, by the hour each conversation started.
 
     :param start: ``--from``, read as UTC.
     :param end: The range's end flag, read as UTC.
@@ -138,6 +138,24 @@ def trace_window(start: datetime | None, end: datetime | None) -> TraceWindow | 
         msg = "Give both ends of the time range, or neither."
         raise click.UsageError(msg)
     return {"from": rfc3339(start), "to": rfc3339(end)}
+
+
+def dataset_in_range(
+    dataset: str | dict[str, Any] | None, window: TraceWindow
+) -> dict[str, Any]:
+    """A training manifest's ``dataset`` on ``--from`` and ``--to``, which replace its own time range.
+
+    :param dataset: The manifest's ``dataset``: a name or id, an object, or ``None``.
+    :param window: The flags' range.
+    :return: The object form, keeping its other filters.
+    :raises click.UsageError: The manifest names no dataset.
+    """
+    if dataset is None:
+        msg = "--from and --to need a dataset."
+        raise click.UsageError(msg)
+    named = {"name": dataset} if isinstance(dataset, str) else dataset
+    kept = {key: value for key, value in named.items() if key != "last"}
+    return {**kept, **window}
 
 
 def live_keys(rows: list[dict], now: datetime) -> list[dict]:

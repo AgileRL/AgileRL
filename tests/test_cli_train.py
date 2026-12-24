@@ -27,7 +27,7 @@ from agilerl.cli_train import (
     start_run,
     training_manifest,
 )
-from agilerl.manifest_flags import bundled_schema
+from agilerl.manifest_flags import bundled_schema, field_options
 from tests.arena_views import RUN_DETAIL
 
 AGENT = "01JA0000000000000000000001"
@@ -487,11 +487,11 @@ def test_a_files_checkpoint_export_reaches_the_run_under_the_flags(
     }
 
 
-def test_a_files_window_times_reach_the_run_as_text(tmp_path: Path) -> None:
+def test_a_files_dataset_range_times_reach_the_run_as_text(tmp_path: Path) -> None:
     run = tmp_path / "run.yaml"
     run.write_text(
-        "dataset: traffic\n"
-        "window:\n"
+        "dataset:\n"
+        "  name: traffic\n"
         "  from: 2026-12-01T00:00:00Z\n"
         "  to: 2026-12-08T00:00:00Z\n",
         encoding="utf-8",
@@ -499,7 +499,8 @@ def test_a_files_window_times_reach_the_run_as_text(tmp_path: Path) -> None:
 
     manifest = training_manifest(RecordingClient({}), run, {"compute": "lab"})
 
-    assert manifest["window"] == {
+    assert manifest["dataset"] == {
+        "name": "traffic",
         "from": "2026-12-01T00:00:00Z",
         "to": "2026-12-08T00:00:00Z",
     }
@@ -799,25 +800,36 @@ def test_train_eval_none_skips_the_runs_eval(
     assert [body["eval"] for body in train_arena.started] == ["none"]
 
 
-def test_train_from_and_to_send_the_manifests_window(
-    train_arena: TrainArena, tmp_path: Path
+@pytest.mark.parametrize(
+    ("dataset", "kept"),
+    [
+        ("traffic", {"name": "traffic"}),
+        (
+            "{name: traffic, last: 7d, model_versions: [v3]}",
+            {"name": "traffic", "model_versions": ["v3"]},
+        ),
+    ],
+)
+def test_train_from_and_to_set_the_datasets_range(
+    train_arena: TrainArena, tmp_path: Path, dataset: str, kept: dict
 ) -> None:
-    result = train_with(
-        train_arena, tmp_path, "--from", "2026-12-01T09:00", "--to", "2026-12-08"
+    run = tmp_path / "run.yaml"
+    run.write_text(f"training_type: supervised\ndataset: {dataset}\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *("--base-url", train_arena.url, "--api-key", "cli-key"),
+            *("agent", "train", "--agent", AGENT, "-f", str(run), "--yes"),
+            *("--compute", "hosted"),
+            *("--from", "2026-12-01T09:00", "--to", "2026-12-08"),
+        ],
     )
 
     assert result.exit_code == 0, result.output
-    assert [body["window"] for body in train_arena.started] == [
-        {"from": "2026-12-01T09:00:00Z", "to": "2026-12-08T00:00:00Z"}
+    assert [body["dataset"] for body in train_arena.started] == [
+        {**kept, "from": "2026-12-01T09:00:00Z", "to": "2026-12-08T00:00:00Z"}
     ]
-
-
-def test_train_without_a_range_sends_no_window(
-    train_arena: TrainArena, tmp_path: Path
-) -> None:
-    result = train_with(train_arena, tmp_path)
-
-    assert result.exit_code == 0, result.output
     assert ["window" in body for body in train_arena.started] == [False]
 
 
@@ -992,3 +1004,10 @@ def test_train_old_flags_are_no_such_option(
     assert result.exit_code == 2, result.output
     assert "No such option" in result.output
     assert train_arena.started == []
+
+
+def test_the_bundled_schema_still_gives_a_dataset_flag() -> None:
+    options = {o.field: o.kind for o in field_options(bundled_schema("training"))}
+
+    assert options["dataset"] == "string"
+    assert "eval" not in options
