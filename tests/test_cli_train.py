@@ -187,7 +187,7 @@ def test_a_judged_quote_that_runs_no_eval_totals_training_and_judge(
 
     lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
     assert "Train and judge: ~$5.68" in lines
-    assert "Judge tokens bill as used." in lines
+    assert "Judge tokens are billed as used." in lines
 
 
 def test_a_string_total_from_the_api_prints_to_the_cent(
@@ -213,7 +213,9 @@ def test_a_quote_with_a_judge_shows_its_line_and_counts_it_in_the_total(
     lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
     assert "Judge: zai-org/GLM-5.3-Flash, about 1,600 episodes: ~$1.63" in lines
     assert "Train, evaluate and judge: ~$8.68" in lines
-    assert "Judge tokens bill as used, the eval's too." in lines
+    assert (
+        "Judge tokens are billed as used, including for after-run evaluation." in lines
+    )
 
 
 def test_a_judge_without_episodes_bills_as_used_and_is_not_in_the_total(
@@ -224,7 +226,9 @@ def test_a_judge_without_episodes_bills_as_used_and_is_not_in_the_total(
     lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
     assert "Judge: zai-org/GLM-5.3-Flash: as used" in lines
     assert "Train and evaluate: ~$7.05" in lines
-    assert "Judge tokens bill as used, the eval's too." in lines
+    assert (
+        "Judge tokens are billed as used, including for after-run evaluation." in lines
+    )
 
 
 def test_a_quote_without_a_judge_says_nothing_of_judges(
@@ -1011,3 +1015,26 @@ def test_the_bundled_schema_still_gives_a_dataset_flag() -> None:
 
     assert options["dataset"] == "string"
     assert "eval" not in options
+
+
+def test_train_from_and_to_require_a_dataset(
+    train_arena: TrainArena, tmp_path: Path
+) -> None:
+    run = tmp_path / "run.yaml"
+    run.write_text(
+        "training_type: reinforcement\nenvironment: calc\n", encoding="utf-8"
+    )
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *("--base-url", train_arena.url, "--api-key", "cli-key"),
+            *("agent", "train", "--agent", AGENT, "-f", str(run), "--yes"),
+            *("--compute", "hosted"),
+            *("--from", "2026-12-01T09:00", "--to", "2026-12-08"),
+        ],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "--from and --to require a dataset." in result.output
+    assert train_arena.started == []

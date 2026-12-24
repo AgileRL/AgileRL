@@ -143,8 +143,8 @@ def upgrade_cilium(
     behind = status != "deployed" or Version(installed) < Version(CILIUM_CHART_VERSION)
     if behind:
         confirm(
-            f"Upgrade Cilium from {installed} to {CILIUM_CHART_VERSION}? Its agents "
-            "restart one node at a time, and each node is checked before the next."
+            f"Upgrade Cilium from {installed} to {CILIUM_CHART_VERSION}? Agents will "
+            "be restarted one node at a time, verifying each node before proceeding."
         )
         _run(build_cilium_install_argv(api_server_host, routed_cidr), env=env, run=run)
         wait_for_operator(env, run)
@@ -152,8 +152,8 @@ def upgrade_cilium(
     nodes = agents.keys() | envoys.keys()
     if nodes and not behind:
         confirm(
-            f"Cilium {installed} still runs old agents on {len(nodes)} nodes. Restart "
-            "them one node at a time, checking each node before the next?"
+            f"Cilium {installed} still has outdated agents on {len(nodes)} nodes. "
+            "Restart them one node at a time, verifying each node before proceeding?"
         )
     restart_nodes(agents, envoys, env, run, sleep)
 
@@ -166,8 +166,9 @@ def cilium_release(env: dict[str, str], run: KubectlRun) -> tuple[str, str]:
     release = helm_release(CILIUM_RELEASE, CILIUM_NAMESPACE, env, run)
     if release is None:
         msg = (
-            f"Helm has no {CILIUM_RELEASE} release in {CILIUM_NAMESPACE}. "
-            "Run 'arena clusters create' for this cluster to install Cilium."
+            f"Helm release {CILIUM_RELEASE} was not found in namespace "
+            f"{CILIUM_NAMESPACE}. Run 'arena clusters create' for this cluster "
+            "to install Cilium."
         )
         raise click.ClickException(msg)
     return release["chart"].removeprefix(f"{CILIUM_CHART}-"), release["status"]

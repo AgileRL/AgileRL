@@ -30,6 +30,7 @@ from agilerl.cli import main
 
 AGENT = "01M9TH3MBA9N69VT879VNJMX4E"
 SLUG = "my-agent"
+MANAGED_MODEL = "Qwen/Qwen3.6-35B-A3B"
 CLI_KEY = "arena_pat_clikeysecret0000"
 AGENT_KEY = "arena_agt_givenkeysecret0001"  # gitleaks:allow (a fake test key)
 MINTED = "arena_agt_mintedkeysecret0002"
@@ -53,7 +54,7 @@ HOME_VARIABLES = {
     "hermes": "HERMES_HOME",
     "pi": "PI_CODING_AGENT_DIR",
 }
-KEY_HINT = "Set it with: export ARENA_AGENT_KEY=<the key above>"
+KEY_HINT = "Export it with: export ARENA_AGENT_KEY=<key printed above>"
 DEVICE_URL = "http://127.0.0.1/device?user_code=ABCD-EFGH"
 CREATED_KEY = {
     "id": "01M9TH3MBA9N69VT879VNJMX5K",
@@ -87,6 +88,8 @@ class Arena:
     models_body: dict[str, Any] = field(
         default_factory=lambda: {"object": "list", "data": [{"id": "agent"}]}
     )
+    managed_models_status: int = 200
+    managed_models: list[dict[str, Any]] = field(default_factory=list)
     requests: list[tuple[str, str, dict[str, str], Any]] = field(default_factory=list)
 
     def sent(self, method: str, path: str) -> list[tuple[dict[str, str], Any]]:
@@ -107,9 +110,14 @@ class Arena:
                 "deployment": {
                     "id": "01M9TH3MBA9N69VT879VNJMX6D",
                     "servingMode": self.serving_mode,
+                    "managedModel": (
+                        MANAGED_MODEL if self.serving_mode == "managed" else None
+                    ),
                     "phase": "Running",
                 },
             }
+        if (method, path) == ("GET", "/api/managed-models"):
+            return self.managed_models_status, self.managed_models
         if (method, path) == ("GET", "/api/harnesses"):
             return 200, [{"name": name, "description": name} for name in HARNESSES]
         if (method, path) == ("POST", f"/api/agents/{AGENT}/keys"):
@@ -539,7 +547,9 @@ def test_keys_create_with_a_token_arena_refuses_names_the_keycloak(
     result = cli("keys", "create")
 
     assert result.exit_code == 1
-    assert f"refused the sign-in from {keycloak.url}" in " ".join(result.output.split())
+    assert f"rejected the sign-in from {keycloak.url}" in " ".join(
+        result.output.split()
+    )
 
 
 def test_keys_create_passes_on_the_routes_refusal(cli: Cli, arena: Arena) -> None:
@@ -685,6 +695,225 @@ def test_connect_without_write_prints_what_write_would_write_and_writes_nothing(
         else:
             assert path.name in printed.stdout
             assert raw.decode().strip() in printed.stdout
+
+
+# arena agent connect: the agent's context window (docs/design/af14-1050-cli-wording.md promise 12)
+
+
+def managed_model(hub_id: str, context_tokens: object) -> dict[str, Any]:
+    """A ``ManagedModelView``."""
+    return {
+        "hubId": hub_id,
+        "displayName": hub_id,
+        "provider": "Qwen",
+        "contextTokens": context_tokens,
+        "parameters": None,
+        "inputUsdPerMtok": "0.17",
+        "outputUsdPerMtok": "1.2",
+        "tags": [],
+    }
+
+
+def limits(**given: Any) -> dict[str, Any] | None:
+    """The limits a harness was given; None when it has none of them."""
+    return None if all(limit is None for limit in given.values()) else given
+
+
+def context_setting(home: Path, harness: str) -> Any:
+    """What the harness's files say of the context window, with the limits that go with it; None when they say nothing."""
+    folder = harness_dir(home, harness)
+    if harness == "claude-code":
+        env = sh_env((folder / "env.sh").read_text())
+        return limits(
+            context=env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
+            output=env.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS"),
+        )
+    if harness == "codex":
+        tomllib = pytest.importorskip("tomllib")  # stdlib from Python 3.11.
+        config = tomllib.loads((folder / "config.toml").read_text())
+        return config.get("model_context_window")
+    if harness == "hermes":
+        config = yaml.safe_load((folder / "config.yaml").read_text())
+        return config["model"].get("context_length")
+    if harness == "opencode":
+        config = json.loads((folder / "opencode.json").read_text())
+        return config["provider"]["arena"]["models"]["agent"].get("limit")
+    [model] = json.loads((folder / "models.json").read_text())["providers"]["arena"][
+        "models"
+    ]
+    settings = json.loads((folder / "settings.json").read_text())
+    return limits(
+        context=model.get("contextWindow"),
+        output=model.get("maxTokens"),
+        compaction=settings.get("compaction"),
+    )
+
+
+def pi_limits(context: int, output: int, reserve: int) -> dict[str, Any]:
+    """What pi's files say of a context window of ``context`` tokens."""
+    return {
+        "context": context,
+        "output": output,
+        "compaction": {"reserveTokens": reserve},
+    }
+
+
+@pytest.mark.parametrize("serving_mode", ["managed", "dedicated", "byoc"])
+@pytest.mark.parametrize(
+    ("harness", "tokens", "setting"),
+    [
+        ("claude-code", 65536, {"context": "65536", "output": "8192"}),
+        ("claude-code", 262144, {"context": "262144", "output": "32000"}),
+        ("codex", 262144, 262144),
+        ("codex", 1048576, 272000),
+        ("hermes", 262144, 262144),
+        ("opencode", 32768, {"context": 32768, "output": 8192}),
+        ("opencode", 262144, {"context": 262144, "output": 32000}),
+        ("pi", 65536, pi_limits(65536, 8192, 16384)),
+        ("pi", 262144, pi_limits(262144, 16384, 65536)),
+    ],
+)
+def test_connect_gives_the_harness_the_agents_context_window(
+    cli: Cli,
+    arena: Arena,
+    arena_home: Path,
+    serving_mode: str,
+    harness: str,
+    tokens: int,
+    setting: object,
+) -> None:
+    arena.serving_mode = serving_mode
+    if serving_mode == "managed":
+        arena.managed_models = [
+            managed_model("Qwen/Qwen3.8-27B", 4096),
+            managed_model(MANAGED_MODEL, tokens),
+        ]
+    else:
+        arena.models_body = {
+            "object": "list",
+            "data": [{"id": "agent", "max_model_len": tokens}],
+        }
+
+    connect_write(cli, harness)
+
+    assert context_setting(arena_home, harness) == setting
+
+
+def test_connect_with_no_key_gives_the_context_window_of_a_managed_model(
+    cli: Cli, arena: Arena
+) -> None:
+    arena.managed_models = [managed_model(MANAGED_MODEL, 262144)]
+
+    result = cli("connect", "claude-code", "--shell", "sh")
+
+    assert result.exit_code == 0, result.output
+    assert "export CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144" in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("status", "listed"),
+    [(403, MANAGED_MODEL), (200, "Qwen/Qwen3.8-27B")],
+    ids=["managed-models fails", "model not listed"],
+)
+def test_connect_takes_the_agents_own_context_window_when_managed_models_gives_none(
+    cli: Cli, arena: Arena, arena_home: Path, status: int, listed: str
+) -> None:
+    arena.managed_models_status = status
+    arena.managed_models = [managed_model(listed, 262144)]
+    arena.models_body = {
+        "object": "list",
+        "data": [{"id": "agent", "max_model_len": 32768}],
+    }
+
+    connect_write(cli, "pi")
+
+    assert context_setting(arena_home, "pi") == pi_limits(32768, 4096, 8192)
+
+
+@pytest.mark.parametrize(
+    ("harness", "length"),
+    [
+        ("claude-code", "32768; touch pwned"),
+        ("claude-code", 32768.5),
+        ("claude-code", 0),
+        ("claude-code", -32768),
+        ("claude-code", True),
+        ("codex", "32768"),
+        ("hermes", "32768"),
+        ("opencode", "32768"),
+        ("pi", "32768"),
+    ],
+)
+def test_connect_takes_only_a_whole_number_above_zero_as_a_context_window(
+    cli: Cli, arena: Arena, arena_home: Path, harness: str, length: object
+) -> None:
+    arena.serving_mode = "dedicated"
+    arena.models_body = {
+        "object": "list",
+        "data": [{"id": "agent", "max_model_len": length}],
+    }
+
+    connect_write(cli, harness)
+
+    assert context_setting(arena_home, harness) is None
+
+
+@pytest.mark.parametrize(
+    "length",
+    ["32768; touch pwned", 32768.5, 0, -32768, True],
+)
+def test_connect_ignores_invalid_managed_context_window(
+    cli: Cli, arena: Arena, arena_home: Path, length: object
+) -> None:
+    arena.serving_mode = "managed"
+    arena.managed_models = [managed_model(MANAGED_MODEL, length)]
+
+    connect_write(cli, "claude-code")
+
+    assert context_setting(arena_home, "claude-code") is None
+
+
+def test_connect_falls_back_to_agent_models_when_managed_context_window_is_invalid(
+    cli: Cli, arena: Arena, arena_home: Path
+) -> None:
+    arena.serving_mode = "managed"
+    arena.managed_models = [managed_model(MANAGED_MODEL, "32768; touch pwned")]
+    arena.models_body = {
+        "object": "list",
+        "data": [{"id": "agent", "max_model_len": 32768}],
+    }
+
+    connect_write(cli, "pi")
+
+    assert context_setting(arena_home, "pi") == pi_limits(32768, 4096, 8192)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(
+    ("serving_mode", "status", "listed"),
+    [
+        ("managed", 403, MANAGED_MODEL),
+        ("managed", 200, "Qwen/Qwen3.8-27B"),
+        ("dedicated", 200, MANAGED_MODEL),
+    ],
+    ids=["managed-models fails", "model not listed", "no max_model_len"],
+)
+def test_connect_leaves_out_a_context_window_nobody_says(
+    cli: Cli,
+    arena: Arena,
+    arena_home: Path,
+    serving_mode: str,
+    status: int,
+    listed: str,
+    harness: str,
+) -> None:
+    arena.serving_mode = serving_mode
+    arena.managed_models_status = status
+    arena.managed_models = [managed_model(listed, 262144)]
+
+    connect_write(cli, harness)
+
+    assert context_setting(arena_home, harness) is None
 
 
 # arena agent connect: promise 6, the key stays in the env file
@@ -846,7 +1075,7 @@ def test_connect_with_a_refused_key_exits_1_says_why_and_writes_nothing(
 
     assert result.exit_code == 1
     assert (
-        "The agent key was refused: it is revoked, expired or not this agent's."
+        "Agent key rejected: the key is revoked, expired, or does not belong to this agent."
         in " ".join(result.output.split())
     )
     assert "--new-key" in result.output
@@ -972,8 +1201,8 @@ def test_connect_with_no_key_says_the_key_is_unchecked(cli: Cli) -> None:
     result = cli("connect", "pi", "--shell", "sh")
 
     assert result.exit_code == 0, result.output
-    assert "unchecked" in result.output
-    assert "unchecked" not in checked.output
+    assert "key validation was skipped" in " ".join(result.output.split())
+    assert "key validation was skipped" not in " ".join(checked.output.split())
 
 
 # arena agent connect: promise 10, a harness that isn't installed

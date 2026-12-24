@@ -216,14 +216,14 @@ def experiment_storage_import_ids(
         msg = (
             f"Experiment bucket {bucket_name!r} exists, but service account "
             f"{sa_name!r} was not found. Restore it, or pass --delete-storage "
-            "to wipe the bucket and provision again."
+            "to delete the bucket and provision again."
         )
         raise click.ClickException(msg)
     if group is None:
         msg = (
             f"Experiment bucket {bucket_name!r} exists, but group "
             f"{group_name!r} was not found. Restore it, or pass --delete-storage "
-            "to wipe the bucket and provision again."
+            "to delete the bucket and provision again."
         )
         raise click.ClickException(msg)
     sa_id = _resource_id(sa)
@@ -346,15 +346,15 @@ def require_region_quotas(spec: ClusterSpec, run: NebiusRun = subprocess.run) ->
         if free < needed:
             unit = _section_text(allowance, "status", "unit")
             short.append(
-                f"{name} in {region}: needs {_quota_amount(needed, unit)}, "
-                f"{_quota_amount(free, unit)} free of {_quota_amount(limit, unit)}"
+                f"{name} in {region}: requires {_quota_amount(needed, unit)}, "
+                f"{_quota_amount(free, unit)} available of {_quota_amount(limit, unit)}"
             )
     if short:
         listed = "\n".join(f"  - {line}" for line in short)
         msg = (
-            f"Nebius tenant {tenant_id} has too little quota for this cluster:\n"
+            f"Nebius tenant {tenant_id} has insufficient quota for this cluster:\n"
             f"{listed}\n"
-            "Nothing was created. Ask a tenant admin to raise these quotas, or "
+            "Nothing was created. Ask a tenant admin to increase these quotas, or "
             "register the cluster in another region."
         )
         raise click.ClickException(msg)
@@ -364,7 +364,7 @@ def _preset_vcpus(preset: str) -> int:
     """Return the vCPUs of a Nebius preset such as ``2vcpu-8gb``."""
     match = PRESET_VCPUS.search(preset)
     if match is None:
-        msg = f"Nebius preset {preset!r} does not name its vCPUs."
+        msg = f"Could not determine vCPU count from Nebius preset {preset!r}."
         raise click.ClickException(msg)
     return int(match["vcpus"])
 
@@ -433,8 +433,8 @@ def _require_tenant_storage_quota(
         return
     msg = (
         f"Nebius tenant {tenant_id} standard storage quota in {region} "
-        f"is {granted} bytes. This cluster needs {limit} bytes. "
-        f"A tenant admin must raise {STORAGE_SIZE_QUOTA} in {region}."
+        f"is {granted} bytes, but this cluster requires {limit} bytes. "
+        f"Ask a tenant admin to increase {STORAGE_SIZE_QUOTA} in {region}."
     )
     raise click.ClickException(msg)
 
@@ -684,7 +684,7 @@ def delete_bucket(bucket_id: str, name: str, run: NebiusRun = subprocess.run) ->
         raise click.ClickException(msg)
     _delete_and_purge_bucket(bucket, run)
     if _bucket_by_id(bucket_id, run) is not None:
-        msg = f"Nebius storage bucket {bucket_id} still exists after its purge."
+        msg = f"Nebius storage bucket {bucket_id} still exists after being purged."
         raise click.ClickException(msg)
 
 
@@ -773,7 +773,10 @@ def delete_nebius_project(
             names = ", ".join(
                 f"{_resource_name(pool)} ({_resource_id(pool)})" for pool in pools
             )
-            return f"Nebius project {project_id}, kept by its default public IP pool {names}"
+            return (
+                f"Nebius project {project_id} could not be deleted because of "
+                f"default public IP pool {names}"
+            )
     detail = (result.stderr or result.stdout).strip()
     msg = f"nebius {' '.join(args)} failed.{f' {detail}' if detail else ''}"
     raise click.ClickException(msg)
@@ -1079,7 +1082,7 @@ def _membership_id(group_id: str, sa_id: str, run: NebiusRun) -> str:
         return membership_id
     msg = (
         f"Group {group_id!r} has no membership for service account {sa_id!r}. "
-        "Restore it, or pass --delete-storage to wipe the bucket and provision again."
+        "Restore it, or pass --delete-storage to delete the bucket and provision again."
     )
     raise click.ClickException(msg)
 
@@ -1118,8 +1121,8 @@ def _storage_access_key_id(sa_id: str, name: str, run: NebiusRun) -> str:
     if access_key_id is not None:
         return access_key_id
     msg = (
-        f"No access key named {name!r} for service account {sa_id!r}. "
-        "Restore it, or pass --delete-storage to wipe the bucket and provision again."
+        f"No access key named {name!r} was found for service account {sa_id!r}. "
+        "Restore it, or pass --delete-storage to delete the bucket and provision again."
     )
     raise click.ClickException(msg)
 

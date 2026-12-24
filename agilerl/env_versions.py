@@ -41,7 +41,7 @@ def version_body(
     }
     chosen = [kind for kind, given in sources.items() if given]
     if len(chosen) != 1:
-        msg = "Give exactly one of --files, --package, --image or --url."
+        msg = "Specify exactly one of --files, --package, --image, or --url."
         raise ArenaConfigError(msg)
     body: dict[str, Any] = {"versionName": name, "sourceKind": chosen[0]}
     if packages:
@@ -63,14 +63,14 @@ def image_command(command: str, image: str | None) -> list[str]:
     :raises click.UsageError: Without ``--image``, or for a value that is not a JSON array of strings.
     """
     if image is None:
-        msg = "--command sets an image's command; give it only with --image."
+        msg = "--command sets the container image command and requires --image."
         raise click.UsageError(msg)
     try:
         argv = json.loads(command)
     except json.JSONDecodeError:
         argv = None
     if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
-        msg = f'--command must be a JSON array of strings, like \'["serve", "8000"]\', not {command!r}.'
+        msg = f'--command must be a JSON array of strings (e.g., \'["serve", "8000"]\'), got {command!r}.'
         raise click.UsageError(msg)
     return argv
 
@@ -91,6 +91,6 @@ def upload_files(root: Path) -> list[tuple[str, Path]]:
         and not skipped & set(path.relative_to(root).parts)
     )
     if not files:
-        msg = f"{root} has no file to upload."
+        msg = f"{root} contains no files to upload."
         raise ArenaConfigError(msg)
     return files

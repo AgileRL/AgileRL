@@ -165,8 +165,8 @@ class ClusterSpec(Record):
             isinstance(values, dict) and set(values) - {"placement", "byoc_scope"}
         ):
             msg = (
-                "Use arena and a nebius or aws block. "
-                "values and registration are not accepted."
+                "Use an 'arena' block and a provider block (nebius, aws, or gcp). "
+                "'values' and 'registration' are not accepted."
             )
             raise ValueError(msg)
         return data
@@ -210,8 +210,8 @@ class ClusterSpec(Record):
         name_prefix = block.name_prefix if block is not None else None
         if name_prefix is None:
             msg = (
-                f"{self.provider}.name_prefix is required when the cluster's jobs run on "
-                "per-job VMs: Arena's cluster spec names it."
+                f"{self.provider}.name_prefix is required for clusters using per-job "
+                "VMs (provided by Arena's cluster spec)."
             )
             raise ValueError(msg)
         return name_prefix

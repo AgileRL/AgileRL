@@ -598,7 +598,7 @@ def test_what_is_no_clusters_name_or_id_reaches_no_route(arena: FakeArena) -> No
     result = run("show", "../agents")
 
     assert result.exit_code == 1
-    assert "'arena clusters list' lists them" in " ".join(result.output.split())
+    assert "Run 'arena clusters list' to list them." in " ".join(result.output.split())
     assert arena.paths() == [("GET", "clusters")]
 
 
@@ -652,8 +652,10 @@ def test_upgrade_names_each_role_it_changes_and_waits_for_the_manifest(
 
     assert result.exit_code != 0
     assert says in result.output
-    assert "the upgrader's Role" in result.output
-    assert "If an upgrade fails, apply it again" in " ".join(result.output.split())
+    assert "the upgrader's ClusterRole or Role" in result.output
+    assert "If an upgrade fails, reapply the RBAC manifest before retrying." in (
+        " ".join(result.output.split())
+    )
     assert arena.paths() == [("GET", f"clusters/{CLUSTER}/operator-upgrade")]
 
 
@@ -794,7 +796,7 @@ def test_an_aws_cluster_behind_on_cilium_signs_in_and_upgrades_it_first(
     result = run("upgrade", CLUSTER, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "uses your AWS sign-in, kubectl and Helm" in result.output
+    assert "requires AWS credentials, kubectl, and Helm" in result.output
     assert aws_cluster == [
         "signed in to 123456789012",
         "access entry",
@@ -840,8 +842,9 @@ def test_cilium_upgrade_refuses_when_work_is_live(
 
     assert result.exit_code != 0
     assert (
-        "Training runs, evaluations, deployments or dataset imports are live on this "
-        "cluster. Upgrade its Cilium and operator once they have ended."
+        "Active training runs, evaluations, deployments, or dataset imports are "
+        "running on this cluster. Wait for them to finish before upgrading Cilium "
+        "and the operator."
     ) in " ".join(result.output.split())
     assert cluster.steps == []
     assert ("POST", f"clusters/{CLUSTER}/operator-upgrade") not in arena.paths()
@@ -859,13 +862,13 @@ def test_upgrade_live_work_notice_names_dataset_imports(arena: FakeArena) -> Non
 
     assert result.exit_code == 0, result.output
     assert (
-        "training runs, evaluations, deployments and dataset imports end."
+        "training runs, evaluations, deployments, and dataset imports have finished."
     ) in " ".join(result.output.split())
 
 
 @pytest.mark.parametrize(
     ("outcome", "says"),
-    [("deregistering", "removing its job namespaces"), ("archived", "helm uninstall")],
+    [("deregistering", "removing job namespaces"), ("archived", "helm uninstall")],
 )
 def test_remove_says_what_happens_to_the_operator(
     arena: FakeArena, outcome: str, says: str
@@ -994,7 +997,7 @@ def test_regions_warns_when_a_region_without_quota_is_switched_on(
     result = run("regions", "enable", CLUSTER, "eu-west1")
 
     assert result.exit_code == 0, result.output
-    assert "eu-west1 is on, but the cloud account has no quota" in result.output
+    assert "eu-west1 is enabled, but the cloud account has no quota" in result.output
     quiet = run("regions", "enable", CLUSTER, "eu-north1")
     assert quiet.exit_code == 0, quiet.output
     assert "no quota" not in quiet.output
@@ -1017,6 +1020,10 @@ def test_regions_says_why_arena_keeps_the_last_region_on(arena: FakeArena) -> No
     assert "at least one region must stay on" in result.output
 
 
+# docs/design/af14-1050-cli-wording.md promise 2.
+NO_TERMINAL = "Error: No interactive terminal. Rerun with --yes to confirm:"
+
+
 def test_destructive_commands_need_yes_without_a_terminal(arena: FakeArena) -> None:
     for args in (
         ["remove", CLUSTER],
@@ -1026,7 +1033,7 @@ def test_destructive_commands_need_yes_without_a_terminal(arena: FakeArena) -> N
     ):
         result = run(*args)
         assert result.exit_code == 1, (args, result.output)
-        assert "--yes" in result.output
+        assert NO_TERMINAL in result.output
     assert arena.calls == []
 
 
@@ -1050,15 +1057,13 @@ def test_org_storage_names_a_cluster_or_arena(
     result = org("storage", *args)
 
     assert result.exit_code == 0, result.output
-    assert (
-        "cluster lab's bucket" if cluster_id else "Arena's storage"
-    ) in result.output
+    assert ("cluster lab's bucket" if cluster_id else "Arena storage") in result.output
     assert arena.calls == [("PUT", STORAGE, {}, {"clusterId": cluster_id})]
 
 
 @pytest.mark.parametrize(
     ("cluster", "says"),
-    [({"id": CLUSTER, "name": "lab"}, "lab"), (None, "Arena's storage")],
+    [({"id": CLUSTER, "name": "lab"}, "lab"), (None, "Arena storage")],
 )
 def test_org_storage_with_no_flags_reads_and_prints_where_new_data_goes(
     arena: FakeArena, cluster: dict[str, str] | None, says: str
@@ -1079,7 +1084,7 @@ OFF_CLOUD_REASON = (
     "Arena's storage."
 )
 UNREAD_NODES = (
-    "If the cluster does run on that cloud, Arena can't read its nodes: check the cluster's "
+    "If the cluster runs on that cloud, Arena cannot read its nodes; check the cluster's "
     "health."
 )
 MOVE_STORAGE = (
@@ -1116,7 +1121,9 @@ def test_org_storage_on_the_marketplaces_cloud_says_nothing_about_moving(
     result = org("storage")
 
     assert result.exit_code == 0, result.output
-    assert " ".join(result.output.split()) == "New data goes to cluster lab's bucket."
+    assert (
+        " ".join(result.output.split()) == "New data is stored in cluster lab's bucket."
+    )
 
 
 def test_org_storage_takes_one_place(arena: FakeArena) -> None:
@@ -1321,7 +1328,7 @@ def test_connect_registers_the_kubernetes_cluster_installs_and_creates_classes(
         "installSecrets": {"secrets/cluster-token": "tok.secret"},
     }
     assert kubernetes.installed[0]["secrets"] == {"secrets/cluster-token": "tok.secret"}
-    assert "holds your organization's storage. New datasets" in result.output
+    assert "is your organization's storage cluster. New datasets" in result.output
     assert arena.calls[-1] == (
         "POST",
         f"clusters/{CLUSTER}/resource-classes",
@@ -1509,19 +1516,20 @@ def test_a_failed_install_after_connect_registers_says_how_to_finish(
     output = " ".join(result.output.split())
     assert f"arena clusters reconnect {CLUSTER}" in output
     assert (
-        "Cluster 'acme-gpu' takes your organization's storage once its agent connects. "
-        "Until then new datasets, runs and models go to Arena's storage." in output
+        "Cluster 'acme-gpu' will become your organization's storage once its agent "
+        "connects. Until then, new datasets, runs, and models are stored in Arena "
+        "storage." in output
     )
 
 
 TAKES_STORAGE_ON_THE_CLOUD = (
-    "Cluster 'acme-gpu' will take your organization's storage once its operator connects and its "
-    "first health report confirms its nodes are on your marketplace's cloud. Until then new "
-    "datasets, runs and models go to Arena's storage."
+    "Cluster 'acme-gpu' will become your organization's storage once its operator connects and its "
+    "first health report confirms its nodes are on your marketplace's cloud. Until then, new "
+    "datasets, runs, and models are stored in Arena storage."
 )
 TAKES_STORAGE_ONCE_CONNECTED = (
-    "Cluster 'acme-gpu' takes your organization's storage once its agent connects. "
-    "Until then new datasets, runs and models go to Arena's storage."
+    "Cluster 'acme-gpu' will become your organization's storage once its agent connects. "
+    "Until then, new datasets, runs, and models are stored in Arena storage."
 )
 
 
@@ -1592,7 +1600,7 @@ def test_create_without_a_terminal_asks_for_yes_before_anything_else(
     result = run("create", CLUSTER)
 
     assert result.exit_code == 1, result.output
-    assert "--yes" in result.output
+    assert NO_TERMINAL in result.output
     assert arena.calls == []
 
 
@@ -1602,7 +1610,7 @@ def test_destroy_without_a_terminal_asks_for_yes_before_anything_else(
     result = run("destroy", CLUSTER)
 
     assert result.exit_code == 1, result.output
-    assert "--yes" in result.output
+    assert NO_TERMINAL in result.output
     assert arena.calls == []
 
 
@@ -1676,7 +1684,10 @@ def test_destroy_reads_the_spec_from_arena_and_keeps_the_storage(
         ("POST", f"clusters/{CLUSTER}/provision/destroyed"),
     ]
     assert arena.calls[-1][3] == {"storageDeleted": False}
-    assert "Disabled the cluster in Arena, so it takes no new work." in result.output
+    assert (
+        "Disabled cluster in Arena; no new workloads will be scheduled on it."
+        in result.output
+    )
     spec, state_dir, delete_storage = destroys.calls[0]
     assert spec == ClusterSpec.from_dict(NEBIUS_SPEC)
     assert state_dir == tmp_path / f"arena-cluster-{spec.name}" / "terraform"
@@ -1718,10 +1729,10 @@ def test_destroy_again_after_a_finished_destroy_says_it_is_already_destroyed(
     assert result.exit_code == 0, result.output
     output = " ".join(result.output.split())
     assert (
-        "Cluster 'acme-gpu-0a1b2c3d' is already destroyed: its Terraform state "
-        "bucket 'acme-gpu-0a1b2c3d-tfstate' is gone."
+        "Cluster 'acme-gpu-0a1b2c3d' is already destroyed (Terraform state "
+        "bucket 'acme-gpu-0a1b2c3d-tfstate' does not exist)."
     ) in output
-    leftovers = "Deleted what it could of the storage an earlier destroy left behind."
+    leftovers = "Cleaned up remaining storage resources from an earlier destroy."
     assert (leftovers in output) is delete_storage
     assert "Deleted data bucket" not in output
     assert "Kept" not in output
@@ -1743,8 +1754,8 @@ def test_delete_storage_without_state_records_the_storage_kept_while_the_bucket_
     assert ("DELETE", f"clusters/{CLUSTER}") not in arena.paths()
     output = " ".join(result.output.split())
     assert "Data bucket 'acme-gpu-0a1b2c3d-data' still exists" in output
-    assert f"arena clusters destroy {CLUSTER} --delete-storage again" in output
-    assert "Arena shows the cluster as Destroyed (storage kept)." in output
+    assert f"rerun 'arena clusters destroy {CLUSTER} --delete-storage'" in output
+    assert "Recorded cluster status as Destroyed (storage kept) in Arena." in output
 
 
 def test_delete_storage_without_state_records_destroyed_once_the_cloud_says_the_bucket_is_gone(
@@ -1795,7 +1806,7 @@ def test_destroy_goes_on_when_the_cluster_is_already_disabled_or_removed_in_aren
 
     assert result.exit_code == 0, result.output
     assert destroys.calls
-    assert "Disabled the cluster" not in result.output
+    assert "Disabled cluster in Arena" not in result.output
 
 
 LIVE_WORK = (
@@ -1893,9 +1904,11 @@ def test_delete_storage_lists_the_buckets_items_deletes_them_then_the_bucket(
     assert arena.calls[3][3] == {"storageDeleted": True}
     assert destroys.calls[0][2] is True
     output = result.output
-    assert "holds 3 of your organization's items. They are deleted with it:" in output
+    assert (
+        "contains 3 organization items that will be deleted with the bucket:" in output
+    )
     assert f"  {LIVE}\n  {DELETED}\n  and 1 more" in output
-    assert "Arena shows the cluster as Destroyed." in output
+    assert "Recorded cluster status as Destroyed in Arena." in output
     assert "Removed the cluster from Arena." in output
 
 
@@ -1910,7 +1923,7 @@ def test_delete_storage_refuses_before_deleting_any_item_while_job_vms_remain(
     result = run("destroy", CLUSTER, "--delete-storage", "--yes")
 
     assert result.exit_code == 1
-    assert "Job VMs or reservations are still in the project" in result.output
+    assert "Job VMs or reservations still exist in the project" in result.output
     assert "byoc-job-rwhmh26ytg-head" in result.output
     assert arena.paths() == [("GET", f"clusters/{CLUSTER}/provision/spec")]
     assert destroys.calls == []
@@ -1962,8 +1975,9 @@ def test_a_refused_destroy_record_is_printed_after_the_cloud_is_gone(
     result = run("destroy", CLUSTER, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "Arena didn't record the destroy: The cluster is being removed." in (
-        result.output
+    assert (
+        "Arena did not record cluster destruction: The cluster is being removed."
+        in (result.output)
     )
 
 
@@ -1974,13 +1988,13 @@ def test_destroy_prompt_names_what_goes_and_what_is_kept() -> None:
     deleted = cloud.destroy_prompt(spec, delete_storage=True)
 
     assert "'acme-gpu-0a1b2c3d-data' and" in kept
-    assert "are kept" in kept
+    assert "will be retained" in kept
     assert "force-delete" in deleted
     assert "'acme-gpu-0a1b2c3d-data'" in deleted
     assert "'acme-gpu-0a1b2c3d-tfstate'" in deleted
     assert "storage project 'acme-gpu-0a1b2c3d-storage'" in deleted
     assert "listed above" not in deleted
-    assert "with the 3 items listed above" in cloud.destroy_prompt(
+    assert "including the 3 items listed above" in cloud.destroy_prompt(
         spec, delete_storage=True, items=3
     )
 
@@ -2044,8 +2058,8 @@ def test_create_asks_for_an_upgrade_when_the_spec_has_a_field_it_does_not_know(
 
     assert result.exit_code == 1
     assert (
-        "Arena sent a cluster spec this CLI can't read. Upgrade the Arena CLI and run "
-        "the command again."
+        "Arena returned a cluster spec that this CLI cannot parse. Upgrade the "
+        "Arena CLI and rerun the command:"
     ) in " ".join(result.output.split())
     assert {method for method, _ in arena.paths()} == {"GET"}
 
@@ -2222,8 +2236,9 @@ def test_create_provisions_then_installs_with_a_fresh_token_and_waits(
 
     assert result.exit_code == 0, result.output
     edge_note = (
-        "Cluster module aws 2.5.0 makes no edge node (use 2.6.0 or later for the "
-        "edge), so the edge installed with the operator has no node to run on"
+        "Cluster module aws 2.5.0 does not provision an edge node (use 2.6.0 or "
+        "later for edge support), so the edge installed with the operator has no "
+        "node to schedule on"
     )
     assert (edge_note in result.output) is edgeless
     assert "tok.secret" not in result.output
@@ -2241,7 +2256,7 @@ def test_create_provisions_then_installs_with_a_fresh_token_and_waits(
     assert len(installed) == 1
     assert not (out / "arena-byoc-install").exists(), "the token stays off disk"
     assert "is Connected" in result.output
-    assert "holds your organization's storage. New datasets" in result.output
+    assert "is your organization's storage cluster. New datasets" in result.output
     assert f"arena clusters destroy {CLUSTER}" in result.output
 
 
@@ -2311,7 +2326,7 @@ def test_create_says_to_run_again_when_arena_fails_to_issue_the_install(
     result = create_until_install(arena, tmp_path, monkeypatch, lambda _request: answer)
 
     assert result.exit_code == 1
-    hint = f"Run 'arena clusters create {CLUSTER}' again to finish it."
+    hint = f"Rerun 'arena clusters create {CLUSTER}' to complete setup."
     assert (hint in " ".join(result.output.split())) is resumable
 
 
@@ -2331,7 +2346,7 @@ def test_create_waits_out_arenas_registry_login_retries(
 
 # The Nebius release this CLI bundles, its first whose nodes are not tenant admins.
 NEBIUS_BUNDLED = "1.5.0"
-UPGRADE = f"This upgrades its cluster module from nebius 1.2.0 to {NEBIUS_BUNDLED}."
+UPGRADE = f"This upgrades the cluster module from nebius 1.2.0 to {NEBIUS_BUNDLED}."
 
 
 def module_pin(state_dir: Path, provider: str, version: str) -> None:
@@ -2503,7 +2518,7 @@ def test_a_module_release_without_the_edge_node_skips_the_edge(
     assert result.exit_code == 0, result.output
     assert runs == [("2.5.0", False)]
     assert edges == []
-    assert "Cluster module aws 2.5.0 makes no edge node" in result.output
+    assert "Cluster module aws 2.5.0 does not provision an edge node" in result.output
 
 
 def assert_release_refused(world: World, result: Result) -> None:
@@ -2593,9 +2608,10 @@ def test_create_runs_an_older_nebius_release_on_a_cluster_arena_hosts(
 
 
 LIVE_WORK_REFUSAL = (
-    "Work is live on this cluster, such as a training run, evaluation, deployment or "
-    "dataset import. This upgrade restarts the provisioner that makes their machines. "
-    "Run it again once they have ended."
+    "Active workloads are running on this cluster (such as a training run, "
+    "evaluation, deployment, or dataset import). This upgrade restarts the "
+    "provisioner that manages their VMs. Rerun the upgrade once those workloads "
+    "have finished."
 )
 
 
@@ -2674,13 +2690,13 @@ def test_a_cluster_with_nothing_to_move_never_asks_about_live_work(
         (
             "1.4.0",
             "1.3.0",
-            "This downgrades its cluster module from nebius 1.4.0 to 1.3.0.",
+            "This downgrades the cluster module from nebius 1.4.0 to 1.3.0.",
         ),
         (None, "1.4.0", "This applies cluster module nebius 1.4.0."),
         (
             None,
             None,
-            "This applies the newest nebius cluster module in the module catalog.",
+            "This applies the latest nebius cluster module from the catalog.",
         ),
     ],
 )
@@ -2702,8 +2718,8 @@ def test_a_refused_edge_install_says_the_cloud_part_is_done(
     assert result.exit_code == 1
     output = " ".join(result.output.split())
     assert (
-        f"Terraform brought cluster {NEBIUS_SPEC['name']!r} up to date, but its "
-        "edge wasn't installed. Fix the error, then run this command again."
+        f"Terraform updated cluster {NEBIUS_SPEC['name']!r}, but the edge was not "
+        "installed. Resolve the error and rerun this command."
     ) in output
     assert "has no provisioner name prefix." in output
 
@@ -2790,9 +2806,9 @@ def test_a_failed_apply_says_the_cluster_may_be_billing_and_how_to_finish_or_rem
     assert result.exit_code != 0
     assert "terraform apply" in output, "Terraform's own failure is kept"
     assert (
-        "The cluster may be partly built and is billing in your cloud. Fix the cause "
-        f"and run 'arena clusters create {CLUSTER}' to finish it, or "
-        f"'arena clusters destroy {CLUSTER}' to remove it."
+        "The cluster may be partially provisioned and incurring cloud charges. "
+        f"Resolve the issue and run 'arena clusters create {CLUSTER}' to resume, or "
+        f"'arena clusters destroy {CLUSTER}' to tear it down."
     ) in output
     assert "destroy" not in ran, "a failed create leaves the cluster alone"
 
@@ -2805,8 +2821,8 @@ def test_a_failed_plan_keeps_its_error_and_says_nothing_about_billing(
     output = " ".join(result.output.split())
     assert result.exit_code != 0
     assert "terraform plan" in output
-    assert "billing" not in output
-    assert "partly built" not in output
+    assert "cloud charges" not in output
+    assert "partially provisioned" not in output
     assert "apply" not in ran, "nothing is applied after a failed plan"
 
 
@@ -2967,7 +2983,7 @@ def test_control_characters_in_an_upgrades_chart_and_roles_print_as_escapes(
 
 @pytest.mark.parametrize(
     ("reported", "step"),
-    [("1.1.2" + RAW, "already runs"), ("1.0.0", "a cluster admin upgrades it")],
+    [("1.1.2" + RAW, "already running"), ("1.0.0", "a cluster admin upgrade it")],
     ids=["already there", "can't upgrade"],
 )
 def test_control_characters_in_a_chart_not_upgraded_to_print_as_escapes(
@@ -2993,8 +3009,8 @@ def test_control_characters_in_a_chart_not_upgraded_to_print_as_escapes(
 # Compact doesn't wrap a note (docs/design/af14-760-cli-output.md, "Rules for every command", 7).
 
 UNINSTALL = (
-    "helm uninstall arena-byoc-agent --namespace arena, or, for a cluster Arena "
-    f"created, arena clusters destroy {CLUSTER}"
+    "helm uninstall arena-byoc-agent --namespace arena, or "
+    f"'arena clusters destroy {CLUSTER}' for an Arena-provisioned cluster"
 )
 
 
@@ -3017,8 +3033,8 @@ UNINSTALL = (
             {("DELETE", f"clusters/{CLUSTER}"): {"outcome": "deregistering"}},
             "stdout",
             (
-                "The operator is removing its job namespaces; then the cluster leaves "
-                f"Arena. After that, uninstall the operator: {UNINSTALL}"
+                "The operator is removing job namespaces before removing the cluster "
+                f"from Arena. Once complete, uninstall the operator: {UNINSTALL}."
             ),
             id="remove",
         ),
@@ -3027,8 +3043,8 @@ UNINSTALL = (
             {("DELETE", f"clusters/{CLUSTER}"): {"outcome": "archived"}},
             "stdout",
             (
-                "Removed. The operator could not clean up, so uninstall it yourself: "
-                f"{UNINSTALL}"
+                "Removed cluster from Arena. The operator could not run cleanup; "
+                f"uninstall it manually: {UNINSTALL}."
             ),
             id="remove, operator gone",
         ),
@@ -3037,8 +3053,8 @@ UNINSTALL = (
             {("GET", f"agents/{AGENT}/datasets/{DATASET}"): DATASET_VIEW},
             "stdout",
             (
-                "No column stats: its rows are not checked yet, or it is made of "
-                "traces Arena saved."
+                "No column stats available: rows have not been checked yet, or this "
+                "is an Arena-recorded traces dataset."
             ),
             id="datasets stats",
         ),

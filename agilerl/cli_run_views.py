@@ -72,7 +72,7 @@ def run_lines(run: dict) -> Lines:
     ]
 
 
-# The wording below mirrors the web app's (agent-app src/training/runWaiting.ts).
+# Translates the operator's pod blocker lines into plain CLI status text.
 def blocker_text(blocker: str) -> str | None:
     """What keeps a pod from starting, in words.
 
@@ -83,26 +83,29 @@ def blocker_text(blocker: str) -> str | None:
     pod = r"(?:the Ray head|a trainer worker|the inference server)(?:'s init container \"[^\"]*\")?"
     # Matched right after the pod's name; Kubernetes' own text follows the lead-in.
     pod_blockers = (
-        (" can't be scheduled", "The cluster can't place the run on a machine yet."),
+        (
+            " can't be scheduled",
+            "The cluster cannot schedule the run on a machine yet.",
+        ),
         (
             " can't pull its container image",
-            "The cluster can't download the trainer yet.",
+            "The cluster cannot download the trainer image yet.",
         ),
         (
             " runs out of memory",
-            "The trainer runs out of memory as it starts. Try more GPUs or a shorter context.",
+            "The trainer ran out of memory during startup. Use more GPUs or a shorter context.",
         ),
-        (" keeps crashing", "The trainer keeps stopping as it starts."),
-        (" can't start its container", "The cluster can't start the trainer."),
+        (" keeps crashing", "The trainer keeps crashing during startup."),
+        (" can't start its container", "The cluster cannot start the trainer."),
         (
             " is missing a Secret or ConfigMap",
-            "The trainer is missing settings it reads from the cluster.",
+            "The trainer is missing required cluster configuration.",
         ),
-        (" can't mount its volume", "The cluster can't attach the run's storage."),
-        (" is waiting in init container", "Waiting for the trainer to come up."),
+        (" can't mount its volume", "The cluster cannot attach storage for the run."),
+        (" is waiting in init container", "Waiting for trainer initialization."),
     )
     if blocker.startswith("Kubernetes refused a pod"):
-        return "The cluster's security settings refused the run's trainer."
+        return "The cluster's security policy rejected the trainer pod."
     who = re.match(pod, blocker)
     if who is None:
         return None
@@ -114,7 +117,7 @@ def blocker_text(blocker: str) -> str | None:
     if download:
         return f"Downloading the trainer: {download[1]}."
     if re.match(r"'s \w+ probe is failing", rest):
-        return "The trainer isn't answering its health checks yet."
+        return "The trainer is not passing health checks yet."
     return next((said for lead, said in pod_blockers if rest.startswith(lead)), None)
 
 
@@ -124,13 +127,13 @@ def starting_text(message: str) -> str:
     :param message: What the run's cluster says.
     :return: Its blocker, else the workers it waits for, else a plain line.
     """
-    # The operator writes this one for people, and the plain line would hide it.
+    # Shorten the operator's unreachable-machines status line for CLI output.
     if message == "The machines for this job are not answering. Arena keeps trying.":
-        return message
+        return "No response from servers - retrying."
     if message.startswith(
         "the cluster's operator failed to install it and is retrying"
     ):
-        return "The cluster couldn't set up the training job yet. Arena keeps trying."
+        return "The cluster could not create the training job yet; retrying."
     workers = re.match(r"waiting for (\d+) trainer workers? to join(?:: )?", message)
     known = blocker_text(message[workers.end() :] if workers else message)
     if known is not None:
@@ -138,7 +141,7 @@ def starting_text(message: str) -> str:
     if workers:
         noun = "worker" if workers[1] == "1" else "workers"
         return f"Waiting for {workers[1]} trainer {noun} to join."
-    return "Starting your run. Setting up on the cluster can take a few minutes."
+    return "Starting run. Cluster setup may take a few minutes."
 
 
 def run_status(run: dict) -> str:
@@ -210,12 +213,10 @@ def cost_text(run: dict) -> str:
     """What a run has cost, of what it was estimated at.
 
     :param run: Arena's ``TrainingRunView``.
-    :return: ``$111.63 of about $133.88``, or empty when neither is known.
+    :return: ``$111.63 of ~$133.88``, or empty when neither is known.
     """
     billed = money(run["costUsd"]) if run["costUsd"] else ""
-    estimate = (
-        "" if run["estimateUsd"] is None else f"about {money(run['estimateUsd'])}"
-    )
+    estimate = "" if run["estimateUsd"] is None else f"~{money(run['estimateUsd'])}"
     cost = " of ".join(filter(None, [billed, estimate]))
     refund = f"{money(run['refundUsd'])} refunded" if run["refundUsd"] else ""
     return ", ".join(filter(None, [cost, refund]))

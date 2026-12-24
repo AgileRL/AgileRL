@@ -280,7 +280,7 @@ FLOOR = ModuleFloor(minimum="1.3.0", upgrade_to="1.4.0")
         ("1.2.0", None, None, "1.4.0", ""),
         ("1.3.1", None, None, "1.3.1", ""),
         ("1.2.0", None, "1.2.1", "1.2.1", ""),
-        ("1.2.0", "1.2.0", None, "1.2.0", "It keeps the spec's release."),
+        ("1.2.0", "1.2.0", None, "1.2.0", "Keeping the pinned version."),
         (None, "1.4.0", None, "1.4.0", ""),
     ],
     ids=[
@@ -842,7 +842,7 @@ def test_check_module_rejects_azure_module_when_digest_changes(tmp_path: Path) -
         main_tf.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8"
     )
 
-    with pytest.raises(click.ClickException, match="files hash to"):
+    with pytest.raises(click.ClickException, match="Digest mismatch for module"):
         check_module(directory, load_manifest(directory / "manifest.json"))
 
 

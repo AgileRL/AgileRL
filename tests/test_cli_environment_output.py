@@ -94,7 +94,7 @@ def test_environments_list_prints_agents_owner_and_updated(arena: FakeArena) -> 
     assert environments(arena, "list") == [
         "Name\tAgents\tOwner\tUpdated",
         "gsm\t\t\t2026-12-22 09:25",
-        "echo\tseveral\tArena\t2026-12-22 09:25",
+        "echo\tmultiple\tArena\t2026-12-22 09:25",
         "maze\t\tshared\t2026-12-22 09:25",
     ]
 
@@ -133,7 +133,7 @@ def test_environments_show_names_the_current_version(arena: FakeArena) -> None:
         "name: gsm",
         "description: Grade school maths",
         "owner: shared",
-        "agents: several",
+        "agents: multiple",
         "current version: v1",
         f"id: {ENV}",
     ]
@@ -238,10 +238,10 @@ def test_a_suggested_command_leaves_out_an_agent_nobody_passed(
     [
         (("update", "gsm", "--name", "gsm-2"), "Updated gsm-2."),
         (("share", "gsm", "--to", OTHER_AGENT), "Shared gsm."),
-        (("set-current", "gsm", "v1"), "v1 is now gsm's current version."),
+        (("set-current", "gsm", "v1"), "v1 is now the current version of gsm."),
         (
             ("versions", "rebuild-image", "gsm", "v1", "--yes"),
-            "Rebuilding v1's sandbox image.",
+            "Rebuilding the sandbox image for version v1.",
         ),
         (("versions", "archive", "gsm", "v1", "--yes"), "Archived v1."),
     ],

@@ -499,7 +499,9 @@ class Agents:
         """
         models = (base_model, managed_model, model_version_id)
         if sum(model is not None for model in models) > 1:
-            msg = "Give at most one of base_model, managed_model and model_version_id."
+            msg = (
+                "Specify at most one of base_model, managed_model, or model_version_id."
+            )
             raise ValueError(msg)
         # Only the given keys: older APIs refuse unknown fields.
         body = {
@@ -660,7 +662,7 @@ class TrainingRuns:
         :raises ArenaCheckpointsInUseError: A later checkpoint is in use.
         """
         if checkpoint_id and from_scratch:
-            msg = "Give a checkpoint_id or from_scratch, not both."
+            msg = "Specify either checkpoint_id or from_scratch, not both."
             raise ValueError(msg)
         body: dict[str, Any] = {}
         if checkpoint_id:
@@ -715,7 +717,7 @@ class ModelVersions:
         if in_registry is not UNSET:
             body["inRegistry"] = in_registry
         if not body:
-            msg = "Give label, in_registry, or both."
+            msg = "Specify label, in_registry, or both."
             raise ValueError(msg)
         path = agent_path(agent_id, "model-versions", model_version_id)
         return self.client.request("PATCH", path, json=body)
@@ -780,7 +782,7 @@ class Deployments:
         :raises ValueError: Both or neither are given.
         """
         if (model_version_id is None) == (base_model is None):
-            msg = "Give model_version_id or base_model, not both."
+            msg = "Specify either model_version_id or base_model, not both."
             raise ValueError(msg)
         body = given(
             modelVersionId=model_version_id,

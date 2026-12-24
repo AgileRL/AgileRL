@@ -17,10 +17,12 @@ from tests.arena_views import (
     CHANGE_VIEW,
     DEPLOYED_VIEW,
     DEPLOYMENT,
+    ESCAPED,
     EVAL_RUN,
     LOSES_IMAGES,
     MODEL_VERSION,
     OTHER_VERSION,
+    RAW,
     REVISION_VIEW,
 )
 from tests.test_cli_account_output import printed
@@ -158,7 +160,7 @@ def test_deployments_show_prints_every_line_of_a_revision_that_has_them_all(
         "compute: lab",
         "system prompt: support:v2",
         "replicas: 1 of 2 ready",
-        "scales to zero: after 10 idle minutes",
+        "scales to zero: after 10 minutes idle",
         "wake error: No machine was free.",
         "started by: deploy, by ada@example.com",
         "replaced: v2",
@@ -256,13 +258,155 @@ def test_deployments_show_says_a_feature_check_found_nothing(arena: FakeArena) -
     assert shown["feature check"] == "ok"
 
 
+# AF14.1050 promise 11: why it isn't serving
+
+
+def ready(status: str, message: str) -> dict[str, Any]:
+    """The ``Ready`` ``Condition`` of a deployment."""
+    return {
+        "type": "Ready",
+        "status": status,
+        "reason": "Reason",
+        "message": message,
+        "observedGeneration": 1,
+        "lastTransitionAt": "2026-12-17T07:20:00Z",
+    }
+
+
+@pytest.mark.parametrize(
+    ("phase", "status", "message"),
+    [
+        ("Pending", "False", "No l4x1 is free."),
+        ("Starting", "Unknown", "No l4x1 is free."),
+        ("Failed", "False", "The model did not load."),
+        ("Idle", "False", "No calls for 30 minutes."),
+        ("Draining", "False", "The model did not load."),
+        ("Suspended", "False", "serving stopped: out_of_credits"),
+        ("Stopped", "False", "The cluster was lost."),
+    ],
+)
+def test_deployments_show_says_why_it_is_not_serving(
+    arena: FakeArena, phase: str, status: str, message: str
+) -> None:
+    shown = show(arena, phase=phase, conditions=[ready(status, message)])
+
+    assert shown.get("reason") == message
+
+
+@pytest.mark.parametrize(
+    ("phase", "suspended_by", "message"),
+    [
+        ("Draining", None, "serving stopped: stopped_by_user"),
+        ("Stopped", None, "serving stopped: stopped_by_user"),
+        ("Suspended", None, "serving stopped: stopped_by_user"),
+        # Billing suspended it first, and its message stays.
+        ("Stopped", "user", "serving stopped: out_of_credits"),
+    ],
+)
+def test_a_deployment_a_user_stopped_gives_no_reason(
+    arena: FakeArena, phase: str, suspended_by: str | None, message: str
+) -> None:
+    shown = show(
+        arena,
+        phase=phase,
+        suspendedBy=suspended_by,
+        conditions=[ready("False", message)],
+    )
+
+    assert "reason" not in shown
+
+
+def test_the_reason_comes_right_after_the_status(arena: FakeArena) -> None:
+    changes = {"phase": "Failed", "conditions": [ready("False", "No l4x1 is free.")]}
+
+    labels = list(show(arena, **changes))
+
+    assert labels[labels.index("status") + 1] == "reason"
+
+
+def test_a_reason_prints_control_characters_as_escapes(arena: FakeArena) -> None:
+    shown = show(arena, phase="Failed", conditions=[ready("False", RAW)])
+
+    assert shown.get("reason") == ESCAPED
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"phase": "Serving", "conditions": [ready("True", "It serves.")]},
+        {"phase": "Failed", "conditions": [ready("False", "")]},
+        {
+            "phase": "Failed",
+            "conditions": [{**ready("False", "Not this."), "type": "Priced"}],
+        },
+        {"phase": "Failed", "conditions": []},
+        {"phase": "Failed", "conditions": None},
+    ],
+    ids=["ready", "no message", "another condition", "no conditions", "null"],
+)
+def test_deployments_show_gives_no_reason_without_a_message_that_it_is_not_ready(
+    arena: FakeArena, changes: dict[str, Any]
+) -> None:
+    assert "reason" not in show(arena, **changes)
+
+
+# AF14.1050 promise 10: a revision number
+
+
+@pytest.fixture
+def two_pages(arena: FakeArena) -> FakeArena:
+    """Arena with revision 13 on the first page of deployments and 3, ``DEPLOYMENT``, on the next."""
+    newer = {**REVISION_VIEW, "id": "01JP0000000000000000000013", "revision": 13}
+    older = {**REVISION_VIEW, "revision": 3}
+    arena.routes[("GET", DEPLOYMENTS)] = lambda query: (
+        200,
+        page(older)
+        if query.get("cursor") == "older"
+        else page(newer, next_cursor="older"),
+    )
+    return arena
+
+
+def test_deployments_show_takes_a_revision_on_any_page(two_pages: FakeArena) -> None:
+    lines = printed(two_pages, "agent", "deployments", "show", "3", *ON_AGENT)
+
+    assert lines[0] == "revision: 3"
+    assert lines[-1] == f"id: {DEPLOYMENT}"
+
+
+def test_deployments_update_changes_the_revision_it_is_given(
+    two_pages: FakeArena,
+) -> None:
+    result = two_pages.agent("deployments", "update", "3", "--scale-to-zero", "10")
+
+    assert result.exit_code == 0, result.output
+    assert two_pages.writes() == [
+        ("PATCH", SHOW_ROUTE, {"scaleToZero": {"idleMinutes": 10}})
+    ]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [("show", "9"), ("update", "9", "--scale-to-zero", "10")],
+    ids=["show", "update"],
+)
+def test_an_unknown_revision_is_named_and_changes_nothing(
+    two_pages: FakeArena, args: tuple[str, ...]
+) -> None:
+    result = two_pages.agent("deployments", *args)
+
+    assert result.exit_code == 1, result.output
+    assert "Error: Deployment revision 9 not found." in result.stderr.splitlines()
+    assert two_pages.writes() == []
+
+
 # deployments update
 
 
 @pytest.mark.parametrize(
     ("minutes", "setting", "said"),
     [
-        ("10", {"idleMinutes": 10}, "Scales to zero after 10 idle minutes."),
+        ("10", {"idleMinutes": 10}, "Scales to zero after 10 minutes idle."),
         ("off", None, "Scale to zero is off."),
     ],
 )
@@ -319,10 +463,12 @@ def test_the_price_of_a_change_goes_to_stderr_as_money(
     result = arena.agent(*command, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "This deployment bills $3.60 an hour on GPUs." in result.stderr.splitlines()
+    assert (
+        "This GPU deployment is billed at $3.60 per hour." in result.stderr.splitlines()
+    )
     [line] = result.stdout.splitlines()
     assert "evision 3" in line
-    assert "bills" not in line
+    assert "billed" not in line
 
 
 @pytest.mark.parametrize(
@@ -370,11 +516,11 @@ def test_what_callers_lose_and_arenas_warnings_go_to_stderr(arena: FakeArena) ->
 
     assert result.exit_code == 0, result.output
     assert "No finished eval found." in result.stderr
-    assert "Calls longer than 2,048 tokens will be refused." in " ".join(
+    assert "requests exceeding 2,048 tokens will be rejected." in " ".join(
         result.stderr.split()
     )
     assert result.stdout.splitlines() == [
-        f"Revision 3 is Pending on hosted. '{FOLLOW}' shows when it serves."
+        f"Revision 3 is Pending on hosted. Run '{FOLLOW}' to check when it is serving."
     ]
 
 
@@ -388,7 +534,7 @@ def test_a_deploys_quote_is_money_on_stdout(
     }
 
     assert printed(arena, "agent", *DEPLOY, "--quote", *ON_AGENT) == [
-        f"This deploy bills {shown} an hour on l4x1."
+        f"Estimated deployment cost: {shown}/hour on l4x1."
     ]
 
 
@@ -398,14 +544,16 @@ def test_a_price_that_moved_is_money(arena: FakeArena) -> None:
     result = arena.agent(*DEPLOY, "--yes")
 
     assert result.exit_code == 1
-    assert "The price moved to $3.50 an hour" in " ".join(result.stderr.split())
+    assert "The hourly price changed to $3.50 per hour." in " ".join(
+        result.stderr.split()
+    )
 
 
 def test_stop_says_what_it_stops_and_how_to_serve_again(arena: FakeArena) -> None:
     arena.routes[("POST", f"{CURRENT}/stop")] = {**DEPLOYED_VIEW, "phase": "Serving"}
 
     assert printed(arena, "agent", "stop", "--yes", *ON_AGENT) == [
-        f"Stopping revision 3. 'arena agent start --agent {AGENT}' serves it again."
+        f"Stopping revision 3. Run 'arena agent start --agent {AGENT}' to resume serving."
     ]
 
 

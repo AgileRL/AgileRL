@@ -81,7 +81,7 @@ def test_fails_with_the_refusal_when_access_never_takes_effect(
     refusal = 'secrets is forbidden: User "byoc-provisioner" cannot list resource'
     cluster = FakeCluster(answers=[refusal])
 
-    with pytest.raises(click.ClickException, match="did not give") as raised:
+    with pytest.raises(click.ClickException, match="did not grant") as raised:
         grant(cluster, tmp_path)
 
     assert refusal in raised.value.message

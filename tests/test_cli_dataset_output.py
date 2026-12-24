@@ -32,6 +32,7 @@ from tests.test_cli_dataset_usage import STATS, USAGE
 DATASETS = f"{ROOT}/datasets"
 ONE = f"{DATASETS}/{DATASET}"
 THIRD_AGENT = "01JA0000000000000000000003"
+UNLISTED_AGENT = "01JA0000000000000000000004"
 READY_LINES = [
     "name: faq",
     "kind: sft",
@@ -156,7 +157,9 @@ def one_row_file(tmp_path: Path) -> str:
 # list and show
 
 
-def test_datasets_list_prints_name_kind_status_and_rows(arena: FakeArena) -> None:
+def test_datasets_list_prints_name_kind_status_rows_and_shared(
+    arena: FakeArena,
+) -> None:
     importing = {
         **DATASET_VIEW,
         "name": "gsm8k",
@@ -167,9 +170,126 @@ def test_datasets_list_prints_name_kind_status_and_rows(arena: FakeArena) -> Non
     arena.routes[("GET", DATASETS)] = [DATASET_VIEW, importing]
 
     assert datasets(arena, "list") == [
-        "Name\tKind\tStatus\tRows",
-        "faq\tsft\tReady\t12,000",
-        "gsm8k\treasoning\tImporting\t",
+        "Name\tKind\tStatus\tRows\tShared",
+        "faq\tsft\tReady\t12,000\t",
+        "gsm8k\treasoning\tImporting\t\t",
+    ]
+    assert arena.paths() == [("GET", DATASETS)]
+
+
+def shared_with(*agent_ids: str) -> list[dict[str, str]]:
+    """A ``SharedWithView`` for each of ``agent_ids``, which has the dataset as ``team-faq``."""
+    return [
+        {"agentId": each, "name": "team-faq", "createdAt": "2026-12-22T09:25:41Z"}
+        for each in agent_ids
+    ]
+
+
+def shared_cells(arena: FakeArena) -> list[str]:
+    """The Shared column of ``datasets list``."""
+    header, *rows = [line.split("\t") for line in datasets(arena, "list")]
+    assert header[4:] == ["Shared"]
+    return [row[4] for row in rows]
+
+
+def test_datasets_list_names_who_shares_a_dataset_and_who_it_is_shared_with(
+    arena: FakeArena,
+) -> None:
+    """AF14.1050 promise 16: the names, or the id of an agent Arena doesn't list."""
+    arena.routes[("GET", DATASETS)] = [
+        {**DATASET_VIEW, "ownerAgentId": OTHER_AGENT},
+        {**DATASET_VIEW, "sharedWith": shared_with(THIRD_AGENT, OTHER_AGENT)},
+        {**DATASET_VIEW, "ownerAgentId": UNLISTED_AGENT},
+        DATASET_VIEW,
+    ]
+    arena.routes[("GET", "agents")] = page(
+        {**AGENT_VIEW, "id": OTHER_AGENT, "name": "helpdesk"},
+        {**AGENT_VIEW, "id": THIRD_AGENT, "name": "billing"},
+    )
+
+    assert shared_cells(arena) == [
+        "from helpdesk",
+        "with billing, helpdesk",
+        f"from {UNLISTED_AGENT}",
+        "",
+    ]
+
+
+@FAULTS
+def test_datasets_list_prints_agent_ids_when_their_names_cannot_be_read(
+    arena: FakeArena, fault: Fault
+) -> None:
+    """AF14.1050 promise 16."""
+    arena.routes[("GET", DATASETS)] = [{**DATASET_VIEW, "ownerAgentId": OTHER_AGENT}]
+    arena.routes[("GET", "agents")] = fault
+
+    assert shared_cells(arena) == [f"from {OTHER_AGENT}"]
+
+
+def test_datasets_list_prints_control_characters_of_an_agents_name_as_escapes(
+    arena: FakeArena,
+) -> None:
+    """AF14.1050 failure spec."""
+    arena.routes[("GET", DATASETS)] = [{**DATASET_VIEW, "ownerAgentId": OTHER_AGENT}]
+    arena.routes[("GET", "agents")] = page(
+        {**AGENT_VIEW, "id": OTHER_AGENT, "name": RAW}
+    )
+
+    assert shared_cells(arena) == [f"from {ESCAPED}"]
+
+
+def test_datasets_list_as_json_does_not_read_the_agents(arena: FakeArena) -> None:
+    """AF14.1050 promise 16."""
+    listed = [{**DATASET_VIEW, "ownerAgentId": OTHER_AGENT}]
+    arena.routes[("GET", DATASETS)] = listed
+
+    result = arena.agent("datasets", "list", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == listed
+    assert arena.paths() == [("GET", DATASETS)]
+
+
+@pytest.mark.parametrize(
+    ("conditions", "status"),
+    [
+        (["Row 3 has no prompt."], "Failed: Row 3 has no prompt."),
+        ([RAW], f"Failed: {ESCAPED}"),
+        ([""], "Failed"),
+        ([], "Failed"),
+    ],
+    ids=["message", "control characters", "empty message", "no condition"],
+)
+def test_datasets_list_says_why_a_dataset_failed(
+    arena: FakeArena, conditions: list[str], status: str
+) -> None:
+    """AF14.1050 promise 16."""
+    failed = {
+        **DATASET_VIEW,
+        "phase": "Failed",
+        "conditions": [
+            {**condition("False", message), "type": "Ready"} for message in conditions
+        ],
+    }
+    arena.routes[("GET", DATASETS)] = [failed]
+
+    [_, row] = datasets(arena, "list")
+
+    assert row.split("\t")[2] == status
+
+
+def test_datasets_show_says_why_a_dataset_failed_once(arena: FakeArena) -> None:
+    """AF14.1050 promise 16 is for the list: ``show`` has the Problem line for it."""
+    failed = {**condition("False", "Row 3 has no prompt."), "type": "Ready"}
+    arena.routes[("GET", ONE)] = {
+        **DATASET_VIEW,
+        "phase": "Failed",
+        "conditions": [failed],
+    }
+
+    assert datasets(arena, "show", "faq")[2:4] == [
+        "status: Failed",
+        "problem: Row 3 has no prompt.",
     ]
 
 
@@ -263,10 +383,7 @@ def share_faq(arena: FakeArena, *agent_ids: str) -> None:
     """``faq`` is shared with ``agent_ids``, each of which has it as ``team-faq``."""
     arena.routes[("GET", ONE)] = {
         **DATASET_VIEW,
-        "sharedWith": [
-            {"agentId": each, "name": "team-faq", "createdAt": "2026-12-22T09:25:41Z"}
-            for each in agent_ids
-        ],
+        "sharedWith": shared_with(*agent_ids),
     }
 
 
@@ -336,9 +453,7 @@ def dataset_changes(file: str) -> dict[str, tuple[tuple[str, str], tuple[str, ..
     }
 
 
-@pytest.mark.parametrize(
-    "command", ["upload", "import", "retry", "update", "copy", "share"]
-)
+@pytest.mark.parametrize("command", ["upload", "import", "update", "copy", "share"])
 def test_a_changed_dataset_that_is_ready_prints_without_id_or_next_command(
     arena: FakeArena, one_row_file: str, command: str
 ) -> None:
@@ -352,7 +467,6 @@ def test_a_changed_dataset_that_is_ready_prints_without_id_or_next_command(
     [
         ("upload", AGENT),
         ("import", AGENT),
-        ("retry", AGENT),
         ("update", AGENT),
         ("copy", OTHER_AGENT),
         ("share", OTHER_AGENT),
@@ -394,6 +508,32 @@ def test_a_changed_dataset_suggests_a_command_without_an_agent_nobody_passed(
     arena.routes[route] = PENDING
 
     assert without_agent_option("datasets", *args)[-1] == f"Next: {suggested}"
+
+
+@pytest.mark.parametrize("phase", ["Failed", "Pending", "Ready"])
+def test_retry_says_what_it_retries_and_not_the_failure_it_retries(
+    arena: FakeArena, phase: str
+) -> None:
+    """AF14.1050 promise 7."""
+    arena.routes[("POST", f"{ONE}/retry")] = {
+        **DATASET_VIEW,
+        "phase": phase,
+        "conditions": [condition("False", "Row 3 has no prompt.")],
+    }
+
+    assert datasets(arena, "retry", DATASET) == [
+        "Retrying faq.",
+        f"Next: arena agent datasets show faq --agent {AGENT}",
+    ]
+
+
+def test_retry_prints_control_characters_of_the_name_as_escapes(
+    arena: FakeArena,
+) -> None:
+    """AF14.1050 failure spec."""
+    arena.routes[("POST", f"{ONE}/retry")] = {**DATASET_VIEW, "name": RAW}
+
+    assert datasets(arena, "retry", DATASET)[0] == f"Retrying {ESCAPED}."
 
 
 def test_a_suggested_command_has_the_agent_as_typed_and_quoted_for_the_shell(
@@ -438,6 +578,114 @@ def test_datasets_preview_says_the_file_on_stderr(arena: FakeArena) -> None:
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines() == ["prompt\treply", "Where is A12?\tIn bay 4."]
     assert "From faq.jsonl." in result.stderr.splitlines()
+
+
+def with_columns(*columns: tuple[str, str | None]) -> dict[str, Any]:
+    """A DatasetView whose ``columnStats`` has ``columns``, each a name and a role."""
+    stats = [
+        {**STATS["columns"][0], "name": name, "role": role} for name, role in columns
+    ]
+    return {**DATASET_VIEW, "columnStats": {**STATS, "columns": stats}}
+
+
+@pytest.mark.parametrize(
+    ("columns", "sent", "shown"),
+    [
+        (
+            [("reply", "target"), ("topic", None), ("id", None), ("ask", "prompt")],
+            ["zone", "extra", "id", "reply", "topic", "ask"],
+            ["ask", "reply", "topic", "id", "zone", "extra"],
+        ),
+        (
+            [("a", "answer"), ("level", None), ("q", "question")],
+            ["level", "a", "q"],
+            ["q", "a", "level"],
+        ),
+        (
+            [("worse", "rejected"), ("better", "chosen"), ("ask", "prompt")],
+            ["worse", "better", "ask"],
+            ["ask", "better", "worse"],
+        ),
+        (
+            [("id", None), ("functions", "tools"), ("chat", "messages")],
+            ["id", "functions", "chat"],
+            ["chat", "functions", "id"],
+        ),
+    ],
+    ids=["prompt and target", "reasoning", "preference", "conversation"],
+)
+def test_datasets_preview_puts_the_columns_it_reads_first(
+    arena: FakeArena,
+    columns: list[tuple[str, str | None]],
+    sent: list[str],
+    shown: list[str],
+) -> None:
+    """AF14.1050 promise 17: by role, then as in ``columnStats``, then as sent."""
+    arena.routes[("GET", ONE)] = with_columns(*columns)
+    arena.routes[("GET", f"{ONE}/preview")] = {
+        "file": "faq.jsonl",
+        "columns": None,
+        "rows": [{name: f"the {name}" for name in sent}],
+        "split": None,
+    }
+
+    assert datasets(arena, "preview", DATASET) == [
+        "\t".join(shown),
+        "\t".join(f"the {name}" for name in shown),
+    ]
+
+
+def test_datasets_preview_prints_a_column_the_first_row_lacks(
+    arena: FakeArena,
+) -> None:
+    """AF14.1050 promise 17: every row's columns, in role order."""
+    arena.routes[("GET", ONE)] = with_columns(
+        ("topic", None), ("reply", "target"), ("ask", "prompt")
+    )
+    arena.routes[("GET", f"{ONE}/preview")] = {
+        "file": "faq.jsonl",
+        "columns": None,
+        "rows": [
+            {"topic": "bays", "ask": "Where is A12?"},
+            {"topic": "bays", "reply": "In bay 4.", "ask": "And A13?"},
+        ],
+        "split": None,
+    }
+
+    assert datasets(arena, "preview", DATASET) == [
+        "ask\treply\ttopic",
+        "Where is A12?\t\tbays",
+        "And A13?\tIn bay 4.\tbays",
+    ]
+
+
+def test_datasets_rows_of_a_version_ask_for_that_version(arena: FakeArena) -> None:
+    datasets(arena, "rows", "faq:v3")
+
+    [query] = arena.gets(f"{ONE}/rows")
+    assert query["version"] == "3"
+
+
+@pytest.mark.parametrize("command", ["preview", "rows"])
+def test_preview_and_rows_read_the_dataset_once(arena: FakeArena, command: str) -> None:
+    """AF14.1050 promise 17."""
+    arena.routes[("GET", ONE)] = with_columns(("prompt", "prompt"), ("reply", "target"))
+
+    datasets(arena, command, "faq")
+
+    assert arena.paths().count(("GET", ONE)) == 1
+
+
+@pytest.mark.parametrize("command", ["preview", "rows"])
+def test_preview_and_rows_as_json_do_not_read_the_dataset(
+    arena: FakeArena, command: str
+) -> None:
+    """AF14.1050 promise 17."""
+    result = arena.agent("datasets", command, "faq", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == arena.routes[("GET", f"{ONE}/{command}")]
+    assert ("GET", ONE) not in arena.paths()
 
 
 def test_datasets_versions_print_each_split_and_its_warning(arena: FakeArena) -> None:
@@ -544,6 +792,82 @@ def test_datasets_rows_print_key_side_pin_and_first_message(arena: FakeArena) ->
         "Key\tSide\tPinned\tState\tFirst message",
         "k1\tHeld out\tyes\t\tWhere is A12?",
         "k2\tTraining\t\t\tHi",
+    ]
+
+
+@pytest.mark.parametrize("role", ["target", "answer"])
+def test_datasets_rows_print_the_answer_after_the_first_message(
+    arena: FakeArena, role: str
+) -> None:
+    """AF14.1050 promise 17."""
+    arena.routes[("GET", ONE)] = with_columns(("prompt", "prompt"), ("reply", role))
+
+    assert datasets(arena, "rows", "faq") == [
+        "Key\tSide\tPinned\tState\tFirst message\tAnswer",
+        "k1\tHeld out\tyes\t\tWhere is A12?\tIn bay 4.",
+    ]
+
+
+def test_datasets_rows_cut_a_long_answer_as_the_first_message(
+    arena: FakeArena,
+) -> None:
+    """AF14.1050 promise 17: at 80 characters."""
+    arena.routes[("GET", ONE)] = with_columns(("prompt", "prompt"), ("reply", "target"))
+    text = "x" * 200
+    arena.routes[("GET", f"{ONE}/rows")] = rows_page(
+        {**ROW, "row": {"prompt": text, "reply": text}}
+    )
+
+    [_, row] = datasets(arena, "rows", "faq")
+
+    messages = row.split("\t")[4:]
+    assert messages == [messages[0]] * 2
+    assert "x" * 70 in messages[0]
+    assert len(messages[0]) <= 80
+
+
+@pytest.mark.parametrize(
+    ("sent", "first_message"),
+    [
+        (
+            {
+                "answer": "3 * 4 = 12 #### 12",
+                "question": "Ann packs 3 boxes of 4 pens. How many pens is that?",
+            },
+            "Ann packs 3 boxes of 4 pens. How many pens is that?",
+        ),
+        ({"answer": "3 * 4 = 12 #### 12"}, ""),
+    ],
+    ids=["answer sent first", "no question"],
+)
+def test_datasets_rows_never_show_the_answer_as_the_first_message(
+    arena: FakeArena, sent: dict[str, str], first_message: str
+) -> None:
+    """AF14.1050 promise 17."""
+    arena.routes[("GET", ONE)] = with_columns(
+        ("answer", "answer"), ("question", "question")
+    )
+    arena.routes[("GET", f"{ONE}/rows")] = rows_page({**ROW, "row": sent})
+
+    header, row = [line.split("\t") for line in datasets(arena, "rows", "faq")]
+
+    assert header[4:] == ["First message", "Answer"]
+    assert row[4:] == [first_message, "3 * 4 = 12 #### 12"]
+
+
+def test_datasets_rows_of_preferences_show_the_prompt_and_no_answer(
+    arena: FakeArena,
+) -> None:
+    """AF14.1050 promise 17: the first message by role, though Arena sends ``chosen`` first."""
+    arena.routes[("GET", ONE)] = with_columns(
+        ("chosen", "chosen"), ("prompt", "prompt"), ("rejected", "rejected")
+    )
+    sent = {"chosen": "In bay 4.", "prompt": "Where is A12?", "rejected": "No idea."}
+    arena.routes[("GET", f"{ONE}/rows")] = rows_page({**ROW, "row": sent})
+
+    assert datasets(arena, "rows", "faq") == [
+        "Key\tSide\tPinned\tState\tFirst message",
+        "k1\tHeld out\tyes\t\tWhere is A12?",
     ]
 
 

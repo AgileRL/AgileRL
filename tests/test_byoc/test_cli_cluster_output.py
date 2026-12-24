@@ -164,7 +164,7 @@ def test_show_prints_every_field_a_cluster_can_have(arena: FakeArena) -> None:
         "role: both",
         "cloud: nebius",
         "error: The operator restarted.",
-        "storage: acme-data (holds your organization's data)",
+        "storage: acme-data (stores your organization's data)",
         "operator: 1.2.3 (update to 1.2.4 available)",
         "sandbox registry: ghcr.io/acme/envs",
         "check: Storage class: No default storage class. Set one with `kubectl patch`.",
@@ -293,8 +293,8 @@ def test_register_says_what_it_registered_then_the_next_command(
             ("enable", CLUSTER),
             "Enabled acme-gpu. Next: arena clusters reconnect acme-gpu",
         ),
-        (("regions", "enable", CLUSTER, "eu-north1"), "eu-north1 is on."),
-        (("regions", "disable", CLUSTER, "eu-west1"), "eu-west1 is off."),
+        (("regions", "enable", CLUSTER, "eu-north1"), "Enabled region eu-north1."),
+        (("regions", "disable", CLUSTER, "eu-west1"), "Disabled region eu-west1."),
     ],
     ids=["update", "disable", "enable", "region on", "region off"],
 )
@@ -336,7 +336,7 @@ def test_the_quota_warning_stays_on_stderr(arena: FakeArena) -> None:
     result = arena.cli("clusters", "regions", "enable", CLUSTER, "eu-west1")
 
     assert result.exit_code == 0, result.output
-    assert result.stdout == "eu-west1 is on.\n"
+    assert result.stdout == "Enabled region eu-west1.\n"
     assert "the cloud account has no quota" in " ".join(result.stderr.split())
 
 
@@ -348,7 +348,7 @@ def test_an_accepted_upgrade_names_the_cluster_as_given_and_the_chart(
 
     assert (
         printed(arena, "upgrade", ref, "--yes")[-1]
-        == f"Asked the operator on {ref} to upgrade to chart 1.1.2."
+        == f"Requested operator upgrade on {ref} to chart 1.1.2."
     )
 
 

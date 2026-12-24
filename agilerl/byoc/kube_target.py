@@ -64,8 +64,8 @@ def _pinned_kubeconfig(source: Path | None, context: str | None) -> dict[str, An
     if result.returncode != 0:
         where = str(source) if source is not None else "KUBECONFIG or ~/.kube/config"
         msg = (
-            f"No Kubernetes context to use from {where}: {result.stderr.strip()} "
-            "Pass --kubeconfig and --context."
+            f"Could not load a Kubernetes context from {where}: {result.stderr.strip()} "
+            "Specify --kubeconfig and --context."
         )
         raise NoKubeContextError(msg)
     return yaml.safe_load(result.stdout)
@@ -75,8 +75,9 @@ def _confirm_implicit_context(context: str, server: str) -> None:
     """Ask before using the current context when no flag chose the cluster."""
     if not sys.stdin.isatty():
         msg = (
-            f"No --context or --kubeconfig given. Pass --context {context} to use the "
-            f"current context (API server {server}), or name another one."
+            f"Neither --context nor --kubeconfig was specified. Pass --context "
+            f"{context} to use the current context (API server {server}), or "
+            "specify a different context."
         )
         raise click.ClickException(msg)
     click.confirm(
@@ -145,13 +146,13 @@ def kube_target_options(command: ClickDecorated) -> ClickDecorated:
         "kube_context",
         default=None,
         help=(
-            "Kubernetes context to use. Without it or --kubeconfig, the command "
-            "shows the current context and asks first."
+            "Kubernetes context to use. If neither --context nor --kubeconfig is "
+            "specified, prompts to confirm the current context."
         ),
     )(command)
     return click.option(
         "--kubeconfig",
         type=click.Path(exists=True, dir_okay=False, path_type=Path),
         default=None,
-        help="Kubeconfig of the Kubernetes cluster; default: kubectl's own.",
+        help="Path to the cluster's kubeconfig file (default: kubectl's default kubeconfig).",
     )(command)

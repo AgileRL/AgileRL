@@ -265,7 +265,7 @@ def test_show_of_an_unknown_model_names_the_command_that_lists_them(
 
     assert result.exit_code == 1, result.output
     assert (
-        "No base model is named 'Qwen/Nope'. 'arena base-models list' lists them."
+        "Base model 'Qwen/Nope' not found. Run 'arena base-models list' to see available models."
         in " ".join(result.stderr.split())
     )
     assert result.stdout == ""

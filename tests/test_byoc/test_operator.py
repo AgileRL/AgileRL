@@ -264,10 +264,16 @@ OPERATOR_WITH_POOL = [*OPERATOR, "--set-string", "edge.pool=edge"]
     [
         (EDGE_ON, EDGE_ON, False, [EDGE], "Installing the Arena edge."),
         (EDGE_ON, EDGE_ON, True, [EDGE], "Upgrading the Arena edge."),
-        (EDGE_ON, EDGE_OFF, False, [EDGE, OPERATOR], "restarts once"),
+        (EDGE_ON, EDGE_OFF, False, [EDGE, OPERATOR], "will restart once"),
         (EDGE_ON, EDGE_OFF, True, [EDGE, OPERATOR], "Upgrading the Arena edge."),
-        (EDGE_POOL_ON, EDGE_OFF, True, [EDGE, OPERATOR_WITH_POOL], "restarts once"),
-        (VALUES, EDGE_OFF, False, [], "needs none"),
+        (
+            EDGE_POOL_ON,
+            EDGE_OFF,
+            True,
+            [EDGE, OPERATOR_WITH_POOL],
+            "will restart once",
+        ),
+        (VALUES, EDGE_OFF, False, [], "skipping edge installation"),
     ],
     ids=[
         "chart-missing",
@@ -491,5 +497,5 @@ def test_the_storage_secret_is_applied_server_side(
 def test_an_edge_namespace_that_is_not_a_kubernetes_name_is_refused(
     namespace: str,
 ) -> None:
-    with pytest.raises(click.ClickException, match="not a Kubernetes namespace"):
+    with pytest.raises(click.ClickException, match="not a valid Kubernetes namespace"):
         kubernetes_namespace(namespace)

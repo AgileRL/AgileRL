@@ -266,8 +266,8 @@ def test_credits_of_an_invoiced_organization_say_the_balance_is_not_used(
     )
 
     assert lines == [
-        "balance: $100.00 (not used: this organization is invoiced)",
-        "billing: invoice, to AgileRL <nick@agilerl.com>",
+        "balance: $100.00 (not used: organization is invoiced)",
+        "billing: invoice (billed to AgileRL <nick@agilerl.com>)",
         "auto top-up: off",
     ]
 
@@ -311,7 +311,7 @@ def test_credits_show_the_auto_top_up(
     [
         (
             {"creditState": "grace", "outOfCreditSince": "2026-12-22T09:25:41Z"},
-            "out of credit since 2026-12-22 09:25, serving stops 24 hours later",
+            "out of credit since 2026-12-22 09:25; serving stops 24 hours later",
         ),
         ({"creditState": "exhausted"}, "out of credit"),
         (
@@ -355,7 +355,7 @@ def test_usage_names_each_agent_in_arenas_order_then_totals(arena: FakeArena) ->
         "launch-canary-17dec\t$93.65",
         f"{ARCHIVED}\t$1.68",
         f"{UNLISTED}\t$0.03",
-        "Not tied to an agent\t$2.13",
+        "Not associated with an agent\t$2.13",
         "Total, 1-22 Dec 2025\t$97.48",
     ]
 
@@ -366,10 +366,10 @@ def test_a_usage_table_aligns_the_spend_right(arena: FakeArena) -> None:
     lines = printed(arena, "--output", "table", "usage", *PERIOD)
 
     assert [re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip() for line in lines] == [
-        "Agent                  Spend",
-        "launch-canary-17dec   $93.65",
-        "Not tied to an agent   $2.13",
-        "Total, 1-22 Dec 2025  $95.77",
+        "Agent                          Spend",
+        "launch-canary-17dec           $93.65",
+        "Not associated with an agent   $2.13",
+        "Total, 1-22 Dec 2025          $95.77",
     ]
 
 
@@ -401,7 +401,7 @@ def test_usage_prints_spend_with_ids_when_agent_names_cannot_be_read(
         f"{CANARY}\t$93.65",
         f"{ARCHIVED}\t$1.68",
         f"{UNLISTED}\t$0.03",
-        "Not tied to an agent\t$2.13",
+        "Not associated with an agent\t$2.13",
         "Total, 1-22 Dec 2025\t$97.48",
     ]
 
@@ -449,7 +449,7 @@ def test_secrets_list_prints_names_alone(arena: FakeArena) -> None:
     assert printed(arena, "secrets", "list") == ["Name", "OPENAI_API_KEY"]
 
 
-def test_cli_keys_list_prints_label_and_dates_and_an_unlabelled_keys_id(
+def test_cli_keys_list_prints_label_last_four_and_dates_and_an_unlabelled_keys_id(
     arena: FakeArena,
 ) -> None:
     arena.routes[("GET", "users/me/cli-keys")] = [
@@ -458,6 +458,7 @@ def test_cli_keys_list_prints_label_and_dates_and_an_unlabelled_keys_id(
             "createdAt": "2026-12-22T09:25:41Z",
             # 02:00 at +03:00 is 23:00 UTC the day before.
             "expiresAt": "2027-01-01T02:00:00+03:00",
+            "lastUsedAt": "2026-12-23T08:05:09Z",
         },
         {
             **KEY_ROWS[0],
@@ -468,9 +469,9 @@ def test_cli_keys_list_prints_label_and_dates_and_an_unlabelled_keys_id(
     ]
 
     assert printed(arena, "cli-keys", "list") == [
-        "Label\tCreated\tExpires\tRevoked",
-        "laptop\t2026-12-22 09:25\t2026-12-31 23:00\t",
-        "01JK0000000000000000000009\t2026-12-01 10:00\t\t2026-12-02 10:00",
+        "Label\tLast four\tLast used\tCreated\tExpires\tRevoked",
+        "laptop\twxyz\t2026-12-23 08:05\t2026-12-22 09:25\t2026-12-31 23:00\t",
+        "01JK0000000000000000000009\twxyz\t\t2026-12-01 10:00\t\t2026-12-02 10:00",
     ]
 
 
@@ -526,7 +527,7 @@ def test_serving_fit_notes_why_not_or_which_class_is_picked(arena: FakeArena) ->
     assert printed(arena, *SERVING_FIT_ARGS) == [
         "Compute\tClass\tHardware\tFits\t$/h\tCapacity\tNote",
         "hosted\tl4x1\t1\u00d7 L4\t\t0.90\tfree\tThe weights need 40 GB a GPU.",
-        "hosted\tl4x2\t2\u00d7 L4\tyes\t1.80\tfree\tcheapest, smallest of its GPU type",
+        "hosted\tl4x2\t2\u00d7 L4\tyes\t1.80\tfree\tcheapest, smallest for its GPU type",
         "hosted\tl4x4\t4\u00d7 L4\tyes\t3.60\tfree\t",
         "edge-serve\t\t\t\t\t\tThree GPUs don't split this model.",
     ]
@@ -534,7 +535,7 @@ def test_serving_fit_notes_why_not_or_which_class_is_picked(arena: FakeArena) ->
 
 @pytest.mark.parametrize(
     ("shape", "note"),
-    [("l4x4", "cheapest"), ("l4x2", "smallest of its GPU type")],
+    [("l4x4", "cheapest"), ("l4x2", "smallest for its GPU type")],
 )
 def test_serving_fit_notes_the_cheapest_and_the_smallest_apart(
     arena: FakeArena, shape: str, note: str

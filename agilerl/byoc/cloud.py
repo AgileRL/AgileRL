@@ -187,8 +187,8 @@ class ProvisionedClusterApi:
         )
         if not isinstance(live, bool):
             msg = (
-                "Arena didn't say whether work is live on this cluster, so nothing "
-                "was changed. Upgrade the Arena CLI and run the command again."
+                "Arena did not report whether workloads are active on this cluster, "
+                "so no changes were made. Upgrade the Arena CLI and rerun the command."
             )
             raise click.ClickException(msg)
         return live
@@ -215,8 +215,8 @@ class ProvisionedClusterApi:
             spec = ClusterSpec.from_dict(view["spec"])
         except ValueError as exc:
             msg = (
-                "Arena sent a cluster spec this CLI can't read. "
-                f"Upgrade the Arena CLI and run the command again. {exc}"
+                "Arena returned a cluster spec that this CLI cannot parse. "
+                f"Upgrade the Arena CLI and rerun the command: {exc}"
             )
             raise click.ClickException(msg) from exc
         stored = view["storedItems"]
@@ -240,8 +240,8 @@ class ProvisionedClusterApi:
             "POST",
             f"{self.path}/provision/destroyed",
             {"storageDeleted": storage_deleted},
-            done=f"Arena shows the cluster as {shown}.",
-            refused="Arena didn't record the destroy",
+            done=f"Recorded cluster status as {shown} in Arena.",
+            refused="Arena did not record cluster destruction",
         )
 
     def remove(self) -> None:
@@ -251,7 +251,7 @@ class ProvisionedClusterApi:
             self.path,
             None,
             done="Removed the cluster from Arena.",
-            refused="Arena didn't remove the cluster",
+            refused="Arena did not remove the cluster",
         )
 
     def tell(
@@ -340,8 +340,8 @@ def with_quota_regions(
     listed = ", ".join(added)
     if operator_is_live(cluster):
         click.echo(
-            f"Your account also has GPU quota in {listed}. To run jobs there, run this "
-            "command again while the cluster's operator is offline."
+            f"Your cloud account also has GPU quota in {listed}. To add these job "
+            "regions, rerun this command while the cluster operator is offline."
         )
         return spec
     click.echo(f"Adding the job regions where your account has GPU quota: {listed}.")
@@ -359,9 +359,10 @@ def naming_the_repair(cluster_id: str) -> Iterator[None]:
         yield
     except TerraformApplyError as exc:
         msg = (
-            f"{exc.message} The cluster may be partly built and is billing in your "
-            f"cloud. Fix the cause and run 'arena clusters create {cluster_id}' to "
-            f"finish it, or 'arena clusters destroy {cluster_id}' to remove it."
+            f"{exc.message} The cluster may be partially provisioned and incurring "
+            f"cloud charges. Resolve the issue and run 'arena clusters create "
+            f"{cluster_id}' to resume, or 'arena clusters destroy {cluster_id}' to "
+            "tear it down."
         )
         raise click.ClickException(msg) from exc
     except ProvisionerNotRunningError as exc:
@@ -422,7 +423,7 @@ def run_cluster_create(
     if operator_is_live(cluster):
         click.echo("The cluster's operator is already connected.")
         if edgeless is not None:
-            click.echo(f"{edgeless}, so the edge isn't installed.")
+            click.echo(f"{edgeless}; skipping edge installation.")
         elif floor is not None:
             install_edge_after_terraform(
                 client, cluster_id, spec.name, outputs.kubeconfig_path
@@ -431,7 +432,7 @@ def run_cluster_create(
         if edgeless is not None:
             click.echo(
                 f"{edgeless}, so the edge installed with the operator has no node to "
-                "run on and calls can't reach the cluster's agents."
+                "schedule on and requests cannot reach the cluster's agents."
             )
         require_supported_kubernetes(outputs.kubeconfig_path)
         uid = read_cluster_uid(outputs.kubeconfig_path)
@@ -441,9 +442,9 @@ def run_cluster_create(
             # Unreachable (0) or failing on Arena's side: a later run may pass.
             if exc.status_code == 0 or exc.status_code >= 500:
                 click.echo(
-                    f"Terraform built cluster {spec.name!r}, but its operator isn't "
-                    f"installed. Run 'arena clusters create {cluster_id}' again to "
-                    "finish it.",
+                    f"Terraform provisioned cluster {spec.name!r}, but the operator "
+                    f"is not installed. Rerun 'arena clusters create {cluster_id}' to "
+                    "complete setup.",
                     err=True,
                 )
             raise
@@ -479,8 +480,8 @@ def run_cni_upgrade(
     if not provider.cni_behind(api.reported_cilium()):
         return
     click.echo(
-        "The cluster's CNI is behind the release this CLI installs. Upgrading it "
-        f"uses your {provider.display_name} sign-in, kubectl and Helm."
+        "The cluster's CNI is older than the version pinned by this CLI. Upgrading "
+        f"requires {provider.display_name} credentials, kubectl, and Helm."
     )
     require_install_tools()
     spec = api.spec()
@@ -504,8 +505,8 @@ def no_edge_node(
     if floor is None or floor.allows(version):
         return None
     return (
-        f"Cluster module {provider} {version} makes no edge node "
-        f"(use {floor.minimum} or later for the edge)"
+        f"Cluster module {provider} {version} does not provision an edge node "
+        f"(use {floor.minimum} or later for edge support)"
     )
 
 
@@ -521,15 +522,13 @@ def module_release_sentence(
     :return: The sentence, or ``None`` when the cluster keeps its pinned release.
     """
     if pinned is None and version is None:
-        return (
-            f"This applies the newest {provider} cluster module in the module catalog."
-        )
+        return f"This applies the latest {provider} cluster module from the catalog."
     if pinned is None:
         return f"This applies cluster module {provider} {version}."
     if version is None or version == pinned:
         return None
     verb = "upgrades" if Version(version) > Version(pinned) else "downgrades"
-    return f"This {verb} its cluster module from {provider} {pinned} to {version}."
+    return f"This {verb} the cluster module from {provider} {pinned} to {version}."
 
 
 def confirm_create(
@@ -604,7 +603,7 @@ def refuse_old_module(spec: ClusterSpec, version: str | None) -> None:
     if minimum is None or version is None or Version(version) >= Version(minimum):
         return
     msg = (
-        f"Cluster module {spec.provider} {version} gives the cluster's nodes admin "
+        f"Cluster module {spec.provider} {version} grants cluster nodes admin "
         f"access to your cloud account. Use {minimum} or later."
     )
     raise click.ClickException(msg)
@@ -625,7 +624,7 @@ def newest_module(spec: ClusterSpec, modules: ModuleSource) -> str:
     try:
         latest = catalog.latest(spec.provider)
     except CatalogUnavailable as exc:
-        click.echo(f"{exc.message} Using the module this CLI ships, {bundled}.")
+        click.echo(f"{exc.message} Falling back to the bundled module ({bundled}).")
         return bundled
     return bundled if latest is None else latest.version
 
@@ -675,8 +674,8 @@ def install_edge_after_terraform(
         install_or_upgrade_edge(client, cluster_id, kubeconfig)
     except (click.ClickException, ArenaError):
         click.echo(
-            f"Terraform brought cluster {name!r} up to date, but its edge wasn't "
-            "installed. Fix the error, then run this command again.",
+            f"Terraform updated cluster {name!r}, but the edge was not installed. "
+            "Resolve the error and rerun this command.",
             err=True,
         )
         raise
@@ -735,22 +734,22 @@ def destroy_prompt(spec: ClusterSpec, delete_storage: bool, items: int = 0) -> s
     if delete_storage:
         # Provisioning made the storage project when the spec names none.
         storage_project = (
-            f", in Nebius storage project '{spec.name}-storage', which goes with "
-            "every bucket in it"
+            f" in Nebius storage project '{spec.name}-storage' (deletes the project "
+            "and all buckets in it)"
             if spec.provider == "nebius"
             and spec.nebius_cloud().storage_project_id is None
             else ""
         )
-        listed = f", with the {items} items listed above" if items else ""
+        listed = f", including the {items} items listed above" if items else ""
         return (
             f"Destroy {cloud} cluster {spec.name!r} and force-delete its storage: "
-            f"data bucket {bucket!r} (datasets, metrics and checkpoints){listed}, "
-            f"its IAM, and, last, Terraform state bucket {state_bucket!r}"
-            f"{storage_project}?"
+            f"data bucket {bucket!r} (datasets, metrics, and checkpoints){listed}, "
+            f"storage IAM resources, and finally Terraform state bucket "
+            f"{state_bucket!r}{storage_project}?"
         )
     return (
         f"Destroy {cloud} cluster {spec.name!r}? Data bucket {bucket!r} and "
-        f"Terraform state bucket {state_bucket!r} are kept."
+        f"Terraform state bucket {state_bucket!r} will be retained."
     )
 
 
@@ -761,8 +760,8 @@ def echo_stored_items(name: str, items: StoredItems) -> None:
     :param items: What Arena lists.
     """
     click.echo(
-        f"Cluster {name!r}'s data bucket holds {items.count} of your organization's "
-        "items. They are deleted with it:"
+        f"Data bucket for cluster {name!r} contains {items.count} organization items "
+        "that will be deleted with the bucket:"
     )
     for item in items.listed:
         click.echo(f"  {item}")
@@ -791,7 +790,7 @@ def disable_in_arena(client: ArenaClient, cluster_id: str) -> None:
         if exc.body and exc.body.get("error") == "cluster_has_live_work":
             raise
         return
-    click.echo("Disabled the cluster in Arena, so it takes no new work.")
+    click.echo("Disabled cluster in Arena; no new workloads will be scheduled on it.")
 
 
 def run_cluster_destroy(
@@ -864,10 +863,10 @@ def run_cluster_destroy(
     if delete_storage and not destroyed and data_bucket_exists(spec):
         click.echo(
             f"Data bucket {spec.arena.storage.bucket!r} still exists, but Terraform "
-            "has no state for this cluster, so this CLI can't delete it. Check that "
-            "you are signed in to the cluster's cloud account. If you are, delete "
-            "the bucket in the cloud console, then run "
-            f"arena clusters destroy {cluster_id} --delete-storage again."
+            "has no state for this cluster, so the CLI cannot delete it. Verify that "
+            "you are authenticated to the cluster's cloud account; if so, delete the "
+            "bucket in the cloud console and rerun "
+            f"'arena clusters destroy {cluster_id} --delete-storage'."
         )
         api.record_destroyed(storage_deleted=False)
         return
@@ -908,19 +907,19 @@ def report_destroy(
     state_bucket = spec.terraform_state.bucket
     if not destroyed:
         leftovers = (
-            " Deleted what it could of the storage an earlier destroy left behind."
+            " Cleaned up remaining storage resources from an earlier destroy."
             if delete_storage
             else ""
         )
         click.echo(
-            f"Cluster {spec.name!r} is already destroyed: its Terraform state "
-            f"bucket {state_bucket!r} is gone.{leftovers}"
+            f"Cluster {spec.name!r} is already destroyed (Terraform state bucket "
+            f"{state_bucket!r} does not exist).{leftovers}"
         )
         return
     bucket = spec.arena.storage.bucket
     if delete_storage:
         click.echo(
-            f"Deleted data bucket {bucket!r} and, last, Terraform state bucket "
+            f"Deleted data bucket {bucket!r} and finally Terraform state bucket "
             f"{state_bucket!r}."
         )
         return

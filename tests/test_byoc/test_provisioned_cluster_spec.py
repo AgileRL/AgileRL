@@ -355,7 +355,10 @@ def test_a_worker_group_cannot_take_a_name_the_module_uses(
     named = copy.deepcopy(raw)
     named[provider]["workers"] = [worker]
 
-    with pytest.raises(ValueError, match=rf"{provider}\.workers names must not be"):
+    with pytest.raises(
+        ValueError,
+        match=rf"{provider}\.workers names must not use reserved group names",
+    ):
         ClusterSpec.from_dict(named)
 
 

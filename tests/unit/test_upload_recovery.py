@@ -240,7 +240,7 @@ def test_a_clean_up_answer_that_cant_be_read_doesnt_hide_the_uploads_error(
 ) -> None:
     fake = in_two_parts("presigned", {"part 2": [REFUSED_PART], step: [BAD_JSON]})
 
-    with pytest.raises(ArenaAPIError, match="refused") as raised:
+    with pytest.raises(ArenaAPIError, match="rejected") as raised:
         sdk_upload(fake, big_file)
 
     assert raised.value.status_code == 400
@@ -274,7 +274,7 @@ def test_a_refused_part_writes_nothing_to_the_sdk_callers_terminal(
 ) -> None:
     fake = in_two_parts("presigned", {"part 2": [REFUSED_PART]})
 
-    with pytest.raises(ArenaAPIError, match="refused"):
+    with pytest.raises(ArenaAPIError, match="rejected"):
         sdk_upload(fake, big_file)
 
     assert fake.steps()[-1] == "delete"

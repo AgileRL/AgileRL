@@ -41,14 +41,14 @@ METRICS = f"{RUN_ROUTE}/metrics"
 LOGS = f"{RUN_ROUTE}/logs"
 # What RUN_QUOTE prints, before and after a run starts.
 QUOTE_LINES = [
-    "Quote: hosted, l40sx4 (1 x 4 x l40s), $27.53/h",
+    "Quote: hosted, l40sx4 (1 x 4 x l40s), $27.53/h, head node included",
     "  context 8,192 tokens",
     "  steps 12, about 380.0 s/step",
     "  about 1.3 h",
     "  Train and evaluate: ~$49.98",
     "  Step time, hours and cost are estimates.",
 ]
-MANIFEST_OK = "ok: the manifest makes a run."
+MANIFEST_OK = "ok: manifest is valid."
 
 
 def gpu_class(shape: str, hardware: str, price: float, **fit: Any) -> dict[str, Any]:
@@ -140,8 +140,8 @@ def test_train_says_what_it_started_and_how_to_follow_it_after_the_quote(
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines() == [
         *QUOTE_LINES,
-        "Started run support-cispo on l40sx4: about $49.98.",
-        f"Follow it: arena agent runs show support-cispo --agent {AGENT}",
+        "Started run support-cispo on l40sx4 (~$49.98).",
+        f"Check status: arena agent runs show support-cispo --agent {AGENT}",
     ]
     assert "Idempotency key" not in result.stderr
 
@@ -160,9 +160,9 @@ def test_train_with_a_used_key_says_nothing_new_started(
     assert result.stdout.splitlines()[len(QUOTE_LINES) :] == [
         (
             "Run support-cispo was already started with this idempotency key; "
-            "nothing new started."
+            "no new run was created."
         ),
-        f"Follow it: arena agent runs show support-cispo --agent {AGENT}",
+        f"Check status: arena agent runs show support-cispo --agent {AGENT}",
     ]
 
 
@@ -176,7 +176,7 @@ def test_train_follows_the_run_without_an_agent_nobody_passed(
     assert result.exit_code == 0, result.output
     assert (
         result.stdout.splitlines()[-1]
-        == "Follow it: arena agent runs show support-cispo"
+        == "Check status: arena agent runs show support-cispo"
     )
 
 
@@ -263,7 +263,7 @@ def test_train_quote_lists_the_classes_that_fit_and_counts_the_rest(
         "Class\tHardware\t$/h\tCapacity\tNote",
         "l40sx4\t4\u00d7 L40S\t26.24\tunknown\tcheapest that fits",
         "b200x8\t8\u00d7 B200\t136.00\tlow\t",
-        "2 other classes don't fit this run.",
+        "2 other classes do not fit this run.",
     ]
 
 
@@ -272,7 +272,7 @@ def test_train_quote_counts_one_class_that_does_not_fit(
 ) -> None:
     lines = quoted(arena, manifest, compute("hosted", L40S, TOO_SMALL))
 
-    assert lines[-1] == "1 other class doesn't fit this run."
+    assert lines[-1] == "1 other class does not fit this run."
 
 
 def test_train_quote_counts_nothing_when_every_class_fits(
@@ -316,7 +316,7 @@ def test_train_quote_names_the_compute_when_there_are_several(
         "Compute\tClass\tHardware\t$/h\tCapacity\tNote",
         "hosted\tl40sx4\t4\u00d7 L40S\t26.24\tunknown\tcheapest that fits",
         "lab\tb200x8\t8\u00d7 B200\t136.00\tlow\t",
-        "1 other class doesn't fit this run.",
+        "1 other class does not fit this run.",
     ]
 
 
@@ -376,7 +376,18 @@ def test_the_quotes_price_an_hour_is_money(
 
     lines = printed(arena, "agent", "train", "-f", manifest, "--quote", *ON_AGENT)
 
-    assert f"Quote: hosted, l40sx4 (1 x 4 x l40s), {shown}" in lines
+    assert f"Quote: hosted, l40sx4 (1 x 4 x l40s), {shown}, head node included" in lines
+
+
+def test_the_quote_on_your_own_cluster_says_nothing_of_a_head_node(
+    arena: FakeArena, manifest: str
+) -> None:
+    """AF14.1050 promise 14."""
+    arena.routes[("POST", f"{RUNS}/quote")] = {**RUN_QUOTE, "compute": "lab"}
+
+    lines = printed(arena, "agent", "train", "-f", manifest, "--quote", *ON_AGENT)
+
+    assert "Quote: lab, l40sx4 (1 x 4 x l40s), $27.53/h" in lines
 
 
 def test_train_quote_draws_the_classes_as_a_table(
@@ -395,6 +406,46 @@ def test_train_quote_draws_the_classes_as_a_table(
         "l40sx4  4\u00d7 L40S    26.24  unknown   cheapest that fits",
         "b200x8  8\u00d7 B200   136.00  low",
     ]
+
+
+NO_TRAINING_TYPE = [{"path": "reduced.training_type", "message": "Field required"}]
+
+
+def test_train_without_a_manifest_prints_arenas_refusal_on_one_line(
+    arena: FakeArena,
+) -> None:
+    """AF14.1050 promises 4 and 5."""
+    arena.routes[("GET", "compute")] = [compute("hosted", L40S)]
+    arena.routes[("POST", f"{RUNS}/quote")] = lambda _query: (
+        422,
+        {
+            "error": "invalid",
+            "description": "reduced.training_type: Field required",
+            "errors": NO_TRAINING_TYPE,
+        },
+    )
+
+    result = arena.agent("train")
+
+    assert result.exit_code == 1
+    assert [
+        line for line in result.stderr.splitlines() if not line.startswith("agent: ")
+    ] == ["Error: Invalid request (422): training_type: Field required"]
+
+
+def test_an_invalid_manifests_errors_name_its_fields_without_reduced(
+    arena: FakeArena, manifest: str
+) -> None:
+    """AF14.1050 promise 4."""
+    arena.routes[("POST", f"{RUNS}/validate")] = {
+        "ok": False,
+        "errors": NO_TRAINING_TYPE,
+    }
+
+    result = arena.agent("train", "-f", manifest, "--quote")
+
+    assert result.exit_code == 1
+    assert "  training_type: Field required" in result.stderr.splitlines()
 
 
 def test_warnings_of_the_quote_and_the_manifest_go_to_stderr(
@@ -470,7 +521,7 @@ def test_runs_show_prints_a_run_under_way_with_its_id_last(arena: FakeArena) -> 
         "environment: gsm:v1",
         "progress: 3 of 12 steps, about 40 minutes left",
         "compute: hosted, l40sx4",
-        "cost: $27.53 of about $49.98",
+        "cost: $27.53 of ~$49.98",
         "created: 2026-12-17 07:19",
         f"id: {RUN}",
     ]
@@ -521,7 +572,7 @@ def test_runs_show_prints_every_line_of_a_run_that_has_them_all(
         "harness: codex@0.177.4, codex:v2",
         "progress: 12 of 12 steps",
         "compute: hosted, l40sx4",
-        "cost: $27.53 of about $49.98",
+        "cost: $27.53 of ~$49.98",
         "model version: v3, from step 2",
         "eval: Succeeded: 0.82 (0.79 to 0.85)",
         "created: 2026-12-17 07:19",
@@ -558,7 +609,7 @@ def test_runs_show_says_why_a_run_failed_or_waits(
     assert show(arena, **changes)["status"] == f"{changes['phase']}: {status}"
 
 
-STARTING = "Starting your run. Setting up on the cluster can take a few minutes."
+STARTING = "Starting run. Cluster setup may take a few minutes."
 
 
 @pytest.mark.parametrize(
@@ -566,18 +617,18 @@ STARTING = "Starting your run. Setting up on the cluster can take a few minutes.
     [
         (
             'a trainer worker is waiting in init container "prefetch-model-0"',
-            "Waiting for the trainer to come up.",
+            "Waiting for trainer initialization.",
         ),
         (
             "the Ray head's readiness probe is failing",
-            "The trainer isn't answering its health checks yet.",
+            "The trainer is not passing health checks yet.",
         ),
         (
             (
                 "waiting for 2 trainer workers to join: "
                 "a trainer worker's readiness probe is failing"
             ),
-            "The trainer isn't answering its health checks yet.",
+            "The trainer is not passing health checks yet.",
         ),
         (
             "waiting for 1 trainer worker to join",
@@ -589,31 +640,34 @@ STARTING = "Starting your run. Setting up on the cluster can take a few minutes.
         ),
         (
             "a trainer worker can't be scheduled: 0/3 nodes are available.",
-            "The cluster can't place the run on a machine yet.",
+            "The cluster cannot schedule the run on a machine yet.",
         ),
         (
             "the inference server can't pull its container image: denied",
-            "The cluster can't download the trainer yet.",
+            "The cluster cannot download the trainer image yet.",
         ),
         (
             'the Ray head\'s init container "setup" runs out of memory',
             (
-                "The trainer runs out of memory as it starts. "
-                "Try more GPUs or a shorter context."
+                "The trainer ran out of memory during startup. "
+                "Use more GPUs or a shorter context."
             ),
         ),
-        ("a trainer worker keeps crashing", "The trainer keeps stopping as it starts."),
+        (
+            "a trainer worker keeps crashing",
+            "The trainer keeps crashing during startup.",
+        ),
         (
             "a trainer worker can't start its container: no such file",
-            "The cluster can't start the trainer.",
+            "The cluster cannot start the trainer.",
         ),
         (
             "a trainer worker is missing a Secret or ConfigMap: secret x",
-            "The trainer is missing settings it reads from the cluster.",
+            "The trainer is missing required cluster configuration.",
         ),
         (
             "a trainer worker can't mount its volume: timeout",
-            "The cluster can't attach the run's storage.",
+            "The cluster cannot attach storage for the run.",
         ),
         (
             "the Ray head is downloading the trainer: 0.2 of 9.5 GB",
@@ -621,11 +675,11 @@ STARTING = "Starting your run. Setting up on the cluster can take a few minutes.
         ),
         (
             "Kubernetes refused a pod: violates PodSecurity",
-            "The cluster's security settings refused the run's trainer.",
+            "The cluster's security policy rejected the trainer pod.",
         ),
         (
             "the cluster's operator failed to install it and is retrying: helm",
-            "The cluster couldn't set up the training job yet. Arena keeps trying.",
+            "The cluster could not create the training job yet; retrying.",
         ),
         ("an operator message of a later version", STARTING),
     ],
@@ -668,7 +722,7 @@ def test_runs_show_says_the_machines_are_not_answering_while_starting(
         waitingMessage=message,
     )
 
-    assert lines["status"] == f"Starting: {message}"
+    assert lines["status"] == "Starting: No response from servers - retrying."
 
 
 def test_runs_show_as_json_keeps_the_clusters_words(arena: FakeArena) -> None:
@@ -731,23 +785,23 @@ def test_runs_show_names_the_step_alone_when_arena_has_no_total(
 @pytest.mark.parametrize(
     ("changes", "cost"),
     [
-        ({"costUsd": None, "refundUsd": None}, "about $49.98"),
-        ({"costUsd": 0.0}, "about $49.98"),
+        ({"costUsd": None, "refundUsd": None}, "~$49.98"),
+        ({"costUsd": 0.0}, "~$49.98"),
         (
             {"costUsd": 22.53, "refundUsd": 5.0},
-            "$22.53 of about $49.98, $5.00 refunded",
+            "$22.53 of ~$49.98, $5.00 refunded",
         ),
         (
             {"costUsd": 0.0, "refundUsd": 27.53},
-            "about $49.98, $27.53 refunded",
+            "~$49.98, $27.53 refunded",
         ),
         (
             {"costUsd": None, "refundUsd": 27.53},
-            "about $49.98, $27.53 refunded",
+            "~$49.98, $27.53 refunded",
         ),
         (
             {"costUsd": 1111.63, "estimateUsd": 1333.88},
-            "$1,111.63 of about $1,333.88",
+            "$1,111.63 of ~$1,333.88",
         ),
     ],
     ids=[
@@ -998,7 +1052,7 @@ def test_runs_logs_prints_the_log_line_by_line(arena: FakeArena) -> None:
         "",
         "  Error: out of memory",
     ]
-    assert "log is shown" not in result.stderr
+    assert "Log output is truncated" not in result.stderr
 
 
 @pytest.mark.parametrize("output", ["compact", "table"])
@@ -1029,7 +1083,10 @@ def test_runs_logs_says_on_stderr_when_only_the_end_is_shown(arena: FakeArena) -
     result = logs(arena, "step 9", truncated=True)
 
     assert result.stdout.splitlines() == ["step 9"]
-    assert "Only the end of the log is shown." in result.stderr.splitlines()
+    assert (
+        "Log output is truncated; showing only the latest lines."
+        in result.stderr.splitlines()
+    )
 
 
 def test_runs_logs_says_on_stderr_when_there_is_no_log_yet(arena: FakeArena) -> None:
@@ -1084,7 +1141,7 @@ def test_stopping_an_ended_run_says_its_resume_is_withdrawn(
     arena.routes[("POST", f"{RUN_ROUTE}/stop")] = {**RUN_VIEW, "phase": phase}
 
     assert printed(arena, "agent", "runs", "stop", RUN, *ON_AGENT) == [
-        "Withdrew the resume of support-cispo."
+        "Canceled pending resume for support-cispo."
     ]
 
 
@@ -1142,8 +1199,8 @@ def test_what_a_resume_deletes_goes_to_stderr_and_the_resume_to_stdout(
     assert result.stdout.splitlines() == [
         "Resuming support-cispo from step 2 (attempt 1)."
     ]
-    assert "Deletes the checkpoint at step 3." in result.stderr
-    assert "This run is estimated at $41.20." in result.stderr
+    assert "Will delete checkpoint at step 3." in result.stderr
+    assert "Estimated run cost: $41.20." in result.stderr
 
 
 def test_checkpoints_delete_says_what_it_deleted(arena: FakeArena) -> None:

@@ -169,19 +169,20 @@ def test_deploy_help_explains_gpu_class_and_context_defaults() -> None:
     result = CliRunner().invoke(main, ["agent", "deploy", "--help"])
 
     assert result.exit_code == 0, result.output
-    words = " ".join(result.output.split())
+    # Click breaks hyphenated flags across 80-column help lines (e.g. ``--gpu-\ntype``).
+    words = " ".join(re.sub(r"-\n\s+", "-", result.output).split())
     assert "required on GPUs" not in words
-    assert "Optional on GPUs" in words
+    assert "Optional for GPU deployments" in words
     assert "Without --gpu-type or --resource-class" in words
-    assert "keeps the live class on the same compute" in words
-    assert "picks the cheapest one that fits" in words
+    assert "reuses the live deployment's class on the same compute" in words
+    assert "selects the cheapest class that fits" in words
     assert "arena compute show hosted" in words
     assert "arena targets" not in words
     assert "Optional context limit in tokens" in words
-    assert "On a first GPU deployment" in words
+    assert "On an initial GPU deployment" in words
     assert "sizes the engine for the base model's full context" in words
     assert "a smaller limit" in words
-    assert "A swap can reuse the live engine" in words
+    assert "Replacing a live deployment can reuse the running engine" in words
 
 
 def test_deploy_of_a_retired_model_exits_non_zero_printing_arenas_refusal(
@@ -336,7 +337,7 @@ def test_create_with_cluster_llm_and_other_serving_choices_stops_before_any_requ
 
     assert result.exit_code == 2, result.output
     assert (
-        "serving.cluster_llm needs compute, the name of one of your clusters, and takes no mode, resource_class or gpu_type."
+        "serving.cluster_llm requires compute (set to one of your cluster names) and cannot be combined with mode, resource_class, or gpu_type."
         in result.stderr
     )
     assert recording_arena.requests == []

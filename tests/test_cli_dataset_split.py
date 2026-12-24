@@ -146,7 +146,7 @@ def test_pin_refuses_a_key_no_row_has_and_saves_nothing(
     )
 
     assert result.exit_code == 1
-    assert "has the key 'typo'" in result.output
+    assert "Row key(s) not found in calls: 'typo'" in result.output
     assert fake.bodies == []
 
 
@@ -161,7 +161,7 @@ def test_pin_says_when_arena_could_not_read_the_rows_a_key_may_be_in(
 
     assert result.exit_code == 1
     assert "The store is down." in result.output
-    assert "No row" not in result.output
+    assert "Row key(s) not found" not in result.output
     assert fake.bodies == []
 
 
@@ -179,8 +179,8 @@ def test_pin_state_none_clears_a_pin_whose_key_no_row_has(
 @pytest.mark.parametrize(
     ("text", "message"),
     [
-        ("held_out: 0.25\n", "unknown held_out"),
-        ("overrides: {k1: {stat: exclude}}\n", "unknown stat"),
+        ("held_out: 0.25\n", "unknown field(s): held_out"),
+        ("overrides: {k1: {stat: exclude}}\n", "unknown field(s): stat"),
         ("overrides: {k1: exclude}\n", "'k1' must be a mapping"),
         ("overrides: [k1]\n", "must map each row key"),
         ("- k1\n", "must be a mapping of fields"),

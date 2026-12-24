@@ -105,18 +105,18 @@ def require_gcloud_login(project_id: str, run: GcloudRun = subprocess.run) -> No
     token = run_gcloud(["auth", "application-default", "print-access-token"], run)
     if token.returncode != 0:
         msg = (
-            "Terraform signs in to GCP with your application default credentials, "
-            "and there are none. Run `gcloud auth application-default login` and "
-            "run the command again."
+            "GCP Application Default Credentials are not configured. Terraform uses "
+            "them to authenticate with GCP; run "
+            "`gcloud auth application-default login` and rerun the command."
         )
         raise click.ClickException(msg)
     configured = run_gcloud(["config", "get-value", "project"], run)
     current = configured.stdout.strip() if configured.returncode == 0 else ""
     if current != project_id:
         msg = (
-            f"This cluster is for GCP project {project_id}, but gcloud is set to "
-            f"{f'project {current}' if current else 'no project'}. Run "
-            f"`gcloud config set project {project_id}` and run the command again."
+            f"This cluster belongs to GCP project {project_id}, but gcloud is "
+            f"configured for {f'project {current}' if current else 'no project'}. "
+            f"Run `gcloud config set project {project_id}` and rerun the command."
         )
         raise click.ClickException(msg)
 
@@ -133,7 +133,7 @@ def regions_with_gpu_quota(
     """
     listed = run_gcloud_ok(
         ["compute", "regions", "list", "--project", project_id, "--format=json"],
-        f"Could not read the GPU quotas of project {project_id}.",
+        f"Could not read GPU quotas for project {project_id}.",
         run,
     )
     quotas = {
@@ -261,7 +261,7 @@ def ensure_terraform_state_bucket(
     if not versioned:
         run_gcloud_ok(
             ["storage", "buckets", "update", _bucket_url(spec), "--versioning"],
-            f"Could not turn on versioning for Terraform state bucket {bucket!r}.",
+            f"Could not enable versioning for Terraform state bucket {bucket!r}.",
             run,
         )
 
@@ -307,7 +307,7 @@ def job_machines(spec: ClusterSpec, run: GcloudRun = subprocess.run) -> list[str
                 f"--filter={_listed(kind, gcp.name_prefix)}",
                 "--format=json(name,labels)",
             ],
-            f"Could not list the job {kind}.",
+            f"Could not list job {kind}.",
             run,
         )
         for item in json.loads(result.stdout or "[]"):

@@ -109,7 +109,7 @@ def test_kubernetes_must_be_at_least_1_30(
             [storage_class("a", default=True), storage_class("b", default=True)],
             None,
             CheckStatus.WARN,
-            "Several default StorageClasses: a, b",
+            "Multiple default StorageClasses: a, b",
         ),
         (
             [storage_class("fast")],
@@ -121,7 +121,7 @@ def test_kubernetes_must_be_at_least_1_30(
             [],
             "fast",
             CheckStatus.FAIL,
-            "StorageClass fast, set for Ray data, does not exist",
+            "StorageClass fast (configured for Ray data) does not exist",
         ),
     ],
 )

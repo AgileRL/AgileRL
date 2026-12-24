@@ -105,7 +105,7 @@ def response_error(status: int, raw: str) -> ArenaAPIError:
     if status == 405 or (status == 404 and body in (None, {"error": "not_found"})):
         ctx = click.get_current_context(silent=True)
         command = f"'{ctx.command_path}'" if ctx else "this request"
-        msg = f"This Arena server doesn't support {command} yet."
+        msg = f"This Arena server does not support {command} yet."
         return ArenaRouteMissingError(msg, status_code=status, body=body)
     if status == 404:
         return ArenaNotFoundError(detail, status_code=status, body=body)
@@ -140,7 +140,7 @@ def auth_header(token: str | None) -> dict[str, str]:
     :raises ArenaAuthError: If there is no key to send.
     """
     if not token:
-        msg = "You're not signed in."
+        msg = "Not signed in."
         raise ArenaAuthError(
             msg,
             sdk_hint=f"Pass api_key or set {API_KEY_ENV}.",
@@ -336,7 +336,7 @@ class ArenaClient:
                     timeout=timeout,
                 )
             except httpx.ReadTimeout as exc:
-                msg = f"Arena at {self.base_url} did not answer within {wait:g} s."
+                msg = f"Arena at {self.base_url} did not respond within {wait:g}s."
                 raise ArenaAPIError(msg) from exc
             except httpx.HTTPError as exc:
                 msg = f"Could not reach Arena at {self.base_url}: {exc}"

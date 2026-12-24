@@ -118,7 +118,7 @@ def test_a_node_that_loses_its_policy_stops_the_upgrade_before_the_next_node() -
         {"node-a": (OLD, OLD), "node-b": (OLD, OLD)}, "1.20.2", after={"node-a": lost}
     )
 
-    with pytest.raises(click.ClickException, match="run this command again"):
+    with pytest.raises(click.ClickException, match="rerun this command"):
         upgrade(cluster)
 
     assert cluster.deleted == ["cilium-node-a"]
@@ -132,7 +132,7 @@ def test_running_it_again_asks_then_restarts_only_the_nodes_left() -> None:
     upgrade(cluster)
 
     question, *rest = cluster.steps
-    assert "old agents on 1 nodes" in question
+    assert "outdated agents on 1 nodes" in question
     assert rest == ["delete cilium-node-b", "delete cilium-envoy-node-b"]
 
 
@@ -175,7 +175,7 @@ def test_saying_no_changes_nothing(chart: str) -> None:
 def test_a_cluster_without_a_cilium_release_is_refused() -> None:
     cluster = FakeHelmCluster({"node-a": (OLD, OLD)}, None)
 
-    with pytest.raises(click.ClickException, match="no cilium release"):
+    with pytest.raises(click.ClickException, match="release cilium was not found"):
         upgrade(cluster)
 
     assert cluster.steps == []

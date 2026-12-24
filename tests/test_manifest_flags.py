@@ -121,6 +121,16 @@ def test_the_bundled_training_schema_lists_exactly_the_four_kinds() -> None:
     ]
 
 
+def test_the_run_names_help_says_the_name_arena_gives_by_default() -> None:
+    """AF14.1050 promise 13."""
+    name = bundled_schema("training")["properties"]["name"]
+
+    assert name["description"].endswith(
+        "Default: <base-model>-<type>-<YYYY-MM-DD-HHMM> UTC "
+        "(e.g., qwen3.5-27b-sft-2026-12-09-1124)."
+    )
+
+
 def test_a_served_schema_replaces_a_torn_cache() -> None:
     path = schema_cache_path("training")
     path.parent.mkdir(parents=True)

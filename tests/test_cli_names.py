@@ -114,7 +114,6 @@ def run(
             f"datasets/{DATASET}",
             {"name": "faq-2"},
         ),
-        (("datasets", "preview", "faq"), "GET", f"datasets/{DATASET}/preview", None),
         (
             ("datasets", "skipped", "faq"),
             "GET",
@@ -202,6 +201,16 @@ def test_a_name_reaches_the_route_of_the_item_it_names(
     assert fake.sent == [(method, f"{ROOT}/{path}", body)]
 
 
+def test_a_dataset_name_reaches_its_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On its own: ``preview`` also reads the dataset (docs/design/af14-1050-cli-wording.md promise 17)."""
+    fake = FakeArena()
+
+    result = run(fake, monkeypatch, "datasets", "preview", "faq")
+
+    assert result.exit_code == 0, result.output
+    assert ("GET", f"{ROOT}/datasets/{DATASET}/preview", None) in fake.sent
+
+
 @pytest.mark.parametrize(
     "args",
     [
@@ -229,14 +238,14 @@ def test_an_id_is_sent_as_given_without_a_lookup(
     [
         (
             ("datasets", "archive", "missing", "--yes"),
-            "No dataset is named or numbered 'missing'",
+            "No dataset found with ID or name 'missing'",
         ),
-        (("runs", "show", "missing"), "No run is named or numbered 'missing'"),
+        (("runs", "show", "missing"), "No run found with ID or name 'missing'"),
         (
             ("deploy", "--version", "missing", "--yes"),
-            "No model version is named or numbered 'missing'",
+            "No model version found with ID or name 'missing'",
         ),
-        (("keys", "revoke", "missing", "--yes"), "No key is named or numbered"),
+        (("keys", "revoke", "missing", "--yes"), "No key found with ID or name"),
     ],
 )
 def test_an_unknown_name_is_refused_before_any_change(
@@ -261,7 +270,7 @@ def test_a_run_name_two_runs_share_is_refused_with_their_ids(
     result = run(fake, monkeypatch, "runs", "stop", "sft")
 
     assert result.exit_code != 0
-    assert "Several runs are named 'sft'" in result.output
+    assert "Multiple runs match 'sft'" in result.output
     assert RUN in result.output
     assert other in result.output
     assert fake.sent == []
@@ -312,7 +321,7 @@ def test_revoking_by_label_skips_revoked_and_expired_keys_of_that_label(
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        (("deploy", "--yes"), "Give --version or --base-model."),
+        (("deploy", "--yes"), "Specify --version or --base-model."),
         (
             (
                 "deploy",
@@ -322,7 +331,7 @@ def test_revoking_by_label_skips_revoked_and_expired_keys_of_that_label(
                 "Qwen/Qwen3.6-35B-A3B",
                 "--yes",
             ),
-            "Give --version or --base-model, not both.",
+            "Specify --version or --base-model, not both.",
         ),
     ],
 )

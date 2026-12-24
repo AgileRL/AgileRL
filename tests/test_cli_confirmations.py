@@ -19,6 +19,7 @@ from tests.test_cli_command_cleanup import (
     ENV,
     ENV_VERSION,
     ROOT,
+    RUN,
     SECRET_ROW,
     FakeArena,
 )
@@ -29,6 +30,7 @@ SECRETS = "organizations/current/secrets"
 SETTINGS = f"{ROOT}/settings"
 ENV_VERSIONS = f"{ROOT}/environments/{ENV}/versions"
 CURRENT_CAP_USD = 100
+NO_TERMINAL = "Error: No interactive terminal. Rerun with --yes to confirm:"  # AF14.1050 promise 2
 
 
 @pytest.fixture
@@ -101,6 +103,13 @@ def serve_environment(arena: FakeArena) -> None:
     }
 
 
+def serve_run(arena: FakeArena) -> None:
+    arena.routes[("GET", f"{ROOT}/training-runs")] = {
+        "items": [{"id": RUN, "name": "sft-1"}],
+        "nextCursor": None,
+    }
+
+
 def serve_renewal(arena: FakeArena) -> None:
     serve_cluster(arena)
     arena.routes[("POST", f"clusters/{CLUSTER}/credential/renewal")] = {
@@ -142,7 +151,7 @@ ASKS = {
         lambda _tmp: ["secrets", "set", SECRET, "--value", "sk-new"],
         "PUT",
         f"{SECRETS}/{SECRET}",
-        f"Replace secret {SECRET}? Its old value is gone for good.",
+        f"Replace secret {SECRET}? The previous value will be permanently overwritten.",
         serve_secret,
     ),
     **{
@@ -150,7 +159,7 @@ ASKS = {
             on_agent(group, "archive", "quality", "v1"),
             "POST",
             f"{ROOT}/{group}/quality/versions/1/archive",
-            "Archive quality:v1? It can't be made current again.",
+            "Archive quality:v1? It cannot be set as current again.",
         )
         for group in ("prompts", "rubrics", "evals", "eval-suites")
     },
@@ -182,7 +191,7 @@ ASKS = {
         on_agent("settings", "--no-pii-redaction"),
         "PATCH",
         SETTINGS,
-        "Turn off PII redaction? New traces keep personal data.",
+        "Disable PII redaction? New traces will retain personal data.",
         serve_settings,
     ),
     "settings -f turning PII redaction off": Case(
@@ -196,50 +205,73 @@ ASKS = {
         ],
         "PATCH",
         SETTINGS,
-        "Turn off PII redaction? New traces keep personal data.",
+        "Disable PII redaction? New traces will retain personal data.",
         serve_settings,
     ),
     "clusters reservations": Case(
         lambda tmp: ["clusters", "reservations", CLUSTER, "-f", reservations_file(tmp)],
         "PUT",
         f"clusters/{CLUSTER}/provision/reservations",
-        "GPU reservations? Your cloud may bill for them.",
+        f"Update GPU reservations for cluster {CLUSTER}? Your cloud provider may bill for reserved capacity.",
         serve_cluster,
     ),
     "environments versions archive": Case(
         on_agent("environments", "versions", "archive", ENV, ENV_VERSION),
         "POST",
         f"{ENV_VERSIONS}/{ENV_VERSION}/archive",
-        "Training can't use it.",
+        "It cannot be used for training.",
         serve_env_version,
     ),
     "environments versions rebuild-image": Case(
         on_agent("environments", "versions", "rebuild-image", ENV, ENV_VERSION),
         "POST",
         f"{ENV_VERSIONS}/{ENV_VERSION}/sandbox-image",
-        "sandbox image?",
+        f"Rebuild the sandbox image for version {ENV_VERSION}?",
         serve_env_version,
+    ),
+    # docs/design/af14-1050-cli-wording.md promise 1: archiving says what is lost.
+    "datasets archive": Case(
+        on_agent("datasets", "archive", "calls"),
+        "DELETE",
+        f"{ROOT}/datasets/{DATASET}",
+        "Archive dataset calls? Cannot be restored; the name cannot be reused.",
+        serve_dataset,
+    ),
+    "environments archive": Case(
+        on_agent("environments", "archive", "gsm"),
+        "POST",
+        f"{ROOT}/environments/{ENV}/archive",
+        "Archive environment gsm? Cannot be restored; the name cannot be reused.",
+        serve_environment,
+    ),
+    "runs archive": Case(
+        on_agent("runs", "archive", "sft-1"),
+        "POST",
+        f"{ROOT}/training-runs/{RUN}/archive",
+        "Archive run sft-1? Also archives its checkpoints, evals, and model "
+        "versions (except those in Models or deployed). Cannot be undone.",
+        serve_run,
     ),
     # docs/design/cli-terminology.md §5: confirmations beyond !1476.
     "datasets unshare": Case(
         on_agent("datasets", "unshare", "calls"),
         "DELETE",
         f"{ROOT}/datasets/{DATASET}/link",
-        "That agent loses access.",
+        "That agent will lose access.",
         serve_dataset,
     ),
     "environments unshare": Case(
         on_agent("environments", "unshare", "gsm"),
         "DELETE",
         f"{ROOT}/environments/{ENV}/link",
-        "That agent loses access.",
+        "That agent will lose access.",
         serve_environment,
     ),
     "clusters credential renew": Case(
         lambda _tmp: ["clusters", "credential", "renew", CLUSTER],
         "POST",
         f"clusters/{CLUSTER}/credential/renewal",
-        "operator credential? The operator swaps it on its next poll.",
+        f"Renew the operator credential for cluster {CLUSTER}? The operator will replace it on its next poll.",
         serve_renewal,
     ),
 }
@@ -272,27 +304,45 @@ def test_with_yes_the_command_sends_its_write_without_asking(
 def test_without_a_terminal_or_yes_the_command_sends_no_write_and_names_yes(
     arena: FakeArena, tmp_path: Path, name: str
 ) -> None:
-    """Promise 42."""
+    """Promise 42; AF14.1050 promise 2: what it needs, then the question on a line of its own."""
     case = ASKS[name]
 
     result = run(arena, case, tmp_path)
 
-    assert result.exit_code != 0
+    assert result.exit_code == 1
     assert arena.writes() == []
-    assert case.question in shown(result)
-    assert "--yes" in shown(result)
+    needs, question = result.stderr.splitlines()[-2:]
+    assert needs == NO_TERMINAL
+    assert case.question in question
+
+
+@pytest.mark.parametrize(
+    ("group", "said"),
+    [
+        ("datasets", ["Cannot be restored", "name cannot be reused"]),
+        ("environments", ["Cannot be restored", "name cannot be reused"]),
+        ("runs", ["checkpoints", "evals", "model versions", "Cannot be undone"]),
+    ],
+)
+def test_the_help_of_archive_says_what_is_lost(
+    arena: FakeArena, group: str, said: list[str]
+) -> None:
+    """AF14.1050 promise 1."""
+    text = shown(arena.cli("agent", group, "archive", "--help"))
+
+    assert [words for words in said if words not in text] == []
 
 
 def test_settings_raising_the_cap_names_both_amounts(
     arena: FakeArena, tmp_path: Path
 ) -> None:
-    """Promise 42: ``Raise the spend cap from $A to $B a month?``."""
+    """Promise 42: ``Raise the spend cap from $A to $B per month?``."""
     result = run(arena, ASKS["settings with a higher --spend-cap"], tmp_path)
 
     question = shown(result)
     assert f"from ${CURRENT_CAP_USD}" in question
     assert "to $500" in question
-    assert "a month?" in question
+    assert "per month?" in question
 
 
 def test_secrets_set_on_a_new_name_sends_its_put_without_asking(

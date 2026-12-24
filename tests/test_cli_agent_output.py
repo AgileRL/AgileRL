@@ -23,12 +23,14 @@ from tests.arena_views import (
     DEPLOYMENT_VIEW,
     ESCAPED,
     MODEL_VERSION,
+    OTHER_AGENT,
     RAW,
     SETTINGS_VIEW,
 )
 from tests.test_cli_account_output import FAULTS, Fault, printed
 from tests.test_cli_agent_summary import SUMMARY
 from tests.test_cli_command_cleanup import ROOT, FakeArena, page, refused, serve
+from tests.test_cli_output import ORGS
 
 SETTINGS = f"{ROOT}/settings"
 VERSION_ROUTE = f"{ROOT}/model-versions/{MODEL_VERSION}"
@@ -173,7 +175,7 @@ def test_agent_show_status_says_why_it_does_not_answer(
             {**ON_PROVIDER_ACCOUNT, "servedBy": "clusterGpu"},
             "on your cluster lab-a100",
         ),
-        (ON_PROVIDER_ACCOUNT, "on your cluster lab-a100's provider account"),
+        (ON_PROVIDER_ACCOUNT, "on your cluster lab-a100 (provider account)"),
     ],
     ids=[
         "dedicated, older Arena",
@@ -266,7 +268,7 @@ def test_agent_create_says_the_agent_is_current_its_url_and_the_next_command(
             "triage",
             {},
             [
-                "Created support. Commands still act on triage, because ARENA_AGENT is set.",
+                "Created support. Current agent remains triage because ARENA_AGENT is set.",
                 "URL: https://support.agents.test",
                 "Next: arena agent keys create --agent support",
             ],
@@ -276,7 +278,7 @@ def test_agent_create_says_the_agent_is_current_its_url_and_the_next_command(
             "triage",
             {"url": None},
             [
-                "Created support bot. Commands still act on triage, because ARENA_AGENT is set.",
+                "Created support bot. Current agent remains triage because ARENA_AGENT is set.",
                 "Next: arena agent keys create --agent 'support bot'",
             ],
         ),
@@ -285,7 +287,7 @@ def test_agent_create_says_the_agent_is_current_its_url_and_the_next_command(
             "tri\x1b[2Jage",
             {"firstDeployment": None, "url": None},
             [
-                r"Created support. Commands still act on tri\x1b[2Jage, because ARENA_AGENT is set."
+                r"Created support. Current agent remains tri\x1b[2Jage because ARENA_AGENT is set."
             ],
         ),
     ],
@@ -352,6 +354,132 @@ def test_rename_and_archive_print_one_line(
     assert printed(arena, "agent", *args, *ON_AGENT) == [said]
 
 
+# The agent: line on stderr (docs/design/af14-1050-cli-wording.md promise 8)
+
+RUNS = ("GET", f"{ROOT}/training-runs")
+NAMED = f"agent: support ({AGENT})"
+
+
+def agent_line(arena: FakeArena, *args: str, env: dict[str, str] | None = None) -> str:
+    """The ``agent:`` line of ``agent runs list ARGS``."""
+    result = arena.cli("agent", "runs", "list", *args, env=env)
+    assert result.exit_code == 0, result.output
+    [line] = result.stderr.splitlines()
+    return line
+
+
+@pytest.mark.parametrize(
+    ("args", "env"),
+    [((), {}), (ON_AGENT, {}), ((), {"ARENA_AGENT": AGENT})],
+    ids=["saved", "--agent", "ARENA_AGENT"],
+)
+def test_the_agent_line_names_the_saved_agent_without_a_request(
+    arena: FakeArena, args: tuple[str, ...], env: dict[str, str]
+) -> None:
+    printed(arena, "agent", "use", "support")
+    arena.calls.clear()
+
+    assert agent_line(arena, *args, env=env) == NAMED
+    assert arena.paths() == [RUNS]
+
+
+def test_the_agent_line_names_the_agent_just_created(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    arena.routes[("POST", "agents")] = {
+        **AGENT_VIEW,
+        "firstDeployment": None,
+        "orgFirstDeployment": False,
+    }
+    manifest = tmp_path / "agent.yaml"
+    manifest.write_text("name: support\n", encoding="utf-8")
+    printed(arena, "agent", "create", "-f", str(manifest), "--yes")
+
+    assert agent_line(arena) == NAMED
+
+
+def test_the_agent_line_has_the_new_name_of_the_saved_agent_once_renamed(
+    arena: FakeArena,
+) -> None:
+    printed(arena, "agent", "use", "support")
+    printed(arena, "agent", "rename", "helpdesk")
+
+    assert agent_line(arena) == f"agent: helpdesk ({AGENT})"
+
+
+def test_renaming_another_agent_keeps_the_saved_agents_name(arena: FakeArena) -> None:
+    arena.routes[("PATCH", f"agents/{OTHER_AGENT}")] = {
+        **AGENT_VIEW,
+        "id": OTHER_AGENT,
+        "name": "helpdesk",
+    }
+    printed(arena, "agent", "use", "support")
+    printed(arena, "agent", "rename", "helpdesk", "--agent", OTHER_AGENT)
+
+    assert agent_line(arena) == NAMED
+
+
+def test_the_agent_line_of_another_agent_given_by_id_is_its_id(
+    arena: FakeArena,
+) -> None:
+    printed(arena, "agent", "use", "support")
+
+    assert agent_line(arena, "--agent", OTHER_AGENT) == f"agent: {OTHER_AGENT}"
+
+
+def test_saving_another_agent_by_id_drops_the_name_of_the_last(
+    arena: FakeArena,
+) -> None:
+    printed(arena, "agent", "use", "support")
+    assert agent_line(arena) == NAMED
+
+    printed(arena, "agent", "use", OTHER_AGENT)
+
+    assert agent_line(arena) == f"agent: {OTHER_AGENT}"
+
+
+def test_clearing_the_saved_agent_clears_its_name(arena: FakeArena) -> None:
+    arena.routes[("GET", "users/me/orgs")] = ORGS
+    printed(arena, "agent", "use", "support")
+    assert agent_line(arena, *ON_AGENT) == NAMED
+
+    printed(arena, "org", "use", "michael@agilerl.com")
+
+    assert agent_line(arena, *ON_AGENT) == f"agent: {AGENT}"
+
+
+def test_an_agent_saved_by_an_older_cli_shows_its_id_alone(
+    arena: FakeArena, arena_home: Path
+) -> None:
+    settings = arena_home / ".arena" / "config.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"agent": AGENT}), encoding="utf-8")
+
+    assert agent_line(arena) == f"agent: {AGENT}"
+
+
+def test_a_saved_name_that_is_not_text_shows_the_id_alone(
+    arena: FakeArena, arena_home: Path
+) -> None:
+    printed(arena, "agent", "use", "support")
+    path = arena_home / ".arena" / "config.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    assert "support" in settings.values()
+    broken = {k: 7 if v == "support" else v for k, v in settings.items()}
+    path.write_text(json.dumps(broken), encoding="utf-8")
+
+    assert agent_line(arena) == f"agent: {AGENT}"
+
+
+def test_the_agent_line_prints_control_characters_of_the_name_as_escapes(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", "agents")] = page({**AGENT_VIEW, "name": RAW})
+    printed(arena, "agent", "use", AGENT_VIEW["slug"])
+
+    assert agent_line(arena) == f"agent: {ESCAPED} ({AGENT})"
+
+
 # agent settings
 
 
@@ -360,10 +488,10 @@ def test_agent_settings_print_the_same_lines_shown_or_changed(
     arena: FakeArena, change: tuple[str, ...]
 ) -> None:
     assert printed(arena, "agent", "settings", *change, *ON_AGENT) == [
-        "rate limit: 60 calls a minute",
-        "spend cap: $50.00 a month",
+        "rate limit: 60 calls per minute",
+        "spend cap: $50.00 per month",
         "saves traces: yes",
-        "pii redaction: on, every type",
+        "pii redaction: on, all types",
         "harness: codex",
         "session idle: 30 minutes",
     ]
@@ -382,7 +510,7 @@ def test_agent_settings_that_are_not_set_say_none_or_default(arena: FakeArena) -
         "rate limit: none",
         "spend cap: none",
         "saves traces: yes",
-        "pii redaction: on, every type",
+        "pii redaction: on, all types",
         "session idle: default",
     ]
 

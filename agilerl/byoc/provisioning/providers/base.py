@@ -62,9 +62,9 @@ def refuse_destroy_while_job_vms(left: list[str], where: str) -> None:
     # Destroy deletes their network and identity, and nothing would clean them up.
     if left:
         msg = (
-            f"Job VMs or reservations are still in {where}: {', '.join(left)}. "
-            "Wait for the cluster's jobs to finish, or cancel them in Arena, "
-            "then destroy again."
+            f"Job VMs or reservations still exist in {where}: {', '.join(left)}. "
+            "Wait for the cluster's jobs to finish or cancel them in Arena, "
+            "then rerun destroy."
         )
         raise click.ClickException(msg)
 

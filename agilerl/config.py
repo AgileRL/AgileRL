@@ -117,16 +117,31 @@ def saved_agent() -> str | None:
     return read_json(settings_path()).get("agent")
 
 
-def save_agent(agent: str | None) -> None:
+def saved_agent_name() -> str | None:
+    """Return the saved agent name, or ``None`` if unset or invalid.
+
+    :return: Saved agent name.
+    """
+    name = read_json(settings_path()).get("agentName")
+    return name if isinstance(name, str) else None
+
+
+def save_agent(agent: str | None, name: str | None = None) -> None:
     """Save the current agent, or clear it with ``None``.
 
-    :param agent: Agent id or name.
+    :param agent: Agent ID or name.
+    :param name: Optional agent name stored alongside the ID.
     """
     settings = read_json(settings_path())
     if agent is None:
         settings.pop("agent", None)
+        settings.pop("agentName", None)
     else:
         settings["agent"] = agent
+        if name is None:
+            settings.pop("agentName", None)
+        else:
+            settings["agentName"] = name
     write_private_json(settings_path(), settings)
 
 

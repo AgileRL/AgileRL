@@ -289,7 +289,9 @@ def test_output_after_the_command_says_where_it_goes(arena: FakeArena) -> None:
     result = arena.cli(*ORG_LIST, "--output", "json")
 
     assert result.exit_code == 2
-    assert "--output goes before the command" in " ".join(result.stderr.split())
+    assert "--output must be placed before the command" in " ".join(
+        result.stderr.split()
+    )
     assert arena.calls == []
 
 
@@ -381,6 +383,140 @@ def test_a_long_refusal_and_its_field_error_are_a_compact_line_each(
     ]
 
 
+def field_error(path: str, message: str) -> dict[str, str]:
+    """A ``ValidationError``."""
+    return {"path": path, "message": message}
+
+
+@pytest.mark.parametrize(
+    ("description", "errors", "lines"),
+    [
+        (
+            "Nothing was saved.",
+            [field_error("reduced.training.batch_size", "It is too large.")],
+            ["Nothing was saved.", "  training.batch_size: It is too large."],
+        ),
+        (
+            "Nothing was saved.",
+            [field_error("steps", "Set reduced.dataset or reduced.environment.")],
+            ["Nothing was saved.", "  steps: Set dataset or environment."],
+        ),
+        (
+            "The batch was reduced. Set reduced.steps too.",
+            [],
+            ["The batch was reduced. Set steps too."],
+        ),
+        (
+            "reduced.dataset isn't set, so reduced.steps can't be used.",
+            [],
+            ["dataset isn't set, so steps can't be used."],
+        ),
+        (
+            "There is no dataset my-reduced.v2.",
+            [],
+            ["There is no dataset my-reduced.v2."],
+        ),
+        (
+            "Nothing was saved.",
+            [
+                field_error("reduced.steps", "Too few."),
+                field_error("metadata.reduced.size", "Too small."),
+            ],
+            [
+                "Nothing was saved.",
+                "  steps: Too few.",
+                "  metadata.reduced.size: Too small.",
+            ],
+        ),
+    ],
+    ids=[
+        "path",
+        "field message",
+        "message",
+        "between apostrophes",
+        "longer word",
+        "only at the start",
+    ],
+)
+def test_an_error_names_a_manifest_field_without_reduced(
+    arena: FakeArena, description: str, errors: list[dict[str, str]], lines: list[str]
+) -> None:
+    """AF14.1050 promise 4."""
+    refusal = {"error": "invalid", "description": description, "errors": errors}
+    arena.routes[("GET", "harnesses")] = lambda _query: (422, refusal)
+
+    result = arena.cli("harnesses", "list")
+
+    assert result.exit_code == 1
+    first, *rest = lines
+    assert result.stderr.splitlines() == [
+        f"Error: Invalid request (422): {first}",
+        *rest,
+    ]
+
+
+@pytest.mark.parametrize("name", ["reduced.v2", "my reduced.v2"])
+@pytest.mark.parametrize("quote", ['"', "'", "`"], ids=["double", "single", "backtick"])
+def test_an_error_keeps_reduced_in_a_quoted_name(
+    arena: FakeArena, quote: str, name: str
+) -> None:
+    """AF14.1050 promise 4 is about a field's path, not what the user named."""
+    description = f"There is no dataset {quote}{name}{quote}."
+    refusal = {"error": "invalid", "description": description, "errors": []}
+    arena.routes[("GET", "harnesses")] = lambda _query: (422, refusal)
+
+    result = arena.cli("harnesses", "list")
+
+    assert result.exit_code == 1
+    assert result.stderr.splitlines() == [
+        f"Error: Invalid request (422): {description}"
+    ]
+
+
+def test_json_keeps_the_field_errors_as_arena_sent_them(arena: FakeArena) -> None:
+    """AF14.1050 promise 4."""
+    errors = [field_error("reduced.steps", "Set reduced.steps.")]
+    refusal = {"error": "invalid", "description": "No.", "errors": errors}
+    arena.routes[("GET", "harnesses")] = lambda _query: (422, refusal)
+
+    result = arena.cli("harnesses", "list", json_output=True)
+
+    assert result.exit_code == 1
+    assert json.loads(result.stderr)["errors"] == errors
+
+
+@pytest.mark.parametrize(
+    ("description", "errors", "others"),
+    [
+        ("steps: Too few.", [field_error("steps", "Too few.")], []),
+        ("Pick a body.", [field_error("", "Pick a body.")], []),
+        (
+            "steps: Too few.",
+            [field_error("steps", "Too few."), field_error("name", "Too long.")],
+            ["  name: Too long."],
+        ),
+    ],
+    ids=["alone", "no path", "among others"],
+)
+def test_a_field_error_that_is_the_message_is_not_listed_again(
+    arena: FakeArena,
+    description: str,
+    errors: list[dict[str, str]],
+    others: list[str],
+) -> None:
+    """AF14.1050 promise 5."""
+    refusal = {"error": "invalid", "description": description, "errors": errors}
+    arena.routes[("GET", "harnesses")] = lambda _query: (422, refusal)
+
+    result = arena.cli("harnesses", "list")
+
+    assert result.exit_code == 1
+    assert result.stderr.splitlines() == [
+        f"Error: Invalid request (422): {description}",
+        *others,
+    ]
+
+
 @pytest.mark.slow  # A fresh process imports the whole CLI, over 1 s on a busy machine.
 def test_a_logged_warning_is_one_line_with_its_text_as_it_is() -> None:
     """Rule 7. A child process, as conftest takes the CLI's log handler off in this one."""
@@ -427,7 +563,7 @@ ON_AGENT = ("--agent", AGENT)
         (("agent", "runs", "stop", RUN, *ON_AGENT), "Stopping support-cispo."),
         (
             ("agent", "train", "-f", "MANIFEST", "--quote", *ON_AGENT),
-            "ok: the manifest",
+            "ok: manifest is valid.",
         ),
         (("agent", "train", "methods", "--dataset", "faq", *ON_AGENT), "supervised"),
     ],
@@ -562,7 +698,7 @@ def test_bare_arena_in_a_pipe_prints_its_rows_then_the_next_step_without_a_box(
     assert lines[:2] == ["signed in: michael@agilerl.com", "org: AgileRL"]
     assert lines[2].startswith("server: 127.0.0.1")
     assert not BOX.search(result.stdout)
-    step = lines.index("Next: create an agent, or pick one")
+    step = lines.index("Next: create or select an agent")
     assert [line.strip() for line in lines[step + 1 : step + 3]] == [
         "arena agent create -f agent.yaml",
         "arena agent use NAME",
@@ -573,7 +709,7 @@ def test_bare_arena_on_a_terminal_keeps_its_box(terminal: Terminal) -> None:
     drawn = "\n".join(plain(terminal()))
 
     assert BOX.search(drawn)
-    assert "Next: create an agent, or pick one" in drawn
+    assert "Next: create or select an agent" in drawn
 
 
 # Control characters in what a terminal shows of a file or a reply.

@@ -49,6 +49,7 @@ SUMMARY = {
             "draft": 1,
             "total": 3,
             "training": 1,
+            "queued": 0,
         },
         "callsToday": 8,
         "spendThisMonthUsd": 0.56,
@@ -149,7 +150,25 @@ def test_the_tiles_the_agents_and_what_needs_attention_print_in_that_order(
         "tpm-managed\tServing\t8\t1,208\t$0.56\t2026-12-10 15:53",
         "Needs attention:",
         "Agent\tWhat\tSince",
-        "tpm-draft\tdraft without a model\t2026-12-10 15:00",
+        "tpm-draft\tnothing deployed\t2026-12-10 15:00",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("training", "queued", "shown_training"),
+    [(2, 1, "2, 1 queued"), (0, 3, "0, 3 queued"), (2, 0, "2")],
+)
+def test_agents_training_or_queued_are_counted_in_the_training_line_alone(
+    arena: FakeArena, training: int, queued: int, shown_training: str
+) -> None:
+    """AF14.1050 promise 15."""
+    counts = {**SUMMARY["tiles"]["agents"], "training": training, "queued": queued}
+
+    lines = shown(arena, tiles={**SUMMARY["tiles"], "agents": counts})
+
+    assert lines[:2] == [
+        "agents: 3 (2 serving, 1 draft)",
+        f"training: {shown_training}",
     ]
 
 
@@ -168,7 +187,7 @@ def test_with_nothing_to_attend_to_the_summary_ends_with_the_agents(
         ("evalReadyToPromote", "eval ready to promote"),
         ("trainingDataReady", "training data ready"),
         ("runWaitingForGpus", "run waiting for GPUs"),
-        ("draftWithoutModel", "draft without a model"),
+        ("draftWithoutModel", "nothing deployed"),
         ("deployFailed", "deploy failed"),
         ("deployStarting", "deploy starting"),
         ("quotaNearlyUsed", "quotaNearlyUsed"),
@@ -189,7 +208,7 @@ def test_what_needs_attention_is_in_words_or_as_sent_when_unknown(
     [
         (
             {"creditState": "grace", "outOfCreditSince": "2026-12-22T09:25:41Z"},
-            "out of credit since 2026-12-22 09:25, serving stops 24 hours later",
+            "out of credit since 2026-12-22 09:25; serving stops 24 hours later",
         ),
         ({"creditState": "exhausted"}, "out of credit"),
         (
@@ -246,7 +265,7 @@ def test_an_invoiced_organization_s_credits_say_usage_is_invoiced(
 
     lines = shown(arena, tiles={**SUMMARY["tiles"], "credits": invoiced})
 
-    assert "runway: usage is invoiced, not paid from credits" in lines
+    assert "runway: invoiced (not paid from credits)" in lines
 
 
 def test_a_draft_with_a_run_in_progress_is_training(arena: FakeArena) -> None:

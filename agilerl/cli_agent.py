@@ -53,12 +53,14 @@ from agilerl.cli_common import (
     agent_id,
     agent_option,
     agent_path,
+    agent_row,
     arena,
     chosen_agent,
     confirm,
     confirmed,
     emit_deployment,
     emit_page_rows,
+    every_row,
     file_option,
     follow_deployment,
     model_version_id,
@@ -67,6 +69,7 @@ from agilerl.cli_common import (
     read_manifest,
     suggested,
     yes_option,
+    yes_unneeded_option,
 )
 from agilerl.cli_data import (
     EXISTING_FILE,
@@ -92,7 +95,13 @@ from agilerl.cli_serving_views import (
 )
 from agilerl.cli_train import runs_group, train
 from agilerl.client import ArenaClient, http_timeout, response_error
-from agilerl.config import AGENT_ENV, current_agent, save_agent, write_private_text
+from agilerl.config import (
+    AGENT_ENV,
+    current_agent,
+    save_agent,
+    saved_agent,
+    write_private_text,
+)
 from agilerl.exceptions import (
     ArenaAPIError,
     ArenaAuthError,
@@ -107,6 +116,7 @@ from agilerl.harness_connect import (
     OWN_CLUSTER,
     env_lines,
     harness_setup,
+    valid_context,
 )
 from agilerl.output import (
     emit_change,
@@ -169,7 +179,7 @@ AGENT_SECTIONS = (
     sections=AGENT_SECTIONS,
 )
 def agent_group() -> None:
-    """Agents: each has one URL and holds its data, runs, checkpoints and evals."""
+    """Manage agents. Each agent has one URL and stores its data, runs, checkpoints, and evals."""
 
 
 @agent_group.command("create")
@@ -179,13 +189,13 @@ def agent_group() -> None:
     "system_prompt",
     type=EXISTING_FILE,
     default=None,
-    help="File whose text is the agent's system prompt, its prompt 'default'.",
+    help="File containing the agent's system prompt (saved as prompt 'default').",
 )
 @click.option(
     "--version",
     "model_version",
     default=None,
-    help="Start from this checkpoint model version, in place of model.base: its id, or a label of the current agent's. With neither, Arena's default model.",
+    help="Checkpoint model version ID or label (from the current agent) to use instead of model.base. Defaults to Arena's default model if neither is set.",
 )
 @yes_option
 @click.pass_obj
@@ -196,10 +206,10 @@ def agent_create(
     model_version: str | None,
     yes: bool,
 ) -> None:
-    """Create an agent from an agent manifest (-f), on model.base or --version.
+    """Create an agent from a manifest (-f) using model.base or --version.
 
-    A serving block says where it serves. With model.base and no serving block, the agent is a draft that nothing answers.
-    With neither, it serves Arena's default model on managed inference at once, billed per token.
+    A serving block configures where the agent is deployed. With model.base and no serving block, the agent is created as an undeployed draft.
+    With neither model.base nor a serving block, the agent immediately serves Arena's default model on managed inference, billed per token.
     """
     manifest = read_manifest(file)
     with arena(settings) as client:
@@ -214,11 +224,11 @@ def agent_create(
             cluster = cluster_target(manifest["serving"]["compute"], compute)
             body["clusterId"] = cluster["clusterId"]
         created = post_confirming_price(client, "agents", body, yes)
-    save_agent(created["id"])
+    save_agent(created["id"], created["name"])
     # ARENA_AGENT wins over the agent just saved.
     acting = os.environ.get(AGENT_ENV)
     now = (
-        f"Commands still act on {acting}, because {AGENT_ENV} is set."
+        f"Current agent remains {acting} because {AGENT_ENV} is set."
         if acting
         else "It is now the current agent."
     )
@@ -243,10 +253,10 @@ def creation_version_id(client: ArenaClient, version: str) -> str:
         return version
     current = current_agent()
     if current is None:
-        msg = f"{version!r} is not a model version id, and there is no current agent whose labels to look it up in."
+        msg = f"{version!r} is not a model version ID, and no current agent is set to resolve labels."
         raise ArenaConfigError(
             msg,
-            cli_hint="Give the version's id, or pick its agent with 'arena agent use'.",
+            cli_hint="Specify the version ID, or select an agent with 'arena agent use'.",
         )
     return model_version_id(client, agent_id(client, current), version)
 
@@ -261,7 +271,7 @@ def agent_list(
     cursor: str | None,
     page_size: int | None,
 ) -> None:
-    """List your organization's agents; `arena agent summary` adds their calls and spend."""
+    """List agents in your organization. Run 'arena agent summary' to include call counts and spend."""
     params = {
         "cursor": cursor,
         "pageSize": page_size,
@@ -278,13 +288,13 @@ def agent_list(
     "--sort",
     type=click.Choice(["name", "lastActiveAt"]),
     default=None,
-    help="Rows by name (the default) or most recently active first.",
+    help="Sort order: by name (default) or most recently active first.",
 )
 @click.pass_obj
 def agent_summary(
     settings: Settings, cursor: str | None, page_size: int | None, sort: str | None
 ) -> None:
-    """Your organization's agents as the Overview and Agents pages show them: calls today, the last 7 days' calls, spend this month and what needs attention."""
+    """Show your organization's agents as displayed on the Overview and Agents pages: calls today, 7-day calls, monthly spend, and items needing attention."""
     with arena(settings) as client:
         summary = client.request(
             "GET",
@@ -302,7 +312,7 @@ def agent_summary(
         click.echo("\nNeeds attention:")
         emit_rows(attention, attention["items"], ATTENTION_COLUMNS)
     if attention["hasMore"]:
-        console.print("More items need attention than these.")
+        console.print("More items need attention than shown.")
 
 
 @agent_group.command("show")
@@ -310,9 +320,9 @@ def agent_summary(
 @agent_option
 @click.pass_obj
 def agent_show(settings: Settings, agent: str | None, agent_flag: str | None) -> None:
-    """Show AGENT, else the current agent, and its live deployment: version, compute and state."""
+    """Show AGENT (or the current agent) and its live deployment: version, compute, and state."""
     if agent is not None and agent_flag is not None:
-        msg = "Give AGENT or --agent, not both."
+        msg = "Specify either AGENT or --agent, not both."
         raise click.UsageError(msg)
     path = agent_path(chosen_agent(agent or agent_flag))
     with arena(settings) as client:
@@ -344,32 +354,32 @@ def served_version(client: ArenaClient, view: dict) -> str | None:
     "file",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
-    help="A file of only limits and traces blocks (traces.pii_redaction, traces.pii_entity_types, traces.session_idle_minutes, traces.record); a flag wins over it for the same field.",
+    help="Manifest file containing only limits and traces blocks (traces.pii_redaction, traces.pii_entity_types, traces.session_idle_minutes, traces.record). CLI flags override matching fields.",
 )
 @click.option(
     "--spend-cap",
     type=click.FloatRange(min=0),
     default=None,
-    help="Most USD the agent's calls may cost per calendar month (UTC).",
+    help="Maximum spend in USD for the agent's calls per calendar month (UTC).",
 )
 @click.option("--no-spend-cap", is_flag=True, help="Clear the spend cap.")
 @click.option(
     "--rate-limit",
     type=click.IntRange(min=1),
     default=None,
-    help="Most calls per minute.",
+    help="Maximum calls per minute.",
 )
 @click.option("--no-rate-limit", is_flag=True, help="Clear the rate limit.")
 @click.option(
     "--pii-redaction/--no-pii-redaction",
     default=None,
-    help="Redact personal data from saved traces, or stop.",
+    help="Enable or disable redacting personal data from saved traces.",
 )
 @click.option(
     "--pii-entity-type",
     "pii_entity_types",
     multiple=True,
-    help="Entity type to redact when PII redaction is on (repeat or comma-separate, e.g. EMAIL,PHONE).",
+    help="Entity type to redact when PII redaction is enabled (repeatable or comma-separated, e.g. EMAIL,PHONE).",
 )
 @click.option(
     "--all-pii-entity-types",
@@ -379,24 +389,24 @@ def served_version(client: ArenaClient, view: dict) -> str | None:
 @click.option(
     "--harness",
     default=None,
-    help="The harness that labels the served agent's traffic and traces (see 'arena harnesses list'); training and evals don't use it: name theirs per run with --harness.",
+    help="Harness label for the served agent's traffic and traces (see 'arena harnesses list'). Training and evals ignore this setting; pass --harness per run instead.",
 )
 @click.option("--no-harness", is_flag=True, help="Clear the serving harness label.")
 @click.option(
     "--session-idle-minutes",
     type=click.IntRange(1, 1440),
     default=None,
-    help="Minutes with no new call before a trace session ends; applies to new sessions.",
+    help="Idle minutes without a new call before a trace session ends. Applies to new sessions.",
 )
 @click.option(
     "--default-session-idle",
     is_flag=True,
-    help="Use the trace service's default session idle timeout (30 minutes unless the lane sets its own).",
+    help="Use the trace service's default session idle timeout (30 minutes unless overridden for the lane).",
 )
 @click.option(
     "--record-traces/--no-record-traces",
     default=None,
-    help="Save new calls as traces, or stop; traces already saved stay and can still be copied.",
+    help="Enable or disable saving new calls as traces. Existing saved traces are kept and can still be copied.",
 )
 @yes_option
 @agent_command
@@ -408,7 +418,7 @@ def agent_settings(
     yes: bool,
     **options: object,
 ) -> None:
-    """Show the agent's spend cap, rate limit, PII redaction, serving harness label, session idle timeout and trace recording; with flags or -f, change them. Owners and admins change the cap and limit."""
+    """Show or update agent settings (spend cap, rate limit, PII redaction, serving harness label, session idle timeout, and trace recording) via flags or -f. Only owners and admins can modify the spend cap and rate limit."""
     flags = settings_patch_from_cli(options)
     path = agent_path(agent, "settings")
     if file is None and flags is None:
@@ -426,7 +436,7 @@ def agent_settings(
             if question is not None:
                 confirm(question, yes)
         if body.get("piiRedaction") is False:
-            confirm("Turn off PII redaction? New traces keep personal data.", yes)
+            confirm("Disable PII redaction? New traces will retain personal data.", yes)
         changed = client.request("PATCH", path, json=body)
     emit_lines(changed, lambda: settings_lines(changed))
 
@@ -443,7 +453,7 @@ def spend_cap_question(current: float | None, new: float | None) -> str | None:
     if new is None:
         return "Remove the agent's spend cap?"
     if new > current:
-        return f"Raise the spend cap from ${current:g} to ${new:g} a month?"
+        return f"Raise the spend cap from ${current:g} to ${new:g} per month?"
     return None
 
 
@@ -452,7 +462,7 @@ def spend_cap_question(current: float | None, new: float | None) -> str | None:
 @click.option(
     "--slug",
     default=None,
-    help="The agent's short name in lists and the CLI. The URL doesn't change.",
+    help="Short name for the agent in lists and the CLI. Does not change the URL.",
 )
 @agent_command
 @click.pass_obj
@@ -462,6 +472,8 @@ def agent_rename(settings: Settings, agent: str, name: str, slug: str | None) ->
         renamed = client.request(
             "PATCH", agent_path(agent), json=rename_body(name, slug)
         )
+    if renamed["id"] == saved_agent():
+        save_agent(renamed["id"], renamed["name"])
     emit_change(renamed, f"Renamed to {renamed['name']}.")
 
 
@@ -470,7 +482,7 @@ def agent_rename(settings: Settings, agent: str, name: str, slug: str | None) ->
 @agent_command
 @click.pass_obj
 def agent_archive(settings: Settings, agent: str, yes: bool) -> None:
-    """Archive the agent: it stops serving and is hidden."""
+    """Archive the agent. Stops serving and hides the agent."""
     confirm(f"Archive agent {agent}?", yes)
     with arena(settings) as client:
         archived = client.request("POST", agent_path(agent, "archive"))
@@ -481,10 +493,13 @@ def agent_archive(settings: Settings, agent: str, yes: bool) -> None:
 @click.argument("agent")
 @click.pass_obj
 def agent_use(settings: Settings, agent: str) -> None:
-    """Make AGENT the agent later commands act on: an id, or a name looked up now and saved as its id."""
-    with arena(settings) as client:
-        found = agent_id(client, agent)
-    save_agent(found)
+    """Set AGENT as the current agent for subsequent commands. Accepts an ID or a name (resolved and saved as its ID)."""
+    found, name = agent, None
+    if not is_ulid(agent):
+        with arena(settings) as client:
+            row = agent_row(client, agent)
+        found, name = row["id"], row["name"]
+    save_agent(found, name)
     emit_done(
         f"Current agent: {agent if found == agent else f'{agent} ({found})'}.",
         currentAgentId=found,
@@ -495,7 +510,7 @@ def agent_use(settings: Settings, agent: str) -> None:
 @agent_command
 @click.pass_obj
 def agent_endpoint(settings: Settings, agent: str) -> None:
-    """Print the agent's URL and how to call it with an OpenAI client and an agent key."""
+    """Print the agent's endpoint URL and an OpenAI client example using an agent key."""
     with arena(settings) as client:
         url = serving_url(client, client.request("GET", agent_path(agent)))
     emit_done(
@@ -517,7 +532,7 @@ def serving_url(client: ArenaClient, view: dict) -> str:
     """
     # currentDeploymentId stays null until a first deployment serves; the phase is null only without one.
     if view["deploymentPhase"] is None:
-        msg = "This agent has no deployment, so nothing answers its calls. Run 'arena agent deploy' first."
+        msg = "This agent has no deployment and cannot serve requests. Run 'arena agent deploy' first."
         raise ArenaConfigError(msg)
     return view.get("url") or client.base_url
 
@@ -527,16 +542,16 @@ def serving_url(client: ArenaClient, view: dict) -> str:
 @click.option(
     "--key",
     default=None,
-    help=f"An agent key; else {AGENT_KEY_ENV}. Make one with 'arena agent keys create' or on the agent's Agent keys tab in the Arena UI; a CLI key won't work.",
+    help=f"Agent key (defaults to {AGENT_KEY_ENV}). Create one with 'arena agent keys create' or on the agent's Agent keys tab in the Arena UI. CLI keys are not accepted.",
 )
 @agent_command
 @click.pass_obj
 def agent_chat(settings: Settings, agent: str, message: str, key: str | None) -> None:
-    """Send MESSAGE to the agent with an agent key, and print its reply."""
+    """Send MESSAGE to the agent using an agent key and print the response."""
     token = key or os.environ.get(AGENT_KEY_ENV)
     if not token:
         msg = (
-            f"Pass --key or set {AGENT_KEY_ENV} to an agent key. Make one with "
+            f"Specify --key or set {AGENT_KEY_ENV} to an agent key. Create one with "
             "'arena agent keys create' or on the agent's Agent keys tab in the Arena UI."
         )
         raise click.UsageError(msg)
@@ -556,7 +571,7 @@ def agent_chat(settings: Settings, agent: str, message: str, key: str | None) ->
             msg = f"Could not reach the agent at {url}: {exc}"
             raise ArenaAPIError(msg) from exc
         if response.status_code == httpx.codes.UNAUTHORIZED:
-            msg = f"The agent key was refused. Check --key or {AGENT_KEY_ENV}; it must be this agent's key, not a CLI key."
+            msg = f"Agent key rejected. Check --key or {AGENT_KEY_ENV}; it must be a key for this agent, not a CLI key."
             raise ArenaAuthError(msg)
         if response.is_error:
             raise response_error(response.status_code, response.text)
@@ -566,12 +581,12 @@ def agent_chat(settings: Settings, agent: str, message: str, key: str | None) ->
 @agent_group.command("connect")
 @click.argument("harness", type=click.Choice(sorted(HARNESSES)))
 @click.option(
-    "--key", default=None, help=f"The agent key to use; else {AGENT_KEY_ENV}."
+    "--key", default=None, help=f"Agent key to use (defaults to {AGENT_KEY_ENV})."
 )
 @click.option(
     "--new-key",
     is_flag=True,
-    help="Make a key through a browser sign-in, as 'arena agent keys create' does, and use it.",
+    help="Create a new agent key via browser sign-in (equivalent to 'arena agent keys create') and use it.",
 )
 @click.option(
     "--write",
@@ -582,8 +597,8 @@ def agent_chat(settings: Settings, agent: str, message: str, key: str | None) ->
     "--shell",
     type=click.Choice(["sh", "powershell"]),
     default="powershell" if os.name == "nt" else "sh",
-    show_default="powershell on Windows, else sh",
-    help="The shell the env file is for.",
+    show_default="powershell on Windows, sh otherwise",
+    help="Target shell format for the generated environment file.",
 )
 @timeout_option
 @agent_command
@@ -598,13 +613,13 @@ def agent_connect(
     shell: str,
     wait: int,
 ) -> None:
-    """Set HARNESS, a local coding agent, up to call the agent: print its env lines and config files, or --write them."""
+    """Configure HARNESS (a local coding agent) to call the agent. Prints environment lines and config files, or writes them with --write."""
     if new_key and key:
-        msg = "Give --key or --new-key, not both."
+        msg = "Specify either --key or --new-key, not both."
         raise click.UsageError(msg)
     key = key or os.environ.get(AGENT_KEY_ENV)
     if key and not new_key and not key.startswith(AGENT_KEY_PREFIX):
-        msg = f"An agent key starts {AGENT_KEY_PREFIX}; this isn't one (a CLI key won't work)."
+        msg = f"Invalid agent key: keys must start with {AGENT_KEY_PREFIX} (CLI keys are not accepted)."
         raise click.BadParameter(msg, param_hint="--key")
     with arena(settings) as client:
         view = client.request("GET", agent_path(agent))
@@ -620,10 +635,12 @@ def agent_connect(
             )
             show_created_key(created)
             key = created["token"]
+        context = managed_context(client, view)
         if key:
-            check_agent_key(url, key, harness, settings.timeout)
+            served = check_agent_key(url, key, harness, settings.timeout)
+            context = context or served
     folder = Path.home() / ".arena" / "harnesses" / view["slug"] / harness
-    setup = harness_setup(harness, url, folder, key)
+    setup = harness_setup(harness, url, folder, key, context)
     lines = env_lines(setup.env, shell)
     env_file = folder / ("env.sh" if shell == "sh" else "env.ps1")
     shown = f"~/{env_file.relative_to(Path.home()).as_posix()}"
@@ -647,6 +664,25 @@ def agent_connect(
         error_console.print(note, markup=False)
 
 
+def managed_context(client: ArenaClient, view: dict) -> int | None:
+    """Return the context window (tokens) of the agent's managed model, or ``None``.
+
+    :param client: Arena API client.
+    :param view: Response from ``GET agents/{id}``.
+    :return: Context window in tokens, or ``None`` if not a managed model or unavailable.
+    """
+    model = (view.get("deployment") or {}).get("managedModel")
+    if model is None:
+        return None
+    try:
+        offers = client.request("GET", "managed-models")
+        raw = next((o["contextTokens"] for o in offers if o["hubId"] == model), None)
+    except (ArenaError, KeyError, TypeError, AttributeError):
+        # Context window is optional; ignore lookup or payload failures during connect.
+        return None
+    return valid_context(raw)
+
+
 def connect_notes(harness: str, view: dict, key: str | None) -> list[str]:
     """What connect tells the user on stderr after its output.
 
@@ -658,19 +694,19 @@ def connect_notes(harness: str, view: dict, key: str | None) -> list[str]:
     notes = []
     if not key:
         notes.append(
-            f"No key given, so it is unchecked: set {AGENT_KEY_ENV} to an agent key "
-            "('arena agent keys create') before sourcing the env lines."
+            f"No agent key provided; key validation was skipped. Set {AGENT_KEY_ENV} "
+            "to an agent key ('arena agent keys create') before sourcing the environment lines."
         )
     variable = HARNESSES[harness].home_variable
     if variable:
         notes.append(
-            f"While {variable} is set, {harness} doesn't see your own history and settings."
+            f"While {variable} is set, {harness} does not access your existing history or settings."
         )
     if (view.get("deployment") or {}).get("servingMode") == "byoc":
         notes.append(f"Warning: {OWN_CLUSTER}")
     if shutil.which(HARNESSES[harness].command) is None:
         notes.append(
-            f"Warning: {HARNESSES[harness].command} isn't on PATH. Install it: {HARNESSES[harness].install}"
+            f"Warning: {HARNESSES[harness].command} is not on PATH. Install it: {HARNESSES[harness].install}"
         )
     return notes
 
@@ -703,8 +739,10 @@ def cluster_target(name: str, compute: list[dict]) -> dict:
         if entry["kind"] == "cluster" and entry["name"] == name:
             return {"kind": "cluster", "clusterId": entry["id"]}
     names = ", ".join(entry["name"] for entry in deploys) or "none"
-    msg = f"{name} can't take deploys. Compute that can: {names}."
-    raise ArenaConfigError(msg, cli_hint="Run 'arena compute' to see it.")
+    msg = f"{name} does not support deployments. Available deployment targets: {names}."
+    raise ArenaConfigError(
+        msg, cli_hint="Run 'arena compute' to list available compute."
+    )
 
 
 def deploy_body(
@@ -748,7 +786,7 @@ def served_model(
     :raises click.UsageError: Both or neither are given.
     """
     if (model_version is None) == (base_model is None):
-        msg = "Give --version or --base-model" + (
+        msg = "Specify --version or --base-model" + (
             "." if model_version is None else ", not both."
         )
         raise click.UsageError(msg)
@@ -760,13 +798,13 @@ def served_model(
 base_model_option = click.option(
     "--base-model",
     default=None,
-    help="Serve a catalog model instead, by Hugging Face id, e.g. Qwen/Qwen3.6-35B-A3B.",
+    help="Serve a catalog model instead, specified by Hugging Face ID (e.g., Qwen/Qwen3.6-35B-A3B).",
 )
 
 prompt_option = click.option(
     "--prompt",
     default=None,
-    help="System prompt to serve, NAME or NAME:vN; default: the live deployment's, none on a first one.",
+    help="System prompt to serve (NAME or NAME:vN). Defaults to the live deployment's prompt, or none on an initial deployment.",
 )
 
 
@@ -776,56 +814,56 @@ prompt_option = click.option(
     "--version",
     "model_version",
     default=None,
-    help="The model version to serve (its label or id); give this or --base-model.",
+    help="Model version to serve (label or ID). Specify either --version or --base-model.",
 )
 @base_model_option
 @click.option(
     "--compute",
     default=None,
-    help="hosted, or one of your organization's clusters; default: managed for a base model offered so, else hosted.",
+    help="Target compute: 'hosted' or one of your organization's clusters. Defaults to managed inference when available for the base model, otherwise hosted.",
 )
 @click.option(
     "--resource-class",
     default=None,
     help=(
-        "Optional on GPUs. Without --gpu-type or --resource-class, Arena keeps "
-        "the live class on the same compute or picks the cheapest one that fits. "
-        "Run 'arena compute show hosted' to list hosted classes."
+        "Optional for GPU deployments. Without --gpu-type or --resource-class, "
+        "Arena reuses the live deployment's class on the same compute or selects "
+        "the cheapest class that fits. Run 'arena compute show hosted' to list hosted classes."
     ),
 )
 @click.option(
     "--gpu-type",
     default=None,
-    help="Serve on this GPU type, e.g. l4, instead of a class: Arena picks the fewest GPUs of it that fit.",
+    help="GPU type to serve on (e.g., l4) instead of a resource class. Arena selects the fewest GPUs of this type that fit.",
 )
 @click.option(
     "--max-context-length",
     type=click.IntRange(min=1),
     default=None,
     help=(
-        "Optional context limit in tokens. On a first GPU deployment, Arena sizes "
-        "the engine for the base model's full context unless you set a smaller limit. "
-        "A swap can reuse the live engine."
+        "Optional context limit in tokens. On an initial GPU deployment, Arena sizes "
+        "the engine for the base model's full context unless a smaller limit is set. "
+        "Replacing a live deployment can reuse the running engine."
     ),
 )
 @click.option(
     "--eval-run",
     "eval_run_id",
     default=None,
-    help="On a swap, the eval run it comes from. Default: the version's latest finished eval.",
+    help="Eval run associated with a deployment replacement. Defaults to the version's latest finished eval.",
 )
 @click.option(
     "--scale-to-zero",
     "scale_to_zero",
     type=click.IntRange(1, 60),
     default=None,
-    help="Release the machines after this many idle minutes (1 to 60); the next call wakes the agent. Dedicated GPUs only.",
+    help="Idle timeout in minutes (1 to 60) before releasing compute; the next call wakes the agent. Dedicated GPUs only.",
 )
 @click.option(
     "--quote",
     "quote_only",
     is_flag=True,
-    help="Print what the deploy bills an hour; never starts it, also with --yes.",
+    help="Print the estimated hourly rate without starting the deployment (even with --yes).",
 )
 @yes_option
 @agent_command
@@ -845,7 +883,7 @@ def deploy(
     quote_only: bool,
     yes: bool,
 ) -> None:
-    """Serve a model version or a catalog model behind the agent's URL: its first deployment, or a swap of the live one."""
+    """Deploy a model version or catalog model behind the agent's URL as an initial deployment or replacement of the live deployment."""
     with arena(settings) as client:
         # Only a cluster's name needs the compute list, to find its id.
         listed = [] if compute in (None, HOSTED) else client.request("GET", "compute")
@@ -865,7 +903,7 @@ def deploy(
         path = agent_path(agent, "deployments")
         if quote_only:
             quote = client.request("POST", f"{path}/quote", json=body)
-            emit_done(f"This deploy bills {billed(quote)}.", **quote)
+            emit_done(f"Estimated deployment cost: {billed(quote)}.", **quote)
             return
         if not yes:
             body = confirm_deploy(
@@ -883,8 +921,8 @@ def billed(quote: dict) -> str:
     """
     price = quote["pricePerHourUsd"]
     if price is None:
-        return "no hourly price"
-    return f"{money(price)} an hour on {quote['resourceClassName']}"
+        return "no hourly charge"
+    return f"{money(price)}/hour on {quote['resourceClassName']}"
 
 
 def confirm_deploy(client: ArenaClient, path: str, body: dict, deploy: str) -> dict:
@@ -902,7 +940,7 @@ def confirm_deploy(client: ArenaClient, path: str, body: dict, deploy: str) -> d
         # An Arena server without the route names the price when the deploy is sent.
         confirm(f"{deploy}?", yes=False)
         return body
-    confirm(f"{deploy}? It bills {billed(quote)}.", yes=False)
+    confirm(f"{deploy}? Estimated cost: {billed(quote)}.", yes=False)
     price = quote["pricePerHourUsd"]
     return body if price is None else confirmed(body, price)
 
@@ -912,14 +950,14 @@ def confirm_deploy(client: ArenaClient, path: str, body: dict, deploy: str) -> d
 @agent_command
 @click.pass_obj
 def stop(settings: Settings, agent: str, yes: bool) -> None:
-    """Stop serving. The URL answers again after 'arena agent start'."""
+    """Stop serving the agent. Run 'arena agent start' to resume serving."""
     confirm(f"Stop serving agent {agent}?", yes)
     with arena(settings) as client:
         stopping = client.request(
             "POST", agent_path(agent, "deployments", "current", "stop")
         )
     emit_done(
-        f"Stopping revision {stopping['revision']}. 'arena agent start --agent {agent}' serves it again.",
+        f"Stopping revision {stopping['revision']}. Run 'arena agent start --agent {agent}' to resume serving.",
         **stopping,
     )
 
@@ -929,7 +967,7 @@ def stop(settings: Settings, agent: str, yes: bool) -> None:
 @agent_command
 @click.pass_obj
 def start(settings: Settings, agent: str, yes: bool) -> None:
-    """Serve the stopped deployment again. On GPUs, confirm the hourly price it bills."""
+    """Restart the stopped deployment. For GPU deployments, prompts to confirm the hourly rate."""
     path = agent_path(agent, "deployments", "current", "start")
     with arena(settings) as client:
         starting = post_confirming_price(client, path, {}, yes)
@@ -951,7 +989,7 @@ def deployments_group() -> None:
 def deployments_list(
     settings: Settings, agent: str, cursor: str | None, page_size: int | None
 ) -> None:
-    """List the agent's deployment revisions, newest first: what each serves, how it started and who started it."""
+    """List the agent's deployment revisions (newest first), including model, trigger, and initiator."""
     with arena(settings) as client:
         page = client.request(
             "GET",
@@ -961,17 +999,35 @@ def deployments_list(
     emit_page_rows(page, DEPLOYMENT_COLUMNS)
 
 
+def deployment_path(client: ArenaClient, agent: str, deployment: str) -> str:
+    """Resolve a deployment ID or revision number to its API route.
+
+    :param client: Arena API client.
+    :param agent: Agent ID.
+    :param deployment: Deployment ID or revision number.
+    :return: Deployment API route.
+    :raises ArenaConfigError: No deployment matches the revision number.
+    """
+    if not is_ulid(deployment) and deployment.isdecimal():
+        revision = int(deployment)
+        rows = every_row(client, agent_path(agent, "deployments"))
+        found = next((row["id"] for row in rows if row["revision"] == revision), None)
+        if found is None:
+            msg = f"Deployment revision {revision} not found."
+            raise ArenaConfigError(msg)
+        deployment = found
+    return agent_path(agent, "deployments", deployment)
+
+
 @deployments_group.command("show")
-@click.argument("deployment_id")
+@click.argument("deployment")
 @agent_command
 @click.pass_obj
-def deployments_show(settings: Settings, agent: str, deployment_id: str) -> None:
-    """Show one deployment revision and the change that started it."""
+def deployments_show(settings: Settings, agent: str, deployment: str) -> None:
+    """Show DEPLOYMENT (revision number or ID) and the change that started it."""
     with arena(settings) as client:
-        deployment = client.request(
-            "GET", agent_path(agent, "deployments", deployment_id)
-        )
-    emit_lines(deployment, lambda: deployment_lines(deployment))
+        shown = client.request("GET", deployment_path(client, agent, deployment))
+    emit_lines(shown, lambda: deployment_lines(shown))
 
 
 def scale_to_zero_setting(
@@ -987,27 +1043,30 @@ def scale_to_zero_setting(
         return None
     if value.isdigit() and 1 <= int(value) <= 60:
         return {"idleMinutes": int(value)}
-    msg = f"{value!r} is not 'off' or a number of minutes from 1 to 60."
+    msg = (
+        f"Invalid value {value!r}: expected 'off' or an integer from 1 to 60 (minutes)."
+    )
     raise click.BadParameter(msg)
 
 
 @deployments_group.command("update")
-@click.argument("deployment_id")
+@click.argument("deployment")
 @click.option(
     "--scale-to-zero",
     "scale_to_zero",
     required=True,
     callback=scale_to_zero_setting,
-    help="Idle minutes (1 to 60) before the machines are released, or 'off'.",
+    help="Idle timeout in minutes (1 to 60) before releasing compute, or 'off' to disable.",
 )
+@yes_unneeded_option
 @agent_command
 @click.pass_obj
 def deployments_update(
-    settings: Settings, agent: str, deployment_id: str, scale_to_zero: dict | None
+    settings: Settings, agent: str, deployment: str, scale_to_zero: dict | None
 ) -> None:
-    """Change a live deployment's settings without a new revision."""
+    """Update settings on live DEPLOYMENT (revision number or ID) without creating a new revision."""
     with arena(settings) as client:
-        path = agent_path(agent, "deployments", deployment_id)
+        path = deployment_path(client, agent, deployment)
         updated = client.request("PATCH", path, json={"scaleToZero": scale_to_zero})
     said = "Scale to zero is off."
     if scale_to_zero:
@@ -1021,20 +1080,20 @@ def deployments_update(
     "start",
     type=click.DateTime(DATE_FORMATS),
     default=None,
-    help="Start, UTC. Default: 24 h before --to.",
+    help="Start time (UTC). Defaults to 24 hours before --to.",
 )
 @click.option(
     "--to",
     "end",
     type=click.DateTime(DATE_FORMATS),
     default=None,
-    help="End, UTC. Default: now.",
+    help="End time (UTC). Defaults to now.",
 )
 @click.option(
     "--deployment",
     "deployment_id",
     default=None,
-    help="One deployment's id. Default: every deployment of the agent.",
+    help="Filter to a single deployment ID. Defaults to all deployments of the agent.",
 )
 @agent_command
 @click.pass_obj
@@ -1045,7 +1104,7 @@ def agent_metrics(
     end: datetime | None,
     deployment_id: str | None,
 ) -> None:
-    """Show the agent's calls, errors, time to first token and tokens over a window, and its spend today and this month."""
+    """Show agent calls, errors, time to first token, and token counts over a time window, along with daily and monthly spend."""
     params = {
         "from": start and rfc3339(start),
         "to": end and rfc3339(end),
@@ -1060,12 +1119,12 @@ def agent_metrics(
     "--window",
     type=click.Choice(["today", "7d", "30d"]),
     default=None,
-    help="How far back to look. Default: 7d.",
+    help="Time window to query. Defaults to 7d.",
 )
 @agent_command
 @click.pass_obj
 def managed_usage(settings: Settings, agent: str, window: str | None) -> None:
-    """Show the calls, tokens and usage of the agent's managed inference over a window."""
+    """Show managed inference calls, tokens, and usage for the agent over a time window."""
     with arena(settings) as client:
         path = agent_path(agent, "managed-usage")
         spent = client.request("GET", path, params={"window": window})
@@ -1077,8 +1136,8 @@ def managed_usage(settings: Settings, agent: str, window: str | None) -> None:
 @agent_command
 @click.pass_obj
 def rollback(settings: Settings, agent: str, yes: bool) -> None:
-    """Serve the previous deployment revision again, with its model and prompt."""
-    confirm(f"Roll agent {agent} back?", yes)
+    """Roll back to the previous deployment revision, restoring its model and system prompt."""
+    confirm(f"Roll back agent {agent}?", yes)
     with arena(settings) as client:
         emit_deployment(
             agent, post_confirming_price(client, agent_path(agent, "rollback"), {}, yes)
@@ -1095,7 +1154,7 @@ def traces_group() -> None:
 @click.option(
     "--follow",
     is_flag=True,
-    help="Then list the newest page again each time the agent's traces change, until Ctrl-C.",
+    help="Refresh the newest page whenever the agent's traces change, until Ctrl-C.",
 )
 @agent_command
 @click.pass_obj
@@ -1106,7 +1165,7 @@ def traces_list(
     page_size: int | None,
     follow: bool,
 ) -> None:
-    """List the agent's sessions, newest last turn first."""
+    """List the agent's trace sessions, ordered by most recent turn first."""
     path = agent_path(agent, "traces")
     with arena(settings) as client:
         page = client.request(
@@ -1123,7 +1182,7 @@ def traces_list(
                     )
         except KeyboardInterrupt:
             return
-        msg = "The trace stream closed; run it again."
+        msg = "The trace stream closed. Run the command again to reconnect."
         raise ArenaAPIError(msg)
 
 
@@ -1132,7 +1191,7 @@ def traces_list(
 @agent_command
 @click.pass_obj
 def traces_show(settings: Settings, agent: str, session: str) -> None:
-    """Show one session's turns."""
+    """Show the turns for SESSION."""
     with arena(settings) as client:
         trace = client.request("GET", agent_path(agent, "traces", session))
     if json_output_enabled():
@@ -1149,7 +1208,7 @@ def emit_traces(page: dict) -> None:
     offline = page.get("unreadableCluster")
     if offline and not json_output_enabled():
         print_text(
-            f"Cluster {offline['name']} is offline, so the traces it stores can't be read now.",
+            f"Cluster {offline['name']} is offline; its stored traces cannot be read.",
             err=True,
         )
         return
@@ -1166,7 +1225,7 @@ def model_versions_group() -> None:
     "--all",
     "every_kind",
     is_flag=True,
-    help="Every kind of version, not only the registry's.",
+    help="Include all model versions, not only those in the registry.",
 )
 @page_options
 @agent_command
@@ -1178,7 +1237,7 @@ def model_versions_list(
     cursor: str | None,
     page_size: int | None,
 ) -> None:
-    """List the agent's model versions: the registry's, or with --all every one."""
+    """List the agent's registered model versions, or all versions with --all."""
     params = {
         "include": "all" if every_kind else None,
         "cursor": cursor,
@@ -1194,7 +1253,7 @@ def model_versions_list(
     "--checkpoint",
     "checkpoint_id",
     required=True,
-    help="The checkpoint to add (its id, from 'runs checkpoints').",
+    help="Checkpoint ID to add (from 'arena agent runs checkpoints').",
 )
 @agent_command
 @click.pass_obj
@@ -1211,7 +1270,7 @@ def model_versions_add(settings: Settings, agent: str, checkpoint_id: str) -> No
 @agent_command
 @click.pass_obj
 def model_versions_show(settings: Settings, agent: str, model_version: str) -> None:
-    """Show MODEL_VERSION (a label or id), in or out of the registry."""
+    """Show MODEL_VERSION (label or ID), whether in the registry or not."""
     with arena(settings) as client:
         version = model_version_id(client, agent, model_version)
         shown = client.request("GET", agent_path(agent, "model-versions", version))
@@ -1231,9 +1290,9 @@ def model_versions_label(
     label: str | None,
     clear: bool,
 ) -> None:
-    """Give MODEL_VERSION (a label or id) the label LABEL, which manifests can name, or remove its label with --clear."""
+    """Assign LABEL (usable in manifests) to MODEL_VERSION (label or ID), or remove its label with --clear."""
     if clear == (label is not None):
-        msg = "Give either LABEL or --clear."
+        msg = "Specify either LABEL or --clear."
         raise click.UsageError(msg)
     with arena(settings) as client:
         version = model_version_id(client, agent, model_version)
@@ -1241,7 +1300,7 @@ def model_versions_label(
         labelled = client.request("PATCH", path, json={"label": label})
     said = f"Labelled {labelled['id']} as {label}."
     if clear:
-        said = f"Removed the label of {labelled['id']}."
+        said = f"Removed label from {labelled['id']}."
     emit_change(labelled, said)
 
 
@@ -1253,7 +1312,7 @@ def model_versions_label(
 def model_versions_remove(
     settings: Settings, agent: str, model_version: str, yes: bool
 ) -> None:
-    """Take MODEL_VERSION (a label or id) out of the registry; 'list --all' still shows it."""
+    """Remove MODEL_VERSION (label or ID) from the registry. It remains visible with 'list --all'."""
     with arena(settings) as client:
         version = model_version_id(client, agent, model_version)
         confirm(f"Remove model version {model_version} from the registry?", yes)
@@ -1267,7 +1326,7 @@ def model_versions_remove(
 @click.option(
     "--suite",
     default=None,
-    help="Take each version's latest eval from this eval suite, by name without :vN.",
+    help="Use each version's latest eval from this suite (name only, without :vN).",
 )
 @agent_command
 @click.pass_obj
@@ -1277,7 +1336,7 @@ def model_versions_compare(
     model_versions: tuple[str, ...],
     suite: str | None,
 ) -> None:
-    """Compare up to three MODEL_VERSIONS (labels or ids): latest eval, feature check and serving history."""
+    """Compare up to three MODEL_VERSIONS (labels or IDs): latest eval, feature check, and serving history."""
     with arena(settings) as client:
         ids = [model_version_id(client, agent, version) for version in model_versions]
         path = agent_path(agent, "model-versions", "compare")

@@ -128,8 +128,8 @@ def arena() -> Iterator[FakeArena]:
 
 def test_eval_says_what_it_started_and_how_to_follow_it(arena: FakeArena) -> None:
     assert printed(arena, "agent", *EVAL, "--yes", *ON_AGENT) == [
-        f"Started eval run {SUITE_RUN} (about $3.31).",
-        f"Follow it: arena agent eval-runs show {SUITE_RUN} --agent {AGENT}",
+        f"Started eval run {SUITE_RUN} (~$3.31).",
+        f"Check status: arena agent eval-runs show {SUITE_RUN} --agent {AGENT}",
     ]
 
 
@@ -139,7 +139,7 @@ def test_eval_follows_the_run_without_an_agent_nobody_passed(arena: FakeArena) -
     assert result.exit_code == 0, result.output
     assert (
         result.stdout.splitlines()[-1]
-        == f"Follow it: arena agent eval-runs show {SUITE_RUN}"
+        == f"Check status: arena agent eval-runs show {SUITE_RUN}"
     )
 
 
@@ -240,7 +240,7 @@ def test_eval_quote_says_why_an_eval_is_skipped_and_gives_it_no_estimate(
             "$0.00",
             "reuses an earlier run",
         ),
-        ({"estimateUsd": None}, "", "no price yet"),
+        ({"estimateUsd": None}, "", "not yet priced"),
         (
             {"window": {"from": "2026-12-01T09:00:00Z", "to": "2026-12-08T00:00:00Z"}},
             "$1.92",
@@ -258,7 +258,7 @@ def test_eval_quote_says_why_an_eval_is_skipped_and_gives_it_no_estimate(
             },
             "",
             (
-                "scores the compared version, reuses an earlier run, no price yet, "
+                "scores the compared version, reuses an earlier run, not yet priced, "
                 "2026-12-01 09:00 to 2026-12-08 00:00"
             ),
         ),

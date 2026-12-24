@@ -31,10 +31,7 @@ def must_confirm(yes: bool, interactive: bool, question: str) -> bool:
         return False
     if interactive:
         return True
-    msg = (
-        f"{question}\nThere is no terminal to ask on: check with whoever asked "
-        "for this, then rerun with --yes."
-    )
+    msg = f"No interactive terminal. Rerun with --yes to confirm:\n{question}"
     raise ArenaConfigError(msg)
 
 
@@ -70,13 +67,13 @@ def pick_target(
         return flag
     choices = target_choices(compute, workload)
     if not choices:
-        msg = f"No compute of yours can run {workload} work."
+        msg = f"No available compute target supports {workload} workloads."
         raise ArenaConfigError(msg)
     if choices == [HOSTED]:
         return HOSTED
     if interactive:
         return None
-    msg = f"Pass --compute, one of: {', '.join(choices)}."
+    msg = f"Specify --compute with one of: {', '.join(choices)}."
     raise ArenaConfigError(msg)
 
 
@@ -135,7 +132,7 @@ def trace_window(start: datetime | None, end: datetime | None) -> TraceWindow | 
     if start is None and end is None:
         return None
     if start is None or end is None:
-        msg = "Give both ends of the time range, or neither."
+        msg = "Specify both the start and end of the time range, or neither."
         raise click.UsageError(msg)
     return {"from": rfc3339(start), "to": rfc3339(end)}
 
@@ -151,7 +148,7 @@ def dataset_in_range(
     :raises click.UsageError: The manifest names no dataset.
     """
     if dataset is None:
-        msg = "--from and --to need a dataset."
+        msg = "--from and --to require a dataset."
         raise click.UsageError(msg)
     named = {"name": dataset} if isinstance(dataset, str) else dataset
     kept = {key: value for key, value in named.items() if key != "last"}
@@ -203,13 +200,13 @@ def find_row(
     if not named and alias_key is not None:
         named = [row for row in rows if row.get(alias_key) == ref]
     if not named:
-        msg = f"No {noun} is named or numbered {ref!r}."
+        msg = f"No {noun} found with ID or name {ref!r}."
         if list_command is not None:
-            msg += f" '{list_command}' lists them."
+            msg += f" Run '{list_command}' to list them."
         raise ArenaConfigError(msg)
     if len(named) > 1:
         ids = ", ".join(row["id"] for row in named)
-        msg = f"Several {noun}s are named {ref!r}; use an id: {ids}."
+        msg = f"Multiple {noun}s match {ref!r}; specify an ID: {ids}."
         raise ArenaConfigError(msg)
     return named[0]
 
@@ -237,7 +234,7 @@ def parse_pii_entity_types(values: tuple[str, ...]) -> list[str]:
     """
     parsed = [item.strip() for raw in values for item in raw.split(",") if item.strip()]
     if not parsed:
-        msg = "Give at least one entity type to --pii-entity-type, or use --all-pii-entity-types."
+        msg = "Specify at least one entity type with --pii-entity-type, or pass --all-pii-entity-types."
         raise click.UsageError(msg)
     return parsed
 
@@ -252,7 +249,7 @@ def _add_clearable(
 ) -> None:
     """Set ``body[field]`` from a value option paired with a clearing flag."""
     if value is not None and clear:
-        msg = f"Give {flag} or {clear_flag}, not both."
+        msg = f"Pass {flag} or {clear_flag}, not both."
         raise click.UsageError(msg)
     if value is not None or clear:
         body[field] = value
@@ -316,7 +313,7 @@ def settings_patch(
         "--default-session-idle",
     )
     if pii_entity_types and all_pii_entity_types:
-        msg = "Give --pii-entity-type or --all-pii-entity-types, not both."
+        msg = "Pass --pii-entity-type or --all-pii-entity-types, not both."
         raise click.UsageError(msg)
     if all_pii_entity_types:
         body["piiEntityTypes"] = None
@@ -371,13 +368,13 @@ def manifest_settings(manifest: dict[str, Any], command: str) -> dict[str, Any]:
     body: dict[str, Any] = {}
     for key, value in manifest.items():
         if key in ("name", "slug"):
-            msg = f"{key} can't be changed by {command}; use 'arena agent rename'."
+            msg = f"{key} cannot be changed by {command}; use 'arena agent rename'."
             raise click.UsageError(msg)
         if key == "model":
-            msg = f"model can't be changed by {command}; the model, prompt and harness change only through deploy or rollback."
+            msg = f"model cannot be changed by {command}; change model, prompt, and harness via deploy or rollback."
             raise click.UsageError(msg)
         if key not in {block for block, _ in MANIFEST_SETTINGS}:
-            msg = f"{key} can't be changed by {command}; it sets {MANIFEST_SETTING_NAMES}."
+            msg = f"{key} cannot be changed by {command}; supported fields: {MANIFEST_SETTING_NAMES}."
             raise click.UsageError(msg)
         if not isinstance(value, dict):
             msg = f"{key} must be a mapping of fields."
@@ -385,21 +382,21 @@ def manifest_settings(manifest: dict[str, Any], command: str) -> dict[str, Any]:
         for field, field_value in value.items():
             route_field = MANIFEST_SETTINGS.get((key, field))
             if route_field is None:
-                msg = f"{key}.{field} can't be set by {command}; it sets {MANIFEST_SETTING_NAMES}."
+                msg = f"{key}.{field} cannot be set by {command}; supported fields: {MANIFEST_SETTING_NAMES}."
                 raise click.UsageError(msg)
             body[route_field] = field_value
     if not body:
-        msg = f"The file sets none of {MANIFEST_SETTING_NAMES}."
+        msg = f"Manifest does not set any supported fields ({MANIFEST_SETTING_NAMES})."
         raise click.UsageError(msg)
     return body
 
 
 # Where to set each model field create refuses.
 MODEL_FIELDS_SET_ELSEWHERE = {
-    "context_length": "set it on a GPU deployment with 'arena agent deploy --max-context-length', or per run with a training manifest's context_length",
-    "prompt": "save it with 'arena agent prompts create' and name it in a training manifest's prompt",
-    "harness": "name the harness per run: arena agent train --harness NAME",
-    "harness_config": "name the harness config per run: arena agent train --harness-config NAME[:vN]",
+    "context_length": "set on a GPU deployment with 'arena agent deploy --max-context-length', or per training run via context_length in the training manifest",
+    "prompt": "save with 'arena agent prompts create' and reference it in the training manifest's prompt field",
+    "harness": "specify per training run with 'arena agent train --harness NAME'",
+    "harness_config": "specify per training run with 'arena agent train --harness-config NAME[:vN]'",
 }
 
 
@@ -421,7 +418,7 @@ def serving_fields(serving: object, checkpoint: bool) -> dict[str, Any]:
     gpu_fields = {"mode", "resource_class", "gpu_type"}
     unknown = sorted(set(serving) - gpu_fields - {"compute", "cluster_llm"})
     if unknown:
-        msg = f"serving.{unknown[0]} can't be set by create; serving takes compute, mode, resource_class, gpu_type and cluster_llm."
+        msg = f"serving.{unknown[0]} cannot be set by create; serving accepts compute, mode, resource_class, gpu_type, and cluster_llm."
         raise click.UsageError(msg)
     on_hosted = serving.get("compute") in (None, HOSTED)
     cluster_llm = serving.get("cluster_llm", False)
@@ -430,19 +427,19 @@ def serving_fields(serving: object, checkpoint: bool) -> dict[str, Any]:
         raise click.UsageError(msg)
     if cluster_llm:
         if on_hosted or gpu_fields & set(serving):
-            msg = "serving.cluster_llm needs compute, the name of one of your clusters, and takes no mode, resource_class or gpu_type."
+            msg = "serving.cluster_llm requires compute (set to one of your cluster names) and cannot be combined with mode, resource_class, or gpu_type."
             raise click.UsageError(msg)
         return {"deploymentType": "byoc", "clusterLlm": True}
     mode = serving.get("mode")
     if mode == "managed":
         if not on_hosted or "resource_class" in serving or "gpu_type" in serving:
-            msg = "serving mode managed runs on hosted and takes no resource_class or gpu_type."
+            msg = "serving mode managed runs on hosted and cannot be combined with resource_class or gpu_type."
             raise click.UsageError(msg)
         return {"deploymentType": "managed"}
     if mode is None and not on_hosted:
         mode = "dedicated"
     if mode != "dedicated":
-        msg = "serving.mode is managed or dedicated on hosted, and dedicated or left out on a cluster."
+        msg = "serving.mode must be managed or dedicated on hosted, and dedicated or omitted on a cluster."
         raise click.UsageError(msg)
     return given(
         deploymentType="dedicated" if on_hosted else "byoc",
@@ -470,8 +467,8 @@ def manifest_create(
     for field in model:
         if field == "base":
             continue
-        where = MODEL_FIELDS_SET_ELSEWHERE.get(field, "no route takes it")
-        msg = f"model.{field} can't be set by create; {where}."
+        where = MODEL_FIELDS_SET_ELSEWHERE.get(field, "this field is not supported")
+        msg = f"model.{field} cannot be set by create; {where}."
         raise click.UsageError(msg)
     serving_block = rest.pop("serving", None)
     models = [
@@ -484,7 +481,7 @@ def manifest_create(
         if value is not None
     ]
     if len(models) > 1:
-        msg = f"Give only one of {', '.join(models)}."
+        msg = f"Specify only one of: {', '.join(models)}."
         raise click.UsageError(msg)
     # No model and no serving block: no deploymentType, so Arena serves its default model managed or says why not.
     serving = (
@@ -494,7 +491,7 @@ def manifest_create(
     )
     unknown = sorted(set(rest) - {"name", "slug", "description", "managedModel"})
     if unknown:
-        msg = f"{', '.join(unknown)} can't be set by create."
+        msg = f"{', '.join(unknown)} cannot be set by create."
         raise click.UsageError(msg)
     body = given(
         name=rest.get("name"),
@@ -528,6 +525,6 @@ def name_description_patch(name: str | None, description: str | None) -> dict[st
     """
     body = given(name=name, description=description)
     if not body:
-        msg = "Give --name or --description."
+        msg = "Pass --name or --description."
         raise click.UsageError(msg)
     return body

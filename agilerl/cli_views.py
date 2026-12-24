@@ -47,7 +47,7 @@ def credits_lines(billing: dict) -> Lines:
     mode = billing["billingMode"]
     unused = {
         "payg": "",
-        "invoice": " (not used: this organization is invoiced)",
+        "invoice": " (not used: organization is invoiced)",
     }.get(mode, f" (not used: billed through {BILLING[mode]})")
     name, email = billing["billedToName"], billing["billedToEmail"]
     billed_to = " ".join(filter(None, (name, f"<{email}>" if email else None)))
@@ -59,7 +59,7 @@ def credits_lines(billing: dict) -> Lines:
         auto = f"off ({reason})" if reason else "off"
     return [
         ("Balance", money(billing["balanceUsd"]) + unused),
-        ("Billing", BILLING[mode] + (f", to {billed_to}" if billed_to else "")),
+        ("Billing", BILLING[mode] + (f" (billed to {billed_to})" if billed_to else "")),
         ("Auto top-up", auto),
         ("State", credit_state(billing)),
     ]
@@ -73,7 +73,7 @@ def credit_state(billing: dict) -> str:
     """
     if billing["creditState"] == "grace":
         since = moment(billing["outOfCreditSince"])
-        return f"out of credit since {since}, serving stops 24 hours later"
+        return f"out of credit since {since}; serving stops 24 hours later"
     if billing["neverFundedReason"] == "email_not_verified":
         return "no credit yet: verify your email"
     return {
@@ -100,7 +100,7 @@ def usage_rows(
     last = max(first, min(end.date(), today))
     rows = [
         (
-            names.get(row["agentId"], row["agentId"]) or "Not tied to an agent",
+            names.get(row["agentId"], row["agentId"]) or "Not associated with an agent",
             money(row["amountUsd"]),
         )
         for row in usage
@@ -143,7 +143,7 @@ def fit_note(row: dict) -> str:
     """
     if row["reason"]:
         return row["reason"]
-    marks = {"cheapest": "cheapest", "smallest": "smallest of its GPU type"}
+    marks = {"cheapest": "cheapest", "smallest": "smallest for its GPU type"}
     return ", ".join(text for key, text in marks.items() if row.get(key))
 
 
@@ -295,7 +295,7 @@ def cluster_lines(cluster: dict, checks: list[dict]) -> Lines:
     :param checks: Its latest health checks.
     :return: The lines.
     """
-    holds = " (holds your organization's data)" if cluster["orgStorage"] else ""
+    holds = " (stores your organization's data)" if cluster["orgStorage"] else ""
     operator = cluster["operator"]
     version, target = operator["version"], operator["targetVersion"]
     update = f" (update to {target} available)" if target not in (None, version) else ""

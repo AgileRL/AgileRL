@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 
+from agilerl.cli_run_views import with_reason
 from agilerl.formatting import count, moment, per_mtok, status, whole, yes
-from agilerl.output import Columns, Lines
+from agilerl.output import Columns, Lines, cell
 
 
 def dataset_status(dataset: dict) -> str:
@@ -17,20 +19,51 @@ def dataset_status(dataset: dict) -> str:
     :param dataset: Arena's ``DatasetView``.
     :return: Such as ``Validating: Replacing personal data with tags: 1,015 of 15,806 rows``.
     """
-    phase = status(dataset["phase"])
-    if dataset["phase"] not in ("Importing", "Validating"):
-        return phase
+    unfinished = dataset["phase"] in ("Importing", "Validating")
+    return with_reason(dataset["phase"], ready_message(dataset) if unfinished else None)
+
+
+def ready_message(dataset: dict) -> str | None:
+    """Return the ``Ready`` condition message for a dataset, or ``None``.
+
+    :param dataset: Arena ``DatasetView``.
+    :return: Condition message, or ``None`` if absent.
+    """
     ready = (c["message"] for c in dataset["conditions"] if c["type"] == "Ready")
-    progress = next(ready, None)
-    return f"{phase}: {progress}" if progress else phase
+    return next(ready, None)
 
 
-DATASET_COLUMNS: Columns = {
-    "Name": lambda dataset: dataset["name"],
-    "Kind": lambda dataset: dataset["kind"],
-    "Status": dataset_status,
-    "Rows": lambda dataset: count(dataset["rowCount"]),
-}
+def listed_status(dataset: dict) -> str:
+    """Format a dataset's status for list output, including failure reason when failed.
+
+    :param dataset: Arena ``DatasetView``.
+    :return: Status string, e.g. ``Failed: Row 3 has no prompt.``
+    """
+    if dataset["phase"] != "Failed":
+        return dataset_status(dataset)
+    return with_reason("Failed", ready_message(dataset))
+
+
+def dataset_columns(names: dict[str, str]) -> Columns:
+    """Build column definitions for ``arena agent datasets list``.
+
+    :param names: Map of agent ID to name for shared datasets.
+    :return: Column definitions.
+    """
+
+    def shared(dataset: dict) -> str:
+        owner = dataset["ownerAgentId"]
+        if owner != dataset["agentId"]:
+            return f"from {names.get(owner, owner)}"
+        return f"with {shared_with(dataset, names)}" if dataset["sharedWith"] else ""
+
+    return {
+        "Name": lambda dataset: dataset["name"],
+        "Kind": lambda dataset: dataset["kind"],
+        "Status": listed_status,
+        "Rows": lambda dataset: count(dataset["rowCount"]),
+        "Shared": shared,
+    }
 
 
 def dataset_lines(dataset: dict, skipped_command: str) -> Lines:
@@ -160,12 +193,12 @@ def owner(environment: dict) -> str:
 
 
 def agents_acting(environment: dict) -> str:
-    """Whether several agents act in an environment.
+    """Whether multiple agents act in an environment.
 
     :param environment: Arena's ``EnvironmentView``.
-    :return: ``several``, or empty.
+    :return: ``multiple``, or empty.
     """
-    return "several" if environment["multiAgent"] else ""
+    return "multiple" if environment["multiAgent"] else ""
 
 
 def environment_columns(environments: Iterable[dict]) -> Columns:
@@ -381,3 +414,72 @@ JUDGE_COLUMNS: Columns = {
     "$/M in": lambda judge: per_mtok(judge["input_usd_per_mtok"]),
     "$/M out": lambda judge: per_mtok(judge["output_usd_per_mtok"]),
 }
+
+
+def column_roles(dataset: dict) -> dict[str, str | None]:
+    """Map dataset column names to roles, ordered with input and target roles first.
+
+    :param dataset: Arena ``DatasetView``.
+    :return: Column roles by name; empty until column stats are available.
+    """
+    stats = (dataset["columnStats"] or {}).get("columns", [])
+    roles = (
+        "question",
+        "prompt",
+        "messages",
+        "tools",
+        "chosen",
+        "rejected",
+        "target",
+        "answer",
+    )
+    order = {role: place for place, role in enumerate(roles)}
+    stats = sorted(stats, key=lambda column: order.get(column["role"], len(order)))
+    return {column["name"]: column["role"] for column in stats}
+
+
+def first_user_text(row: dict) -> str:
+    """Return the first user message or first non-key text value, truncated to 80 chars."""
+    # Trace row identifier columns excluded from text previews.
+    row_key_columns = ("split_key", "session_id")
+    messages = row.get("messages")
+    if isinstance(messages, str):
+        messages = json.loads(messages)
+    for message in messages or []:
+        if message.get("role") == "user" and isinstance(message.get("content"), str):
+            return message["content"][:80]
+    return next(
+        (
+            value[:80]
+            for column, value in row.items()
+            if isinstance(value, str) and column not in row_key_columns
+        ),
+        "",
+    )
+
+
+def stored_row_columns(roles: dict[str, str | None]) -> Columns:
+    """Build column definitions for ``arena agent datasets rows`` without display columns.
+
+    :param roles: Column role mapping from :func:`column_roles`.
+    :return: Column definitions for each item in a ``rows`` response.
+    """
+    answer = next(
+        (c for c, role in roles.items() if role in ("target", "answer")), None
+    )
+
+    def without_answer(row: dict) -> dict:
+        # Order columns by role and exclude the answer so it never appears as First message.
+        names = [name for name in [*roles, *row] if name != answer]
+        return {name: row[name] for name in names if name in row}
+
+    columns: Columns = {
+        "Key": lambda found: found["rowKey"],
+        "Side": lambda found: status(found["side"]),
+        "Pinned": lambda found: yes(found["pinned"]),
+        "State": lambda found: status(found.get("state")),
+        "First message": lambda found: first_user_text(without_answer(found["row"])),
+    }
+    if answer is not None:
+        columns["Answer"] = lambda found: cell(found["row"].get(answer))[:80]
+    return columns

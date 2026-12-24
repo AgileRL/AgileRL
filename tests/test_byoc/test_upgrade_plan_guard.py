@@ -263,10 +263,12 @@ def test_an_upgrade_that_deletes_stops_before_applying_and_keeps_the_pinned_modu
     assert runner.steps == [f"import {GATEWAY}", *checked, f"state rm {GATEWAY}"]
     assert runner.state == {CLUSTER}, "state matches the pinned release again"
     message = raised.value.message
-    assert "from 1.2.0 to 1.4.0 deletes or replaces these resources" in message
+    assert (
+        "from 1.2.0 to 1.4.0 would delete or replace the following resources" in message
+    )
     assert f"  {REPLACE['address']} (replaced)\n" in message
     assert f"  {DELETE['address']} (deleted)\n" in message
-    assert "run again with --module-version 1.4.0." in message
+    assert "rerun with --module-version 1.4.0 to apply it." in message
     assert_pinned_module_back(tmp_path / "terraform")
 
 
@@ -295,7 +297,7 @@ def test_an_upgrade_that_fails_before_its_check_keeps_the_pinned_module(
         (
             click.ClickException("terraform state rm failed."),
             click.ClickException,
-            "deletes or replaces",
+            "would delete or replace",
             "terraform state rm failed.",
         ),
         (KeyboardInterrupt(), KeyboardInterrupt, None, "interrupted"),
@@ -317,8 +319,8 @@ def test_a_state_rm_that_does_not_finish_names_what_to_forget(
         provision(monkeypatch, tmp_path, runner, stop_on_delete=True)
 
     said = " ".join(capsys.readouterr().err.split())
-    assert f"imported ({reason})." in said
-    assert f"for any of these it lists: {GATEWAY}." in said
+    assert f"from Terraform state ({reason})." in said
+    assert f"for any of the following addresses present in state: {GATEWAY}." in said
     assert "terraform force-unlock <lock id>" in said
     assert_pinned_module_back(tmp_path / "terraform")
 
@@ -496,7 +498,7 @@ def test_the_last_plan_is_held_to_the_same_deletions(
 
 
 # Terraform shows the same change for a new size, which replaces no node.
-NODES_MAY_GO = ["may be replaced one at a time", "ead the plan"]
+NODES_MAY_GO = ["may be replaced one at a time", "Review the plan"]
 
 
 def assert_names_the_way_past(result: Result, changes: list[str]) -> None:
@@ -615,7 +617,7 @@ def test_without_a_pin_the_guard_names_no_release_the_cluster_keeps(
 
     assert_names_the_way_past(result, [f"{EDGE_NODES} (deleted)"])
     output = " ".join(result.output.split())
-    assert "keeps module" not in output
+    assert "remains pinned to module" not in output
     assert "None" not in output
     pin = world.pin()
     assert pin is not None

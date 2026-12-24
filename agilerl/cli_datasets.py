@@ -35,7 +35,6 @@ from agilerl.cli_common import (
     agent_path,
     arena,
     confirm,
-    emit_page,
     read_manifest,
     suggested,
     unshare,
@@ -45,13 +44,15 @@ from agilerl.cli_common import (
 from agilerl.cli_data import EXISTING_FILE
 from agilerl.cli_data_views import (
     COLUMN_STAT_COLUMNS,
-    DATASET_COLUMNS,
     DATASET_USE_COLUMNS,
     DATASET_VERSION_COLUMNS,
     TRACE_VERSION_COLUMNS,
+    column_roles,
+    dataset_columns,
     dataset_lines,
     file_heading,
     shared_with,
+    stored_row_columns,
 )
 from agilerl.client import ArenaClient, JsonValue
 from agilerl.exceptions import ArenaAPIError, ArenaConflictError
@@ -73,11 +74,11 @@ logger = logging.getLogger(__name__)
 
 DATASET_KINDS = ("traces", "sft", "preference", "reasoning")
 COLUMNS_HELP = (
-    "Column roles as JSON: Arena's role names to your column names. "
+    "JSON object mapping Arena role names to your column names (not valid for traces). "
     'sft: \'{"format": "prompt_target", "prompt": "COLUMN", "target": "COLUMN"}\' '
     'or \'{"format": "conversation", "messages": "COLUMN"}\'; '
     'preference: \'{"prompt": "COLUMN", "chosen": "COLUMN", "rejected": "COLUMN"}\'; '
-    'reasoning: \'{"question": "COLUMN", "answer": "COLUMN"}\'; not for traces.'
+    'reasoning: \'{"question": "COLUMN", "answer": "COLUMN"}\'.'
 )
 # The largest file one request takes; a larger one goes in parts.
 SINGLE_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024
@@ -98,10 +99,10 @@ COPY_TIMEOUT_SECONDS = 75.0
 # the phrase. A reason this CLI has no words for prints as a conversation with its code.
 LEFT_OUT_REASONS = {
     "no_content": ("conversation", "with no usable reply"),
-    "error_or_cancelled": ("conversation", "that ended in an error or a cancellation"),
-    "invalid": ("conversation", "that couldn't be read as a conversation"),
-    "with_images": ("conversation", "that included images"),
-    "side_call": ("side call", "your agent's harness made for itself"),
+    "error_or_cancelled": ("conversation", "that ended in an error or cancellation"),
+    "invalid": ("conversation", "that could not be parsed as a conversation"),
+    "with_images": ("conversation", "containing images"),
+    "side_call": ("side call", "generated internally by the agent harness"),
 }
 
 
@@ -117,7 +118,7 @@ def columns_option(value: str | None) -> object:
     try:
         columns = json.loads(value)
     except ValueError as exc:
-        msg = f"not JSON: {exc}"
+        msg = f"invalid JSON: {exc}"
         raise click.BadParameter(msg, param_hint="--columns") from exc
     if not isinstance(columns, dict):
         msg = "must be a JSON object"
@@ -127,7 +128,7 @@ def columns_option(value: str | None) -> object:
 
 @click.group("datasets")
 def datasets_group() -> None:
-    """The agent's datasets: its live traces dataset (traffic), uploads, Hugging Face imports and copies. DATASET is a name or an id."""
+    """Manage the agent's datasets: live traces (traffic), uploads, Hugging Face imports, and copies. DATASET accepts a name or ID."""
 
 
 @datasets_group.command("list")
@@ -137,7 +138,11 @@ def datasets_list(settings: Settings, agent: str) -> None:
     """List the agent's datasets."""
     with arena(settings) as client:
         datasets = client.request("GET", agent_path(agent, "datasets"))
-    emit_rows(datasets, datasets, DATASET_COLUMNS)
+        shared = any(
+            d["sharedWith"] or d["ownerAgentId"] != d["agentId"] for d in datasets
+        )
+        names = agent_names(client) if shared and not json_output_enabled() else {}
+    emit_rows(datasets, datasets, dataset_columns(names))
 
 
 def skipped_command(dataset: dict, agent: str | None = None) -> str:
@@ -192,14 +197,17 @@ def shown_dataset_lines(client: ArenaClient, dataset: dict) -> Lines:
 @click.argument("path", type=EXISTING_FILE)
 @click.option("--name", required=True, help="The dataset's name.")
 @click.option(
-    "--kind", type=click.Choice(DATASET_KINDS), required=True, help="What its rows are."
+    "--kind",
+    type=click.Choice(DATASET_KINDS),
+    required=True,
+    help="Dataset kind (row format).",
 )
 @click.option(
     "--columns",
     default=None,
     help=COLUMNS_HELP,
 )
-@click.option("--description", default=None, help="What the dataset holds.")
+@click.option("--description", default=None, help="Dataset description.")
 @agent_command
 @click.pass_obj
 def datasets_upload(
@@ -288,7 +296,7 @@ def upload_new_dataset(
             client.send("DELETE", dataset_path)
         except ArenaAPIError as exc:
             logger.warning(
-                "Dataset %s has no file, but couldn't be deleted: %s",
+                "Dataset %s has no file, but could not be deleted: %s",
                 dataset["id"],
                 printable(str(exc)),
             )
@@ -377,7 +385,7 @@ def ask(client: ArenaClient, method: str, path: str, **request: Any) -> dict[str
     except ValueError:
         answer = None
     if not isinstance(answer, dict):
-        msg = "Arena's answer couldn't be read."
+        msg = "Arena returned an unreadable response."
         raise ArenaAPIError(msg)
     return answer
 
@@ -438,7 +446,7 @@ def send_until_settled(
     """
     # What a repeated send can be refused with only when no earlier one stored the file.
     not_stored = (400, 404) if completion else (400, 404, 413, 422)
-    step = "upload's completion" if completion else "file upload"
+    step = "upload completion" if completion else "file upload"
     sent_before = False
     outcome.may_be_stored = True
     # Errors are raised outside `except`, so none is chained to one that could quote a signed URL.
@@ -534,22 +542,22 @@ def unresolved(
     if isinstance(failure, KeyboardInterrupt):
         how = "was interrupted"
     elif not isinstance(failure, ArenaAPIError):
-        how = f"stopped on {type(failure).__name__}"
+        how = f"failed with {type(failure).__name__}"
     elif status in (408, 504) or isinstance(failure.__cause__, httpx.TimeoutException):
         how = "timed out"
     elif status == 0:
-        how = "got no answer"
+        how = "received no response"
     else:
-        how = f"got HTTP {status}"
+        how = f"returned HTTP {status}"
     dataset_id = dataset_path.rsplit("/", 1)[-1]
     msg = (
-        f"The {step} {how}, so Arena may still store the file. "
+        f"The {step} {how}; the file may still be stored on Arena. "
         f"Dataset {dataset_id} was kept. "
-        "Check it with 'arena agent datasets show'. If it still has no file after "
+        "Check it with 'arena agent datasets show'; if it still has no file after "
         "5 minutes, delete it and upload again."
     )
     if isinstance(failure, ArenaConflictError):
-        msg = f"{msg} Arena's reason: {failure.detail}"
+        msg = f"{msg} Reason: {failure.detail}"
     return UploadUnresolvedError(msg, status, dataset_id)
 
 
@@ -681,7 +689,7 @@ def usable_url(url: str, base_url: str) -> httpx.URL:
         part.raw_host.decode("ascii").encode("idna")
         if part.scheme in ("http", "https") and part.host:
             return part
-    msg = "Arena gave a part a URL that can't be used."
+    msg = "Arena returned an invalid upload URL for a file part."
     raise PartURLUnusableError(msg)
 
 
@@ -710,7 +718,7 @@ def put_part(client: ArenaClient, delivery: str, url: str, body: bytes) -> str:
     # Azure's Put Block answers with no ETag: the block ID in the part's URL is its receipt.
     etag = response.headers.get("ETag") or part.params.get("blockid")
     if not etag:
-        msg = "The store took a part but gave no ETag."
+        msg = "Storage accepted the upload part but returned no ETag."
         raise ArenaAPIError(msg, status_code=response.status_code)
     return etag
 
@@ -735,12 +743,12 @@ def put_to_store(client: ArenaClient, url: str, body: bytes) -> httpx.Response:
     except httpx.HTTPError as exc:
         reason = type(exc).__name__
     if response is None:
-        msg = f"Could not reach the store: {reason}."
+        msg = f"Could not reach upload storage: {reason}."
         raise ArenaAPIError(msg)
     if response.is_success:
         return response
     status = response.status_code
-    msg = f"The store refused a part: HTTP {status}."
+    msg = f"Upload storage rejected a part (HTTP {status})."
     # S3 answers an expired URL 403, and Google Cloud Storage 400 with this code.
     if status == 403 or (
         status == 400 and "<Code>ExpiredToken</Code>" in response.text
@@ -753,12 +761,17 @@ def put_to_store(client: ArenaClient, url: str, body: bytes) -> httpx.Response:
 @click.argument("hf_dataset_id")
 @click.option("--name", required=True, help="The dataset's name.")
 @click.option(
-    "--kind", type=click.Choice(DATASET_KINDS), required=True, help="What its rows are."
+    "--kind",
+    type=click.Choice(DATASET_KINDS),
+    required=True,
+    help="Dataset kind (row format).",
 )
 @click.option("--config", "hf_config", default=None, help="The Hugging Face config.")
-@click.option("--split", default=None, help="One split; default: all of them.")
+@click.option(
+    "--split", default=None, help="Dataset split to import (default: all splits)."
+)
 @click.option("--columns", default=None, help=COLUMNS_HELP)
-@click.option("--description", default=None, help="What the dataset holds.")
+@click.option("--description", default=None, help="Dataset description.")
 @agent_command
 @click.pass_obj
 def datasets_import(
@@ -796,10 +809,13 @@ def datasets_import(
 @agent_command
 @click.pass_obj
 def datasets_archive(settings: Settings, agent: str, dataset: str, yes: bool) -> None:
-    """Archive DATASET."""
+    """Archive DATASET. Cannot be restored; the name cannot be reused."""
     with arena(settings) as client:
         path = dataset_path(client, agent, dataset)
-        confirm(f"Archive dataset {dataset}?", yes)
+        confirm(
+            f"Archive dataset {dataset}? Cannot be restored; the name cannot be reused.",
+            yes,
+        )
         client.request("DELETE", path)
     emit_done(f"Archived {dataset}.", archived=dataset)
 
@@ -808,7 +824,9 @@ def datasets_archive(settings: Settings, agent: str, dataset: str, yes: bool) ->
 @click.argument("dataset")
 @click.option("--name", default=None, help="The dataset's new name.")
 @click.option(
-    "--description", default=None, help="Its new description; blank clears it."
+    "--description",
+    default=None,
+    help="New description for the dataset (pass an empty string to clear).",
 )
 @agent_command
 @click.pass_obj
@@ -840,18 +858,25 @@ def datasets_update(
 def datasets_preview(
     settings: Settings, agent: str, dataset: str, limit: int | None
 ) -> None:
-    """Show ready DATASET's first rows."""
+    """Show the first rows of a ready DATASET."""
     with arena(settings) as client:
-        path = dataset_path(client, agent, dataset, "preview")
-        preview = client.request("GET", path, params={"limit": limit})
-    if preview.get("columns") and not json_output_enabled():
-        emit_display(preview["columns"], preview["rows"])
+        path = dataset_path(client, agent, dataset)
+        preview = client.request("GET", f"{path}/preview", params={"limit": limit})
+        stored = not preview.get("columns") and not json_output_enabled()
+        columns = column_roles(client.request("GET", path)) if stored else {}
+    if json_output_enabled():
+        emit_result(preview)
+        return
+    rows = preview["rows"]
+    if stored:
+        sent = dict.fromkeys(name for row in rows for name in row)
+        known = [name for name in columns if name in sent]
+        emit_result(rows, columns=list(dict.fromkeys([*known, *sent])))
     else:
-        emit_page(preview, "rows")
-    if not json_output_enabled():
-        print_text(f"From {preview['file']}.", err=True)
-        print_unsealed_error(preview)
-        print_left_out(preview)
+        emit_display(preview["columns"], rows)
+    print_text(f"From {preview['file']}.", err=True)
+    print_unsealed_error(preview)
+    print_left_out(preview)
 
 
 def print_unsealed_error(page: dict) -> None:
@@ -875,7 +900,7 @@ def print_left_out(page: dict) -> None:
         noun, rest = LEFT_OUT_REASONS.get(reason, ("conversation", f"({reason})"))
         if count != 1:
             noun += "s"
-        print_text(f"Left out: {count:,} {noun} {rest}", err=True)
+        print_text(f"Omitted: {count:,} {noun} {rest}", err=True)
 
 
 @datasets_group.command("skipped")
@@ -892,7 +917,7 @@ def print_left_out(page: dict) -> None:
 def datasets_skipped(
     settings: Settings, agent: str, dataset: str, output: Path | None
 ) -> None:
-    """Download the rows DATASET's traces import skipped, as JSONL: one row, file, reason and data per line."""
+    """Download rows skipped during DATASET's traces import as JSONL (each line contains row, file, reason, and data)."""
     with arena(settings) as client:
         path = dataset_path(client, agent, dataset, "skipped-rows")
         rows = client.send("GET", path).content
@@ -907,7 +932,12 @@ def datasets_skipped(
 @datasets_group.command("copy")
 @click.argument("dataset")
 @click.option("--to", "to_agent", required=True, help="The agent to copy it to.")
-@click.option("--as", "as_name", default=None, help="The copy's name for that agent.")
+@click.option(
+    "--as",
+    "as_name",
+    default=None,
+    help="Name for the copied dataset in the target agent.",
+)
 @window_options("--until")
 @agent_command
 @click.pass_obj
@@ -919,10 +949,11 @@ def datasets_copy(
     as_name: str | None,
     window: TraceWindow | None,
 ) -> None:
-    """Copy DATASET to another agent of your organization (TO is its id or name).
+    """Copy DATASET to another agent in your organization (--to accepts an agent name or ID).
 
-    --from and --until copy only the conversations that started in that range
-    of a traces dataset. A copy of the live traces is fixed: it doesn't grow.
+    For a traces dataset, --from and --until copy only conversations started
+    within that time range. A copy of the live traces is a static snapshot and
+    does not grow.
     """
     with arena(settings) as client:
         path = dataset_path(client, agent, dataset, "copy")
@@ -938,10 +969,11 @@ def datasets_copy(
 @agent_command
 @click.pass_obj
 def datasets_retry(settings: Settings, agent: str, dataset: str) -> None:
-    """Check or import DATASET again after it failed."""
+    """Retry checking or importing a failed DATASET."""
     with arena(settings) as client:
         retried = client.request("POST", dataset_path(client, agent, dataset, "retry"))
-    emit_changed_dataset(retried)
+    show = suggested("datasets", "show", retried["name"])
+    emit_change(retried, f"Retrying {retried['name']}.\nNext: {show}")
 
 
 @datasets_group.command("usage")
@@ -963,7 +995,7 @@ def datasets_usage(settings: Settings, agent: str, dataset: str) -> None:
 @agent_command
 @click.pass_obj
 def datasets_stats(settings: Settings, agent: str, dataset: str) -> None:
-    """Show what each column of DATASET's rows holds, counted when they were checked."""
+    """Show per-column statistics for DATASET, computed when its rows were checked."""
     with arena(settings) as client:
         stats = client.request("GET", dataset_path(client, agent, dataset))[
             "columnStats"
@@ -973,7 +1005,7 @@ def datasets_stats(settings: Settings, agent: str, dataset: str) -> None:
         return
     if stats is None:
         console.print(
-            "No column stats: its rows are not checked yet, or it is made of traces Arena saved."
+            "No column stats available: rows have not been checked yet, or this is an Arena-recorded traces dataset."
         )
         return
     emit_rows(stats, stats["columns"], COLUMN_STAT_COLUMNS)
@@ -1012,13 +1044,15 @@ def dataset_path(client: ArenaClient, agent: str, dataset: str, *parts: str) -> 
 @datasets_group.command("share")
 @click.argument("dataset")
 @click.option("--to", "to_agent", required=True, help="The agent to share it with.")
-@click.option("--as", "as_name", default=None, help="Its name for that agent.")
+@click.option(
+    "--as", "as_name", default=None, help="Name for the dataset in the target agent."
+)
 @agent_command
 @click.pass_obj
 def datasets_share(
     settings: Settings, agent: str, dataset: str, to_agent: str, as_name: str | None
 ) -> None:
-    """Share DATASET by link with another agent of your organization; nothing is copied."""
+    """Share DATASET by link with another agent in your organization without copying data."""
     with arena(settings) as client:
         path = dataset_path(client, agent, dataset, "share")
         body = {"toAgentId": agent_id(client, to_agent), "name": as_name}
@@ -1032,7 +1066,7 @@ def datasets_share(
     "--from",
     "from_agent",
     default=None,
-    help="The agent to stop sharing it with; default: this agent.",
+    help="Agent to stop sharing the dataset with (default: current agent).",
 )
 @yes_option
 @agent_command
@@ -1040,7 +1074,7 @@ def datasets_share(
 def datasets_unshare(
     settings: Settings, agent: str, dataset: str, from_agent: str | None, yes: bool
 ) -> None:
-    """Stop sharing DATASET with an agent; its owner keeps it."""
+    """Stop sharing DATASET with an agent; the owning agent retains it."""
     with arena(settings) as client:
         item_id = dataset_id(client, agent, dataset)
         unshare(client, agent, "datasets", item_id, dataset, from_agent, yes)
@@ -1145,34 +1179,12 @@ def emit_display(
     emit_result(table, columns=[*headings, *extra])
 
 
-# Columns that key a traces row: ids, not text to show.
-ROW_KEY_COLUMNS = ("split_key", "session_id")
-
-
-def first_user_text(row: dict) -> str:
-    """The row's first user message, else its first text cell, cut to a table cell."""
-    messages = row.get("messages")
-    if isinstance(messages, str):
-        messages = json.loads(messages)
-    for message in messages or []:
-        if message.get("role") == "user" and isinstance(message.get("content"), str):
-            return message["content"][:80]
-    return next(
-        (
-            cell[:80]
-            for column, cell in row.items()
-            if isinstance(cell, str) and column not in ROW_KEY_COLUMNS
-        ),
-        "",
-    )
-
-
 @datasets_group.command("versions")
 @click.argument("name")
 @agent_command
 @click.pass_obj
 def datasets_versions(settings: Settings, agent: str, name: str) -> None:
-    """List dataset NAME's versions, newest first, each with its held-out split."""
+    """List versions of dataset NAME (newest first) with each version's held-out split."""
     with arena(settings) as client:
         dataset, _ = dataset_ref(client, agent, name)
         versions = client.request(
@@ -1184,12 +1196,18 @@ def datasets_versions(settings: Settings, agent: str, name: str) -> None:
 @datasets_group.command("rows")
 @click.argument("name")
 @click.option(
-    "--limit", default=20, show_default=True, help="Rows to show, at most 100."
+    "--limit", default=20, show_default=True, help="Number of rows to show (max 100)."
 )
-@click.option("--cursor", default=None, help="Go on from where a page ended.")
-@click.option("--key", default=None, help="Only the rows of this row key.")
 @click.option(
-    "--search", default=None, help="Only rows containing this text, ignoring case."
+    "--cursor",
+    default=None,
+    help="Pagination cursor to continue from a previous page.",
+)
+@click.option("--key", default=None, help="Filter to rows matching this row key.")
+@click.option(
+    "--search",
+    default=None,
+    help="Filter to rows containing this text (case-insensitive).",
 )
 @agent_command
 @click.pass_obj
@@ -1202,26 +1220,33 @@ def datasets_rows(
     key: str | None,
     search: str | None,
 ) -> None:
-    """List the rows of NAME (or NAME:vN) with the side of the split each is on and its key.
+    """List rows of NAME (or NAME:vN) with their split assignment and row key.
 
-    A traces dataset's rows show in the columns Arena gives it, the same as
-    the web app's: Received, Conversation, Response, Model, Session, Split,
-    and Score when it has scores.
+    Traces datasets display the same columns as the web app: Received,
+    Conversation, Response, Model, Session, Split, and Score (when scored).
 
-    A row of the live traces not yet saved to a file has a state: open while
-    its conversation goes on, closed once it has ended. Training and evals
-    leave open rows out.
+    Rows in live traces not yet saved to a file include a state: open while
+    the conversation is active, or closed once it has ended. Open rows are
+    excluded from training and evals.
 
-    Pages run across all of the version's rows, and on the live traces
-    (traffic) the newest calls too; a page that is not the last prints the
-    --cursor that goes on.
+    Pagination covers all rows in the version, including recent live traces
+    (traffic). When more rows remain, the output prints a --cursor value to
+    fetch the next page.
     """
     params: dict[str, str | int] = {
         "limit": limit,
         **given(cursor=cursor, key=key, q=search),
     }
     with arena(settings) as client:
-        page = version_rows(client, agent, name, params)
+        dataset, version = dataset_ref(client, agent, name)
+        page = version_rows(
+            client, agent, dataset, {**params, **given(version=version)}
+        )
+        stored = not page.get("columns") and not json_output_enabled()
+        roles = {}
+        if stored:
+            path = agent_path(agent, "datasets", dataset)
+            roles = column_roles(client.request("GET", path))
     if json_output_enabled():
         emit_result(page)
         return
@@ -1235,29 +1260,11 @@ def datasets_rows(
             extra["State"] = [status(row.get("state")) for row in found]
         emit_display(page["columns"], [row["row"] for row in found], extra)
     else:
-        print_stored_rows(page)
+        emit_rows(page, page["rows"], stored_row_columns(roles))
     if page["nextCursor"] is not None:
         print_text(f"More rows: --cursor {page['nextCursor']}", err=True)
     print_unsealed_error(page)
     print_left_out(page)
-
-
-def print_stored_rows(page: dict) -> None:
-    """Print a page of rows as stored, for a dataset with no display columns, with each row's key and split side.
-
-    :param page: A ``rows`` reply.
-    """
-    emit_rows(
-        page,
-        page["rows"],
-        {
-            "Key": lambda found: found["rowKey"],
-            "Side": lambda found: status(found["side"]),
-            "Pinned": lambda found: yes(found["pinned"]),
-            "State": lambda found: status(found.get("state")),
-            "First message": lambda found: first_user_text(found["row"]),
-        },
-    )
 
 
 @datasets_group.command("show-row")
@@ -1266,15 +1273,15 @@ def print_stored_rows(page: dict) -> None:
 @agent_command
 @click.pass_obj
 def datasets_show_row(settings: Settings, agent: str, name: str, key: str) -> None:
-    """Show the rows keyed KEY (a session, or one row's content hash) in NAME, wherever they are.
+    """Show all rows matching KEY (a session or row content hash) anywhere in NAME.
 
-    A traces dataset's rows show in its display columns, as in the web app;
-    --json gives every turn of each conversation.
+    Traces datasets render using the web app display columns; pass --json to
+    include every turn of each conversation.
     """
     with arena(settings) as client:
         page = version_rows(client, agent, name, {"limit": 100, "key": key})
     if not page["rows"]:
-        msg = f"No row {key!r} in {name}."
+        msg = f"Row {key!r} not found in {name}."
         raise click.ClickException(msg)
     raw = json_output_enabled()
     if page.get("columns") and not raw:
@@ -1311,7 +1318,7 @@ def new_version(
     with arena(settings) as client:
         dataset, version = dataset_ref(client, agent, name)
         if version is not None:
-            msg = "Changes apply to the current version: name the dataset without :vN."
+            msg = "Changes apply only to the current version; specify the dataset without :vN."
             raise click.ClickException(msg)
         missing = []
         for key in keys:
@@ -1319,13 +1326,13 @@ def new_version(
             if page["rows"]:
                 continue
             if page.get("unsealedError"):
-                msg = f"Can't tell whether {key!r} has a row, so nothing was changed: {printable(page['unsealedError'])}"
+                msg = f"Could not verify whether row {key!r} exists; no changes were made: {printable(page['unsealedError'])}"
                 raise click.ClickException(msg)
             missing.append(key)
         if missing:
             msg = (
-                f"No row of {name} has the key {', '.join(map(repr, missing))}, so nothing "
-                f"was changed. 'arena agent datasets rows {name}' shows each row's key."
+                f"Row key(s) not found in {name}: {', '.join(map(repr, missing))}. "
+                f"No changes were made. Run 'arena agent datasets rows {name}' to list row keys."
             )
             raise click.ClickException(msg)
         created = client.request(
@@ -1351,9 +1358,11 @@ PIN_STATES = {
     "--state",
     type=click.Choice(list(PIN_STATES)),
     required=True,
-    help="exclude: out of training and evals; held-out: always held out for evals; train: always trained on; none: the side its hash gives.",
+    help="Split assignment: exclude (omit from training and evals), held-out (always hold out for evals), train (always include in training), or none (revert to hash-based assignment).",
 )
-@click.option("--reason", default=None, help="Why, kept with each row.")
+@click.option(
+    "--reason", default=None, help="Reason for pinning, stored with each row."
+)
 @agent_command
 @click.pass_obj
 def datasets_pin(
@@ -1364,7 +1373,7 @@ def datasets_pin(
     state: str,
     reason: str | None,
 ) -> None:
-    """Pin rows KEY... of NAME to one side of its split, as a new version."""
+    """Pin rows KEY... in dataset NAME to a split side, creating a new dataset version."""
     pinned = PIN_STATES[state]
     overrides = [{"rowKey": key, "state": pinned, "reason": reason} for key in keys]
     # Clearing a pin needs no row: it may be one on a key that never had any.
@@ -1377,16 +1386,20 @@ def datasets_pin(
     "--fraction",
     type=click.FloatRange(0, 1, max_open=True),
     default=None,
-    help="The fraction held out for evals, from 0 up to but not including 1 (0.2 holds out 20%, training on 80%).",
+    help="Fraction held out for evals, from 0 to less than 1 (e.g., 0.2 holds out 20% and trains on 80%).",
 )
-@click.option("--reshuffle", is_flag=True, help="Pick a new seed: rows change sides.")
+@click.option(
+    "--reshuffle",
+    is_flag=True,
+    help="Assign a new split seed so rows are redistributed across splits.",
+)
 @click.option(
     "-f",
     "--file",
     "path",
     type=EXISTING_FILE,
     default=None,
-    help="YAML: held_out_fraction, reshuffle, and overrides by row key; instead of the flags.",
+    help="YAML file specifying held_out_fraction, reshuffle, and per-key overrides (mutually exclusive with --fraction and --reshuffle).",
 )
 @agent_command
 @click.pass_obj
@@ -1398,18 +1411,18 @@ def datasets_split(
     reshuffle: bool,
     path: Path | None,
 ) -> None:
-    """Change NAME's held-out fraction, reshuffle it, or apply a file of changes, as a new version.
+    """Update NAME's held-out fraction, reshuffle the split, or apply changes from a YAML file, creating a new dataset version.
 
-    The file sets held_out_fraction, reshuffle, and overrides keyed by row
-    key (state: exclude, held_out, train or null to clear). The "Held-out
-    split" section of the "Upload a dataset" guide has an example.
+    The YAML file accepts held_out_fraction, reshuffle, and overrides mapped
+    by row key (state: exclude, held_out, train, or null to clear). See the
+    "Held-out split" section of the "Upload a dataset" guide for an example.
     """
     flags = fraction is not None or reshuffle
     if path is not None and flags:
-        msg = "Give -f or --fraction and --reshuffle, not both."
+        msg = "Pass -f/--file or --fraction/--reshuffle, not both."
         raise click.UsageError(msg)
     if path is None and not flags:
-        msg = "Give --fraction, --reshuffle or -f."
+        msg = "Specify --fraction, --reshuffle, or -f/--file."
         raise click.UsageError(msg)
     if path is not None:
         new_version(settings, agent, name, split_file_body(path))
@@ -1430,7 +1443,7 @@ def refuse_unknown(fields: dict, known: tuple[str, ...], path: Path) -> None:
     """
     unknown = [str(field) for field in fields if field not in known]
     if unknown:
-        msg = f"{path} has unknown {', '.join(unknown)}; it takes {', '.join(known)}."
+        msg = f"{path}: unknown field(s): {', '.join(unknown)}. Allowed fields: {', '.join(known)}."
         raise click.BadParameter(msg, param_hint="-f")
 
 
@@ -1449,7 +1462,7 @@ def split_file_body(path: Path) -> dict[str, object]:
         raise click.BadParameter(msg, param_hint="-f")
     for key, change in changes.items():
         if not isinstance(change, dict):
-            msg = f"{path}: overrides {str(key)!r} must be a mapping, such as {{state: exclude}}."
+            msg = f"{path}: override for {str(key)!r} must be a mapping, such as {{state: exclude}}."
             raise click.BadParameter(msg, param_hint="-f")
         refuse_unknown(change, ("state", "reason"), path)
     overrides = [

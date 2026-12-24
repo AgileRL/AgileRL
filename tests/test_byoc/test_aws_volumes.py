@@ -123,4 +123,4 @@ def test_destroy_goes_on_when_the_cluster_cannot_be_reached(
 
     release_volumes(tmp_path / "kubeconfig", unreachable)
 
-    assert "outlive" in capsys.readouterr().err
+    assert "remain after deletion" in capsys.readouterr().err

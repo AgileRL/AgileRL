@@ -328,7 +328,7 @@ def test_nebius_destroy_deletes_everything_else_past_a_project_nebius_keeps(
     output = " ".join(capsys.readouterr().out.split())
     assert f"{kept}." in output
     assert (
-        "Ask Nebius support to delete it, then run this destroy again with --delete-storage"
+        "Contact Nebius support to delete the pool, then rerun destroy with --delete-storage"
         in output
     )
 
@@ -852,8 +852,8 @@ def test_a_nebius_project_kept_by_its_default_public_pool_is_named() -> None:
     kept = delete_project(NOT_SAFE, [pool("default-public-pool-g9fja4lv")])
 
     assert kept == (
-        "Nebius project project-arena, kept by its default public IP pool "
-        "default-public-pool-g9fja4lv (pool-1)"
+        "Nebius project project-arena could not be deleted because of "
+        "default public IP pool default-public-pool-g9fja4lv (pool-1)"
     )
 
 
@@ -1139,7 +1139,9 @@ def test_destroy_never_makes_the_projects_it_cannot_find(
     nebius_state["storage_project"] = None
     runner = BootstrapRunner()
 
-    with pytest.raises(click.ClickException, match="never created, or is already"):
+    with pytest.raises(
+        click.ClickException, match="never created or has already been destroyed"
+    ):
         nebius_provider._bootstrap_nebius_projects(
             NEBIUS,
             cast("TerraformRunner", runner),
@@ -1402,7 +1404,9 @@ def test_explicit_bootstrap_declines_the_wrong_account(monkeypatch: pytest.Monke
     ):
         monkeypatch.delenv(name, raising=False)
     aws = RecordingAws()
-    with pytest.raises(click.ClickException, match="your AWS login is in account"):
+    with pytest.raises(
+        click.ClickException, match="current AWS credentials are for account"
+    ):
         bootstrap_provisioner("123456789013", "eu-west-2", run=aws)
     assert [call[:2] for call in aws.calls] == [["sts", "get-caller-identity"]]
 
@@ -1410,7 +1414,7 @@ def test_explicit_bootstrap_declines_the_wrong_account(monkeypatch: pytest.Monke
 @pytest.mark.parametrize(
     ("arn", "error"),
     [
-        (PROVISIONER_ARN, "cannot finish deleting cluster IAM roles"),
+        (PROVISIONER_ARN, "cannot delete cluster IAM roles"),
         ("", "did not return an IAM user or role ARN"),
     ],
 )
@@ -1446,7 +1450,7 @@ def test_profile_with_static_aws_credentials_is_refused(
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "static-access-key")
     aws = RecordingAws()
     with pytest.raises(
-        click.ClickException, match="Choose an AWS profile or environment"
+        click.ClickException, match="Use either an AWS profile or AWS environment"
     ):
         require_caller_account(ACCOUNT, run=aws)
     assert not aws.calls

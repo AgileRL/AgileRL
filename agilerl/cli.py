@@ -80,6 +80,7 @@ from agilerl.output import (
     handle_error,
     json_output_enabled,
     print_rows,
+    print_text,
 )
 
 ArenaError.enable_cli_mode()
@@ -110,35 +111,35 @@ ROOT_SECTIONS = (
     "as_json",
     is_flag=True,
     envvar="ARENA_JSON",
-    help="Print results as JSON, with every field: --output json.",
+    help="Print results as JSON with all fields (shorthand for --output json).",
 )
 @click.option(
     "--output",
     type=click.Choice(OUTPUTS),
     default=None,
     envvar="ARENA_OUTPUT",
-    help="How results print; default: table on a terminal, else compact (tab-separated).",
+    help="Output format (default: table on a terminal, otherwise compact tab-separated).",
 )
 @click.option(
     "--api-key",
     default=None,
-    help="CLI key to use; else ARENA_API_KEY, else the stored key.",
+    help="CLI key to use. Falls back to ARENA_API_KEY, then the stored key.",
 )
 @click.option(
     "--base-url",
     default=None,
-    help="Arena's URL; else ARENA_BASE_URL, else the stored key's.",
+    help="Arena server URL. Falls back to ARENA_BASE_URL, then the stored key's server URL.",
 )
 @click.option(
     "--keycloak-url",
     default=None,
-    help=f"The Keycloak of --base-url, for 'arena login'; else {KEYCLOAK_URL_ENV}. Known for Arena's own server.",
+    help=f"Keycloak server URL for --base-url, used by 'arena login'. Falls back to {KEYCLOAK_URL_ENV}; optional for the default Arena server.",
 )
 @click.option(
     "--timeout",
     type=click.FloatRange(min=1),
     default=None,
-    help=f"Seconds to wait to connect, and then for an answer; default: {DEFAULT_CONNECT_TIMEOUT_SECONDS} and {DEFAULT_TIMEOUT_SECONDS}.",
+    help=f"Timeout in seconds for connecting and waiting for a response (defaults: {DEFAULT_CONNECT_TIMEOUT_SECONDS}s connect, {DEFAULT_TIMEOUT_SECONDS}s response).",
 )
 @click.pass_context
 def main(
@@ -150,13 +151,13 @@ def main(
     keycloak_url: str | None,
     timeout: float | None,
 ) -> None:
-    """Arena: serve, train and evaluate agents from the command line. Alone, it shows where you are and what to run next."""
+    """Arena CLI: serve, train, and evaluate agents from the command line. Run without a subcommand to show current status and next steps."""
     json_flag, output_flag = (
         ctx.get_parameter_source(name) is ParameterSource.COMMANDLINE
         for name in ("as_json", "output")
     )
     if json_flag and output_flag and output != "json":
-        msg = f"--json and --output {output} ask for different outputs; pass one."
+        msg = f"--json and --output {output} specify conflicting output formats; pass only one."
         raise click.UsageError(msg)
     # A flag beats either environment variable, and ARENA_JSON beats ARENA_OUTPUT.
     ctx.meta[JSON_OUTPUT_META_KEY] = output == "json" or (as_json and not output_flag)
@@ -182,24 +183,26 @@ def main(
     help="Seconds to wait for the browser sign-in.",
 )
 @click.option(
-    "--label", default=None, help="The CLI key's label; default: this machine's name."
+    "--label",
+    default=None,
+    help="Label for the new CLI key (default: this machine's hostname).",
 )
 @click.option(
     "--yes",
     "-y",
     is_flag=True,
-    help="With a key already stored, make another without asking.",
+    help="Create a new CLI key without prompting if one is already stored.",
 )
 @click.pass_obj
 def login(settings: Settings, wait: int, label: str | None, yes: bool) -> None:
-    """Sign in through the browser and keep a new CLI key: at --base-url, else ARENA_BASE_URL, else Arena's server."""
+    """Sign in through the browser and store a new CLI key. Uses --base-url, then ARENA_BASE_URL, then the default Arena server."""
     existing = stored_key()
     if (
         existing
         and not yes
         and not click.confirm(
             f"A CLI key ({existing.get('label') or existing['id']}) is already stored. "
-            "Make another one? The old key stays valid; revoke it with "
+            "Create another key? The existing key remains valid; revoke it with "
             "'arena cli-keys revoke'.",
             default=True,
         )
@@ -230,7 +233,7 @@ def login(settings: Settings, wait: int, label: str | None, yes: bool) -> None:
 @main.command()
 @click.pass_obj
 def logout(settings: Settings) -> None:
-    """Revoke this machine's stored CLI key at the server that issued it, and forget it."""
+    """Revoke the stored CLI key on the server that issued it and remove it locally."""
     key = stored_key()
     if not key:
         emit_done("No CLI key is stored.", signedOut=False)
@@ -274,13 +277,13 @@ def whoami(settings: Settings) -> None:
 
 @main.group("org")
 def org_group() -> None:
-    """Your organizations. A CLI key acts in your current one."""
+    """Manage organizations. A CLI key acts in your current organization."""
 
 
 @org_group.command("list")
 @click.pass_obj
 def org_list(settings: Settings) -> None:
-    """List your organizations and mark the current one and any archived one."""
+    """List your organizations, marking the current and any archived organizations."""
     with arena(settings) as client:
         orgs = client.request("GET", "users/me/orgs")
     emit_rows(
@@ -303,7 +306,7 @@ def org_list(settings: Settings) -> None:
 @click.argument("org")
 @click.pass_obj
 def org_use(settings: Settings, org: str) -> None:
-    """Make ORG (a name, or an id from 'arena --json org list') current, here and in your browser, and clear the saved agent."""
+    """Set ORG (name or ID from 'arena --json org list') as the current organization in the CLI and browser, and clear the saved agent."""
     with arena(settings) as client:
         found = find_row(
             org, client.request("GET", "users/me/orgs"), "name", "organization"
@@ -313,7 +316,7 @@ def org_use(settings: Settings, org: str) -> None:
         )
     save_agent(None)
     emit_done(
-        f"Current organization: {found['name']}. Pick an agent with 'arena agent use'.",
+        f"Current organization: {found['name']}. Select an agent with 'arena agent use'.",
         currentOrganizationId=found["id"],
     )
 
@@ -324,21 +327,21 @@ def org_use(settings: Settings, org: str) -> None:
     "cluster_id",
     default=None,
     callback=cluster_id_of,
-    help="Keep new data in this cluster's bucket (its name or id).",
+    help="Store new data in this cluster's bucket (name or ID).",
 )
 @click.option(
     "--arena",
     "arena_storage",
     is_flag=True,
-    help="Keep new data in Arena's storage instead of a cluster's.",
+    help="Store new data in Arena storage instead of a cluster bucket.",
 )
 @click.pass_obj
 def org_storage(
     settings: Settings, cluster_id: str | None, arena_storage: bool
 ) -> None:
-    """Show where your organization's new data goes; with --cluster or --arena, change it.
+    """Show where your organization stores new data; pass --cluster or --arena to change it.
 
-    Only new datasets, runs and models go there; what is stored now stays put.
+    Applies only to new datasets, training runs, and models; existing data is not moved.
     """
     if cluster_id is not None and arena_storage:
         msg = "Pass --cluster or --arena, not both."
@@ -354,22 +357,21 @@ def org_storage(
         emit_result(storage)
         return
     cluster = storage["cluster"]
-    where = f"cluster {cluster['name']}'s bucket" if cluster else "Arena's storage"
-    # Cluster names are text, not markup: "lab [east]" prints whole.
-    console.print(f"New data goes to {where}.", markup=False)
+    where = f"cluster {cluster['name']}'s bucket" if cluster else "Arena storage"
+    # Cluster names and reasons are plain text, not markup; escape control characters too.
+    print_text(f"New data is stored in {where}.")
     if cluster and cluster.get("offCloudReason"):
-        console.print(
-            f"{cluster['offCloudReason']} If the cluster does run on that cloud, Arena can't read "
-            "its nodes: check the cluster's health. Move storage to Arena ('arena org storage --arena') "
-            "or to a cluster on that cloud ('arena org storage --cluster <cluster-id>').",
-            markup=False,
+        print_text(
+            f"{cluster['offCloudReason']} If the cluster runs on that cloud, Arena cannot read "
+            "its nodes; check the cluster's health. Move storage to Arena ('arena org storage --arena') "
+            "or to a cluster on that cloud ('arena org storage --cluster <cluster-id>')."
         )
 
 
 @main.group("compute", invoke_without_command=True)
 @click.pass_context
 def compute_group(ctx: click.Context) -> None:
-    """Where work can run: Hosted, then your organization's clusters."""
+    """Inspect available compute targets: Hosted and your organization's clusters."""
     if ctx.invoked_subcommand is None:
         ctx.invoke(compute_list)
 
@@ -377,9 +379,9 @@ def compute_group(ctx: click.Context) -> None:
 @compute_group.command("list")
 @click.pass_obj
 def compute_list(settings: Settings) -> None:
-    """List the compute: Hosted, then your organization's clusters.
+    """List available compute targets: Hosted and your organization's clusters.
 
-    ``Default for training`` marks where a training run that names no compute goes: where your organization's storage is.
+    'Default for training' marks the target used when a training run does not specify compute (matching your organization's storage location).
     """
     with arena(settings) as client:
         compute = client.request("GET", "compute")
@@ -390,7 +392,7 @@ def compute_list(settings: Settings) -> None:
 @click.argument("name")
 @click.pass_obj
 def compute_show(settings: Settings, name: str) -> None:
-    """Show the resource classes of compute NAME: hosted or a cluster."""
+    """Show resource classes for compute target NAME (hosted or a cluster)."""
     with arena(settings) as client:
         entry = find_row(name, client.request("GET", "compute"), "name", "compute")
     emit_rows(
@@ -413,15 +415,19 @@ def class_row(cls: dict) -> dict:
     "--version",
     "model_version",
     default=None,
-    help="The model version to size (its label or id); give this or --base-model.",
+    help="Model version to size (label or ID). Pass either --version or --base-model.",
 )
 @base_model_option
-@click.option("--compute", default=None, help="Only this compute; default: every one.")
+@click.option(
+    "--compute",
+    default=None,
+    help="Restrict to this compute target (default: all compute targets).",
+)
 @click.option(
     "--max-context-length",
     type=click.IntRange(min=1),
     default=None,
-    help="The context to size the model at, up to and by default its base model's context.",
+    help="Context length to size the model for (default and maximum: the base model's context length).",
 )
 @agent_option
 @click.pass_obj
@@ -433,7 +439,7 @@ def compute_serving_fit(
     compute: str | None,
     max_context_length: int | None,
 ) -> None:
-    """Show where a model serves: each class's fit, why not and price, and per GPU type the class 'arena agent deploy --gpu-type' gets."""
+    """Show serving compatibility across compute classes: fit status, incompatibility reason, hourly price, and the class selected by 'arena agent deploy --gpu-type' per GPU type."""
     # A catalog model belongs to no agent.
     agent = None if model_version is None else chosen_agent(agent_flag)
     with arena(settings) as client:
@@ -496,19 +502,19 @@ def secrets_list(settings: Settings) -> None:
 @click.option(
     "--value",
     default=None,
-    help="The secret's value; without it, read from a pipe, or asked for on the terminal and not shown.",
+    help="Secret value. If omitted, reads from stdin when piped or prompts without echoing on a terminal.",
 )
 @yes_option
 @click.pass_obj
 def secrets_set(settings: Settings, name: str, value: str | None, yes: bool) -> None:
-    """Create or replace secret NAME; replacing one asks first."""
+    """Create or replace secret NAME. Prompts for confirmation before overwriting an existing secret."""
     if value is None:
         if sys.stdin.isatty():
             value = click.prompt("Value", hide_input=True)
         else:
             value = sys.stdin.read().rstrip("\r\n")
         if not value:
-            msg = "There is no terminal to ask on; pipe the value in, or pass --value."
+            msg = "No interactive terminal; pipe the value via stdin or pass --value."
             raise click.UsageError(msg)
     with arena(settings) as client:
         # The list only words the question, which --yes skips.
@@ -516,7 +522,10 @@ def secrets_set(settings: Settings, name: str, value: str | None, yes: bool) -> 
             secret["name"] == name
             for secret in client.request("GET", "organizations/current/secrets")
         ):
-            confirm(f"Replace secret {name}? Its old value is gone for good.", yes)
+            confirm(
+                f"Replace secret {name}? The previous value will be permanently overwritten.",
+                yes,
+            )
         client.request(
             "PUT",
             f"organizations/current/secrets/{segment(name)}",
@@ -539,13 +548,13 @@ def secrets_delete(settings: Settings, name: str, yes: bool) -> None:
 
 @main.group("cli-keys")
 def cli_keys_group() -> None:
-    """Your CLI keys, on every machine you signed in from."""
+    """Manage your CLI keys across all signed-in machines."""
 
 
 @cli_keys_group.command("list")
 @click.pass_obj
 def cli_keys_list(settings: Settings) -> None:
-    """List your CLI keys (never their secrets)."""
+    """List your CLI keys (secret values are never shown)."""
     with arena(settings) as client:
         keys = client.request("GET", CLI_KEYS_PATH)
     emit_rows(
@@ -553,6 +562,8 @@ def cli_keys_list(settings: Settings) -> None:
         keys,
         {
             "Label": lambda key: key["label"] or key["id"],
+            "Last four": lambda key: key["secretLastFour"],
+            "Last used": lambda key: moment(key["lastUsedAt"]),
             "Created": lambda key: moment(key["createdAt"]),
             "Expires": lambda key: moment(key["expiresAt"]),
             "Revoked": lambda key: moment(key["revokedAt"]),
@@ -565,7 +576,7 @@ def cli_keys_list(settings: Settings) -> None:
 @yes_option
 @click.pass_obj
 def cli_keys_revoke(settings: Settings, key: str, yes: bool) -> None:
-    """Revoke CLI key KEY (its label, among live keys, or its id); a machine using it must sign in again."""
+    """Revoke CLI key KEY (active key label or key ID). Any machine using this key will need to sign in again."""
     with arena(settings) as client:
         found = live_key_id(client, CLI_KEYS_PATH, key, "CLI key")
         confirm(f"Revoke CLI key {key}?", yes)
@@ -575,7 +586,7 @@ def cli_keys_revoke(settings: Settings, key: str, yes: bool) -> None:
         forget_key()
         save_agent(None)
         error_console.print(
-            "It was this machine's key, now forgotten: run 'arena login'."
+            "Removed this machine's stored CLI key. Run 'arena login' to sign in again."
         )
 
 
@@ -594,18 +605,18 @@ def show_credits(settings: Settings) -> None:
     "start",
     type=click.DateTime(DATE_FORMATS),
     default=None,
-    help="Start, UTC; default: the first of this month.",
+    help="Start time in UTC (default: first day of the current month).",
 )
 @click.option(
     "--to",
     "end",
     type=click.DateTime(DATE_FORMATS),
     default=None,
-    help="End, UTC, not included; default: the first of next month.",
+    help="Exclusive end time in UTC (default: first day of next month).",
 )
 @click.pass_obj
 def usage(settings: Settings, start: datetime | None, end: datetime | None) -> None:
-    """Show spend by agent over a period, this month by default."""
+    """Show spend by agent over a date range (default: current month)."""
     now = datetime.now(timezone.utc)
     period = usage_period(start, end, now)
     names: dict[str, str] = {}
@@ -623,7 +634,7 @@ def usage(settings: Settings, start: datetime | None, end: datetime | None) -> N
 @click.argument("name", type=click.Choice(SCHEMA_NAMES))
 @click.pass_obj
 def schema(settings: Settings, name: str) -> None:
-    """Print the JSON Schema of the agent manifest's model block or of the training manifest."""
+    """Print the JSON Schema for the agent manifest model block or the training manifest."""
     with arena(settings) as client:
         click.echo(
             json.dumps(client.request("GET", f"schemas/{segment(name)}"), indent=2)
@@ -634,11 +645,11 @@ def schema(settings: Settings, name: str) -> None:
 @click.argument("training_type")
 @click.pass_obj
 def template(settings: Settings, training_type: str) -> None:
-    """Print a starting training manifest: TRAINING_TYPE (supervised, preference, reinforcement or distillation) set, then the fields that kind takes, commented, what you must set first."""
+    """Print a starter training manifest with TRAINING_TYPE (supervised, preference, reinforcement, or distillation) set and its applicable fields commented out, required fields first."""
     schema = served_schema(settings, "training", offline_ok=True)
     kinds = schema["properties"]["training_type"]["enum"]
     if training_type not in kinds:
-        msg = f"{training_type!r} is not a kind of training: {', '.join(kinds)}."
+        msg = f"Invalid training type {training_type!r}. Choose one of: {', '.join(kinds)}."
         raise click.BadParameter(msg, param_hint="TRAINING_TYPE")
     # Per kind: the fields of which it sets one, those it sets, those it doesn't take.
     template_fields = {
@@ -678,10 +689,10 @@ def base_models_group() -> None:
     "--use",
     type=click.Choice(tuple(USES)),
     default=None,
-    help="Only the models you can use this way: managed (per token), train, dedicated (Arena's GPUs) or byoc (your own cluster).",
+    help="Filter by supported usage: managed (per-token), train, dedicated (Arena GPUs), or byoc (your own cluster).",
 )
 def base_models_list(settings: Settings, use: str | None) -> None:
-    """List every base model, highest score first (Artificial Analysis Progress Index): what each is for, its price per million tokens and the price per hour a dedicated deploy gets."""
+    """List all base models ordered by Artificial Analysis Progress Index (highest first), showing supported uses, per-million-token pricing, and dedicated hourly pricing."""
     models = [
         model for model in read_base_models(settings) if use in (None, *model["uses"])
     ]
@@ -692,10 +703,10 @@ def base_models_list(settings: Settings, use: str | None) -> None:
 @click.argument("hub_id")
 @click.pass_obj
 def base_models_show(settings: Settings, hub_id: str) -> None:
-    """Show base model HUB_ID (e.g. Qwen/Qwen3.5-9B), what it is for, and what a dedicated deploy gets."""
+    """Show details for base model HUB_ID (e.g., Qwen/Qwen3.5-9B), including supported uses and dedicated deployment configuration."""
     model = next((m for m in read_base_models(settings) if m["hubId"] == hub_id), None)
     if model is None:
-        msg = f"No base model is named {hub_id!r}. 'arena base-models list' lists them."
+        msg = f"Base model {hub_id!r} not found. Run 'arena base-models list' to see available models."
         raise ArenaConfigError(msg)
     emit_lines(model, lambda: base_model_lines(model))
 
@@ -721,7 +732,7 @@ def harnesses_group() -> None:
 @harnesses_group.command("list")
 @click.pass_obj
 def harnesses_list(settings: Settings) -> None:
-    """List the catalog harnesses a manifest's harness field can name."""
+    """List catalog harnesses available for use in a manifest's harness field."""
     with arena(settings) as client:
         harnesses = client.request("GET", "harnesses")
     emit_rows(

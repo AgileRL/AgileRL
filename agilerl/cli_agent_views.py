@@ -22,7 +22,7 @@ ATTENTION = {
     "evalReadyToPromote": "eval ready to promote",
     "trainingDataReady": "training data ready",
     "runWaitingForGpus": "run waiting for GPUs",
-    "draftWithoutModel": "draft without a model",
+    "draftWithoutModel": "nothing deployed",
     "deployFailed": "deploy failed",
     "deployStarting": "deploy starting",
 }
@@ -98,7 +98,7 @@ def served_model(deployment: dict, version: str | None) -> str:
     where = {"dedicated": "dedicated on", "byoc": "on your cluster"}
     place = f"{where[deployment['servingMode']]} {deployment['compute']}"
     if deployment.get("servedBy") == "clusterLlm":
-        place = f"{place}'s provider account"
+        place = f"{place} (provider account)"
     return f"{version}, {place}"
 
 
@@ -112,10 +112,10 @@ def settings_lines(settings: dict) -> Lines:
     types, idle = settings["piiEntityTypes"], settings["sessionIdleMinutes"]
     redaction = "off"
     if settings["piiRedaction"]:
-        redaction = "on, every type" if types is None else f"on: {', '.join(types)}"
+        redaction = "on, all types" if types is None else f"on: {', '.join(types)}"
     return [
-        ("Rate limit", "none" if limit is None else f"{limit:,} calls a minute"),
-        ("Spend cap", "none" if cap is None else f"{money(cap)} a month"),
+        ("Rate limit", "none" if limit is None else f"{limit:,} calls per minute"),
+        ("Spend cap", "none" if cap is None else f"{money(cap)} per month"),
         ("Saves traces", "yes" if settings["recordTraces"] else "no"),
         ("PII redaction", redaction),
         ("Harness", settings["harness"]),
@@ -142,13 +142,16 @@ def tiles_lines(tiles: dict) -> Lines:
     states = ", ".join(
         f"{number} {state}"
         for state, number in agents.items()
-        if state not in ("total", "training") and number
+        if state not in ("total", "training", "queued") and number
     )
+    training = str(agents["training"])
+    if queued := agents.get("queued"):
+        training += f", {queued} queued"
     balance = tiles["credits"]
     credit = filter(None, (money(balance["balanceUsd"]), credit_state(balance)))
     return [
         ("Agents", f"{agents['total']} ({states})" if states else agents["total"]),
-        ("Training", agents["training"]),
+        ("Training", training),
         ("Calls today", calls_text(tiles["callsToday"])),
         ("Spend this month", money(tiles["spendThisMonthUsd"])),
         ("Credits", ", ".join(credit)),
@@ -163,7 +166,7 @@ def runway_text(balance: dict) -> str:
     :return: The words.
     """
     if balance["invoiced"]:
-        return "usage is invoiced, not paid from credits"
+        return "invoiced (not paid from credits)"
     if balance["runwayDays"] is None:
         return "no credit spend in the last 7 days"
     return f"{one_decimal(balance['runwayDays'])} days"

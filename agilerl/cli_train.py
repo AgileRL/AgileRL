@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import click
 
-from agilerl.choices import TraceWindow, dataset_in_range
+from agilerl.choices import HOSTED, TraceWindow, dataset_in_range
 from agilerl.cli_common import (
     F,
     ServedSchemaGroup,
@@ -89,25 +89,25 @@ quote_option = click.option(
     "--quote",
     "quote_only",
     is_flag=True,
-    help="Check the manifest, its quote and where it fits; never starts a run, also with --yes.",
+    help="Validate the manifest and show its quote and fitting compute classes without starting a run (even with --yes).",
 )
 idempotency_key_option = click.option(
     "--idempotency-key",
     default=None,
-    help="Starts at most one run for this key; default: a new key, printed when the start fails.",
+    help="Start at most one run for this key. Default: a generated key, printed if starting the run fails.",
 )
 replaces_option = click.option(
     "--replaces",
     default=None,
     metavar="RUN_ID",
-    help="Stop this run of the agent once the new one starts, e.g. one waiting for capacity on another class.",
+    help="Stop the specified run of this agent once the new run starts (e.g., a run waiting for capacity on another class).",
 )
 eval_option = click.option(
     "--eval",
     "eval_suite",
     default=None,
     metavar="SUITE[:vN]|none",
-    help="The eval suite the run's after-run eval runs, or none to skip it; default: the agent's default suite.",
+    help="Eval suite to run after training, or none to skip after-run evaluation. Default: the agent's default suite.",
 )
 
 
@@ -142,14 +142,15 @@ def train(
     yes: bool,
     **fields: Any,
 ) -> None:
-    """Start a training run from -f run.yaml and/or flags (the manifest fields Arena serves); flags override the file's fields. Shows the run's quote and asks first.
+    """Start a training run from -f run.yaml, CLI flags (matching Arena's served manifest fields), or both; flags override values from the file. Displays the quote and asks for confirmation before starting.
 
-    --from and --to train on the conversations of the live traces (traffic)
-    that started in that range (the manifest's dataset.from and dataset.to,
-    replacing the file's range). Give both or neither. For an open end or a
-    rolling window, leave the flags out and set them in the -f file: without
-    dataset.to the range runs up to the present, without dataset.from it starts
-    at the beginning, and dataset.last (7d, 12h) is a window ending now.
+    --from and --to restrict live traces (traffic) to conversations started in
+    that range, setting dataset.from and dataset.to (replacing any range in the
+    manifest file). Specify both flags or neither. For an open-ended range or
+    rolling window, omit the flags and configure the -f file: omitting
+    dataset.to runs through the present, omitting dataset.from starts at the
+    beginning, and dataset.last (e.g. 7d, 12h) defines a rolling window ending
+    now.
     """
     if eval_suite is not None:
         fields["eval"] = eval_field(eval_suite)
@@ -170,14 +171,14 @@ def emit_started(run: dict) -> None:
 
     :param run: Arena's ``CreatedTrainingRunView``.
     """
-    follow = f"Follow it: {suggested('runs', 'show', run['name'])}"
+    follow = f"Check status: {suggested('runs', 'show', run['name'])}"
     if run.get("alreadyStarted"):
-        said = f"Run {run['name']} was already started with this idempotency key; nothing new started."
+        said = f"Run {run['name']} was already started with this idempotency key; no new run was created."
         emit_change(run, f"{said}\n{follow}")
         return
     quote = run["quote"]
     on = f" on {quote['resourceClass']}" if quote else ""
-    cost = "" if run["estimateUsd"] is None else f": about {money(run['estimateUsd'])}"
+    cost = "" if run["estimateUsd"] is None else f" (~{money(run['estimateUsd'])})"
     emit_change(run, f"Started run {run['name']}{on}{cost}.\n{follow}")
 
 
@@ -193,7 +194,7 @@ def one_input(func: F) -> F:
         *args: object, dataset: str | None, environment: str | None, **kwargs: object
     ) -> object:
         if (dataset is None) == (environment is None):
-            msg = "Name one input: --dataset or --environment."
+            msg = "Specify exactly one of --dataset or --environment."
             raise click.UsageError(msg)
         return func(*args, dataset=dataset, environment=environment, **kwargs)
 
@@ -201,15 +202,15 @@ def one_input(func: F) -> F:
 
 
 @train.command("methods")
-@click.option("--dataset", default=None, help="Dataset name or id.")
-@click.option("--environment", default=None, help="Environment name, name:vN or id.")
+@click.option("--dataset", default=None, help="Dataset name or ID.")
+@click.option("--environment", default=None, help="Environment name, name:vN, or ID.")
 @one_input
 @agent_command
 @click.pass_obj
 def train_methods(
     settings: Settings, agent: str, dataset: str | None, environment: str | None
 ) -> None:
-    """List the kinds of training a dataset or environment takes, then the rest with why not."""
+    """List supported training types for a dataset or environment, followed by unsupported types and why each is unavailable."""
     params = (
         {"dataset": dataset} if dataset is not None else {"environment": environment}
     )
@@ -330,6 +331,21 @@ def dollars(amount: float | str) -> str:
     return f"~${Decimal(str(amount)):.2f}"
 
 
+def quote_line(quote: dict) -> str:
+    """Where a quoted run trains, on what, and its hourly price.
+
+    :param quote: ``POST …/training-runs/quote``'s reply.
+    :return: Such as ``Quote: hosted, l4x4 (1 x 4 x l4), $13.69/h, head node included``.
+    """
+    # BYOC quotes reflect Arena's fee only and do not include a head node.
+    head = ", head node included" if quote["compute"] == HOSTED else ""
+    gpus = f"{quote['numNodes']} x {quote['gpusPerNode']} x {quote['gpuType']}"
+    return (
+        f"Quote: {quote['compute']}, {quote['resourceClass']} ({gpus}), "
+        f"{money(quote['hourlyUsd'])}/h{head}"
+    )
+
+
 def print_quote(quote: dict) -> None:
     """Print where a run trains, on what, for how long and what it costs.
 
@@ -337,11 +353,7 @@ def print_quote(quote: dict) -> None:
     """
     # Under --json the quote goes to stderr, so it is still seen before the question.
     say = functools.partial(print_text, err=json_output_enabled())
-    gpus = f"{quote['numNodes']} x {quote['gpusPerNode']} x {quote['gpuType']}"
-    say(
-        f"Quote: {quote['compute']}, {quote['resourceClass']} ({gpus}), "
-        f"{money(quote['hourlyUsd'])}/h"
-    )
+    say(quote_line(quote))
     if quote.get("contextLength") is not None:
         say(f"  context {quote['contextLength']:,} tokens")
     if harness := quoted_harness(quote):
@@ -379,15 +391,15 @@ def print_quote(quote: dict) -> None:
     say("  Step time, hours and cost are estimates.")
     if judge is not None:
         say(
-            "  Judge tokens bill as used."
+            "  Judge tokens are billed as used."
             if no_eval
-            else "  Judge tokens bill as used, the eval's too."
+            else "  Judge tokens are billed as used, including for after-run evaluation."
         )
     print_warnings(quote)
     if quote.get("fullLengthRows"):
         say(
-            "  The estimate assumes full-length rows: the dataset's row lengths "
-            "are not measured yet."
+            "  The estimate assumes full-length rows because dataset row lengths "
+            "have not been measured yet."
         )
 
 
@@ -416,23 +428,23 @@ def print_fit(compute: list[dict]) -> None:
     )
     others = len(classes) - len(fitting)
     if fitting and others:
-        said = "class doesn't" if others == 1 else "classes don't"
+        said = "class does not" if others == 1 else "classes do not"
         print_text(f"{others} other {said} fit this run.")
 
 
 @click.group("runs")
 def runs_group() -> None:
-    """The agent's training runs. RUN is a name or an id."""
+    """The agent's training runs. RUN is a name or ID."""
 
 
 @runs_group.command("list")
 @click.option(
-    "--model", default=None, help="Only runs that train this base model (its Hub id)."
+    "--model", default=None, help="Filter to runs using this base model (Hub ID)."
 )
 @click.option(
     "--dataset",
     default=None,
-    help="Only runs that train on this dataset (its name or id).",
+    help="Filter to runs on this dataset (name or ID).",
 )
 @page_options
 @agent_command
@@ -445,7 +457,7 @@ def runs_list(
     cursor: str | None,
     page_size: int | None,
 ) -> None:
-    """List the agent's training runs: base model, progress while training, and the version each made."""
+    """List the agent's training runs: base model, training progress, and the model version each produced."""
     params = {
         "model": model,
         "dataset": dataset,
@@ -496,7 +508,7 @@ def call_run(
 @agent_command
 @click.pass_obj
 def runs_show(settings: Settings, agent: str, run: str) -> None:
-    """Show RUN: its status, what it trains on, progress, cost and refunds, the model version it made, its eval, and any warnings."""
+    """Show details for RUN: status, training input, progress, cost and refunds, produced model version, after-run eval, and warnings."""
     with arena(settings) as client:
         shown = client.request("GET", run_path(client, agent, run))
     emit_lines(shown, lambda: run_lines(shown))
@@ -525,7 +537,7 @@ class ListByDefault(click.Group):
 
 @runs_group.group("checkpoints", cls=ListByDefault)
 def checkpoints_group() -> None:
-    """A run's checkpoints: ``checkpoints RUN`` lists them."""
+    """Manage a run's checkpoints. Run 'checkpoints RUN' to list them."""
 
 
 @checkpoints_group.command("list")
@@ -533,11 +545,11 @@ def checkpoints_group() -> None:
 @agent_command
 @click.pass_obj
 def runs_checkpoints(settings: Settings, agent: str, run: str) -> None:
-    """List RUN's checkpoints, newest first, with each one's eval loss and the run's best.
+    """List checkpoints for RUN, newest first, with each checkpoint's eval loss and the run's best.
 
-    Eval loss is the loss on 256 held-out rows, the first of each GPU's share
-    (so which rows depends on the GPU count), measured as a supervised run
-    (SFT, SFT on traces, DPO) saves each checkpoint.
+    Eval loss is computed on 256 held-out rows taken from the start of each
+    GPU's partition (so the exact rows depend on the GPU count), measured when
+    a supervised run (SFT, SFT on traces, or DPO) saves each checkpoint.
     """
     with arena(settings) as client:
         shown = client.request("GET", run_path(client, agent, run))
@@ -559,7 +571,7 @@ def checkpoints_delete(
     with arena(settings) as client:
         path = run_path(client, agent, run, "checkpoints", checkpoint_id)
         confirm(
-            f"Delete checkpoint {checkpoint_id} of run {run}? Its files go for good.",
+            f"Delete checkpoint {checkpoint_id} of run {run}? Its files will be permanently deleted.",
             yes,
         )
         client.request("DELETE", path)
@@ -583,7 +595,7 @@ def runs_logs(settings: Settings, agent: str, run: str, tail: int | None) -> Non
         print_json(reply)
         return
     if reply["truncated"]:
-        print_text("Only the end of the log is shown.", err=True)
+        print_text("Log output is truncated; showing only the latest lines.", err=True)
     if reply["logs"]:
         print_text(COLOUR.sub("", reply["logs"]).removesuffix("\n"))
     else:
@@ -596,14 +608,14 @@ def runs_logs(settings: Settings, agent: str, run: str, tail: int | None) -> Non
     "--metric",
     "names",
     multiple=True,
-    help="Print this metric's value at each step instead; repeat it for more.",
+    help="Print per-step values for this metric instead of a summary. Repeat for multiple metrics.",
 )
 @agent_command
 @click.pass_obj
 def runs_metrics(
     settings: Settings, agent: str, run: str, names: tuple[str, ...]
 ) -> None:
-    """Print each of RUN's metrics: its first, last, lowest and highest value; with --metric, its value at each step."""
+    """Print summary statistics (first, last, lowest, and highest values) for each metric of RUN, or per-step values with --metric."""
     metrics = call_run(settings, "GET", agent, run, "metrics")
     if names:
         metrics = named_metrics(metrics, names, run)
@@ -628,7 +640,7 @@ def named_metrics(metrics: list[dict], names: tuple[str, ...], run: str) -> list
     for name in names:
         matches = [m for m in metrics if name in (m["series"], m["name"])]
         if not matches:
-            msg = f"{run} reports no metric {name}. '{suggested('runs', 'metrics', run)}' lists them."
+            msg = f"Run {run} has no metric '{name}'. Run '{suggested('runs', 'metrics', run)}' to list available metrics."
             raise click.UsageError(msg)
         found |= {metric["series"]: metric for metric in matches}
     return list(found.values())
@@ -640,11 +652,11 @@ def named_metrics(metrics: list[dict], names: tuple[str, ...], run: str) -> list
 @agent_command
 @click.pass_obj
 def runs_stop(settings: Settings, agent: str, run: str) -> None:
-    """Stop RUN. It saves a final checkpoint, which is evaluated. Stopping an ended run withdraws its pending resume."""
+    """Stop RUN, saving and evaluating a final checkpoint. On an ended run, cancels its pending resume."""
     stopped = call_run(settings, "POST", agent, run, "stop")
     # Arena takes the stop of an ended run only to withdraw its pending resume.
     ended = stopped["phase"] in ENDED_PHASES
-    said = "Withdrew the resume of" if ended else "Stopping"
+    said = "Canceled pending resume for" if ended else "Stopping"
     emit_change(stopped, f"{said} {stopped['name']}.")
 
 
@@ -654,10 +666,14 @@ def runs_stop(settings: Settings, agent: str, run: str) -> None:
 @agent_command
 @click.pass_obj
 def runs_archive(settings: Settings, agent: str, run: str, yes: bool) -> None:
-    """Archive RUN: it leaves the run list."""
+    """Archive RUN and its checkpoints, evals, and model versions (except those in Models or deployed). Cannot be undone."""
     with arena(settings) as client:
         path = run_path(client, agent, run, "archive")
-        confirm(f"Archive run {run}?", yes)
+        confirm(
+            f"Archive run {run}? Also archives its checkpoints, evals, and model "
+            "versions (except those in Models or deployed). Cannot be undone.",
+            yes,
+        )
         archived = client.request("POST", path)
     emit_change(archived, f"Archived {archived['name']}.")
 
@@ -680,14 +696,18 @@ def print_resume(unconfirmed: dict) -> None:
     """
     start = unconfirmed.get("fromCheckpoint")
     say = functools.partial(print_text, err=True)
-    say(f"Resuming from step {start['step']}." if start else "Restarting from scratch.")
+    say(
+        f"Resuming from step {start['step']}."
+        if start
+        else "Restarting from the beginning."
+    )
     for checkpoint in unconfirmed["deletedCheckpoints"]:
         archived = " (archived)" if checkpoint["archived"] else ""
-        say(f"Deletes the checkpoint at step {checkpoint['step']}{archived}.")
+        say(f"Will delete checkpoint at step {checkpoint['step']}{archived}.")
     say(
-        "Any unfinished checkpoint files after it are deleted too. You can't undo this."
+        "Any unfinished checkpoint files after that step will also be deleted. Cannot be undone."
     )
-    say(f"This run is estimated at {money(unconfirmed['estimateUsd'])}.")
+    say(f"Estimated run cost: {money(unconfirmed['estimateUsd'])}.")
 
 
 @runs_group.command("resume")
@@ -697,11 +717,13 @@ def print_resume(unconfirmed: dict) -> None:
     "checkpoint",
     required=True,
     help=(
-        "The checkpoint to resume from: its id, or best or last for the run's best "
-        "or last checkpoint. An earlier one is refused once a later one is a model "
-        "version, which Arena makes of every run's best and last. To go back to it, "
-        "start a new run instead: keep it in Models from the run's Checkpoints tab, "
-        "then pass its model version to `arena agent train --start-model`."
+        "Checkpoint to resume from: a checkpoint ID, best (the run's best "
+        "checkpoint), or last (its last checkpoint). Resuming from an earlier "
+        "checkpoint is rejected once a later checkpoint is a model version (Arena "
+        "creates model versions for every run's best and last checkpoints). To train "
+        "from an earlier checkpoint, start a new run instead: keep it in Models from "
+        "the run's Checkpoints tab, then pass its model version to "
+        "`arena agent train --start-model`."
     ),
 )
 @yes_option
@@ -714,7 +736,7 @@ def runs_resume(
     checkpoint: str,
     yes: bool,
 ) -> None:
-    """Run failed or stopped RUN again from CHECKPOINT, deleting the checkpoints after it."""
+    """Resume a failed or stopped RUN from --checkpoint, deleting any checkpoints after it."""
     with arena(settings) as client:
         path = run_path(client, agent, run)
         body: dict[str, Any] = {
@@ -748,9 +770,11 @@ def marked_checkpoint(client: ArenaClient, path: str, checkpoint: str) -> str:
     marks = {"best": "isBest", "last": "isLast"}
     if checkpoint not in marks:
         return checkpoint
-    checkpoints = client.request("GET", path)["checkpoints"]
-    marked = [row["id"] for row in checkpoints if row[marks[checkpoint]]]
+    run = client.request("GET", path)
+    marked = [row["id"] for row in run["checkpoints"] if row[marks[checkpoint]]]
     if not marked:
         msg = f"This run has no {checkpoint} checkpoint."
+        if run["phase"] not in ENDED_PHASES:
+            msg = f"Run {printable(run['name'])} has not finished; no {checkpoint} checkpoint yet."
         raise click.UsageError(msg)
     return marked[0]

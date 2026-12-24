@@ -47,7 +47,7 @@ def phase_text(deployment: dict[str, Any]) -> str:
     """
     reason = deployment.get("unreachableReason")
     phase = deployment["phase"]
-    return f"{phase}, not reachable. {reason}" if reason else phase
+    return f"{phase}, not reachable: {reason}" if reason else phase
 
 
 def live_row(deployment: dict[str, Any]) -> str:
@@ -135,7 +135,7 @@ def print_status(settings: Settings, welcome: bool, online: bool = True) -> None
         click.echo(f"\n{heading} {step.title}")
         for command in step.commands:
             click.echo(f"  {command}")
-    click.echo("\narena agent --help for every agent command")
+    click.echo("\nRun 'arena agent --help' for all agent commands.")
 
 
 def print_box(rows: dict[str, str], welcome: bool) -> None:

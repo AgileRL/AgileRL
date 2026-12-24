@@ -82,20 +82,21 @@ from agilerl.output import (
 CLUSTER_SECTIONS = (
     ("Connect a cluster", ("preflight", "connect", "register", "create")),
     (
-        "See and change",
+        "Inspect and manage",
         ("list", "show", "health", "providers", "update", "classes", "regions"),
     ),
     ("Operator", ("upgrade", "reconnect", "credential", "rbac")),
-    ("Stop", ("disable", "enable", "remove")),
+    ("Enable, disable, and remove", ("disable", "enable", "remove")),
     (
-        "Cloud clusters Arena creates",
+        "Provisioned cloud clusters",
         ("outputs", "reservations", "destroy", "bootstrap-aws-provisioner"),
     ),
 )
 DEFAULT_WAIT_SECONDS = 900.0
 CILIUM_LIVE_WORK = (
-    "Training runs, evaluations, deployments or dataset imports are live on this "
-    "cluster. Upgrade its Cilium and operator once they have ended."
+    "Active training runs, evaluations, deployments, or dataset imports are running "
+    "on this cluster. Wait for them to finish before upgrading Cilium and the "
+    "operator."
 )
 
 
@@ -139,9 +140,9 @@ def registry_override_option(func: F) -> F:
         metavar="REGISTRY[/PATH]",
         default=None,
         help=(
-            "Mirror registry the cluster pulls every Arena image from, such as "
-            "registry.example.com/arena, for an air-gapped or mirrored cluster. "
-            "Arena sets it for the operator, edge and telemetry."
+            "Mirror registry for pulling Arena images (e.g., "
+            "registry.example.com/arena) in air-gapped or mirrored clusters. "
+            "Applied to the operator, edge, and telemetry."
         ),
     )(func)
 
@@ -161,12 +162,12 @@ def module_options(func: F) -> F:
     func = click.option(
         "--module-catalog-url",
         default=None,
-        help="Base URL of the signed Terraform module catalog; default: the modules in this CLI.",
+        help="Base URL of the signed Terraform module catalog (default: modules bundled with this CLI).",
     )(func)
     return click.option(
         "--module-version",
         default=None,
-        help="Terraform module release to run. Upgrades a cluster that already has a pin.",
+        help="Terraform module version to run. Upgrades a cluster already pinned to another version.",
     )(func)
 
 
@@ -180,8 +181,9 @@ def sandbox_registry_option(func: F) -> F:
         "--sandbox-registry",
         default=None,
         help=(
-            "Repository in your own registry the cluster pushes pip and upload "
-            "environments' sandbox images to; needs the push Secret named at register."
+            "Container registry repository where the cluster pushes sandbox images "
+            "for pip and upload environments. Requires the push Secret configured at "
+            "registration."
         ),
     )(func)
 
@@ -196,15 +198,15 @@ def sandbox_push_secret_option(func: F) -> F:
         "--sandbox-push-secret-name",
         default=None,
         help=(
-            "Secret in the agent namespace that logs in to --sandbox-registry; "
-            "fixed at register."
+            "Kubernetes Secret in the agent namespace used to authenticate with "
+            "--sandbox-registry. Cannot be changed after registration."
         ),
     )(func)
 
 
 @click.group("clusters", cls=SectionedGroup, sections=CLUSTER_SECTIONS)
 def clusters_group() -> None:
-    """Your organization's own clusters (Enterprise)."""
+    """Manage your organization's clusters (Enterprise)."""
 
 
 @clusters_group.command("list")
@@ -229,7 +231,7 @@ def cluster_list(settings: Settings) -> None:
 @cluster_argument
 @click.pass_obj
 def cluster_show(settings: Settings, cluster_id: str) -> None:
-    """Show one cluster, with the health checks that aren't OK."""
+    """Show details for a cluster and any health checks that are not OK."""
     with arena(settings) as client:
         cluster = client.request("GET", cluster_path(cluster_id))
         if json_output_enabled():
@@ -245,7 +247,7 @@ def cluster_show(settings: Settings, cluster_id: str) -> None:
 @clusters_group.command("providers")
 @click.pass_obj
 def cluster_providers(settings: Settings) -> None:
-    """List the clouds Arena creates clusters in, with their regions."""
+    """List supported cloud providers and regions for Arena-provisioned clusters."""
     with arena(settings) as client:
         providers = client.request("GET", "clusters/providers")
     emit_rows(
@@ -272,17 +274,18 @@ def cluster_register(
     sandbox_push_secret_name: str | None,
     quiet: bool,
 ) -> None:
-    """Register a cluster from -f, a file with Arena's register body.
+    """Register a cluster from a manifest file (-f).
 
-    The body names the cluster and its storage and ingress, or a provider
-    (nebius, aws, gcp) for a cluster Arena creates; then run the command the
-    response shows. A created cluster's edge node admits calls to its
-    deployments from anyone, each with an agent key; to narrow that, list
-    up to 25 IPv4 ranges under provider.edgeSourceRanges (e.g.
-    ["203.0.113.0/24"]). A cluster you run yourself is registered but not
-    installed: 'arena clusters reconnect ID' installs it, and 'arena clusters
-    connect' registers and installs in one go. The install commands obtain
-    their own credentials.
+    Provide the cluster name, storage, and ingress settings for a self-managed
+    cluster, or a provider (nebius, aws, gcp) for an Arena-provisioned cluster,
+    then run the follow-up command shown in the output. By default, a
+    provisioned cluster's edge node accepts deployment requests from any IP
+    address with a valid agent key; to restrict access, specify up to 25 IPv4
+    CIDR ranges in provider.edgeSourceRanges (e.g., ["203.0.113.0/24"]).
+    Self-managed clusters are registered without installing the operator: run
+    'arena clusters reconnect ID' to install it, or use 'arena clusters
+    connect' to register and install in one step. Install commands obtain their
+    own credentials.
     """
     body = merge(
         read_manifest(file),
@@ -305,15 +308,15 @@ def cluster_register(
     # Under --json the next step goes to stderr, keeping stdout the result.
     if "provider" in body:
         click.echo(
-            f"Create it in your cloud with 'arena clusters create {cluster_id}'.",
+            f"Provision the cluster in your cloud account with 'arena clusters create {cluster_id}'.",
             err=json_output_enabled(),
         )
         return
     click.echo(
-        f"Cluster {cluster_id} is registered but not installed. Install its operator "
-        f"with 'arena clusters reconnect {cluster_id}', or Reinstall cluster operator "
-        "in the web app. Next time, 'arena clusters connect' registers and installs "
-        "in one go.",
+        f"Cluster {cluster_id} is registered, but the operator is not installed. "
+        f"Install it with 'arena clusters reconnect {cluster_id}' or via "
+        "'Reinstall cluster operator' in the web app. To register and install in "
+        "one step, use 'arena clusters connect'.",
         err=json_output_enabled(),
     )
 
@@ -329,12 +332,12 @@ def cluster_update(
     file: Path | None,
     sandbox_registry: str | None,
 ) -> None:
-    """Change a cluster's settings from -f, the fields to change, and the flags given.
+    """Update a cluster's settings from a manifest file (-f) and/or option flags.
 
-    --sandbox-registry "" clears the registry.
+    Pass --sandbox-registry "" to clear the sandbox registry.
     """
     if file is None and sandbox_registry is None:
-        msg = "Give -f with the fields to change, --sandbox-registry, or both."
+        msg = "Specify -f with the fields to update, --sandbox-registry, or both."
         raise click.UsageError(msg)
     body = merge(
         read_manifest(file) if file else {}, {"sandboxRegistry": sandbox_registry}
@@ -355,12 +358,11 @@ def cluster_update(
 @click.option(
     "--abandon-storage",
     is_flag=True,
-    help="Remove a cluster you can't reach, leaving its files in the bucket "
-    "and abandoning the items stored there.",
+    help="Remove an unreachable cluster, leaving files in its bucket and abandoning stored items.",
 )
 @click.option(
     "--confirm-name",
-    help="With --abandon-storage: the cluster's name. Asked for when not given.",
+    help="Cluster name confirmation required with --abandon-storage (prompted if omitted).",
 )
 @yes_option
 @click.pass_obj
@@ -371,7 +373,7 @@ def cluster_remove(
     confirm_name: str | None,
     yes: bool,
 ) -> None:
-    """Remove a cluster from Arena; its operator cleans up its job namespaces first."""
+    """Remove a cluster from Arena after the operator cleans up job namespaces."""
     confirm(f"Remove cluster {cluster_id} from Arena?", yes)
     params = None
     with arena(settings) as client:
@@ -380,7 +382,8 @@ def cluster_remove(
             if confirm_name is None:
                 name = client.request("GET", cluster_path(cluster_id))["name"]
                 confirm_name = click.prompt(
-                    f"Its stored items are abandoned. Type the cluster name ({name})",
+                    f"Stored items in this cluster's bucket will be abandoned. "
+                    f"Type the cluster name ({name}) to confirm",
                     err=True,
                 )
             params = {"abandonStorage": "true", "confirmName": confirm_name}
@@ -390,18 +393,18 @@ def cluster_remove(
         return
     # The operator never uninstalls itself.
     uninstall = (
-        f"helm uninstall {AGENT_RELEASE} --namespace {AGENT_NAMESPACE}, or, for a "
-        f"cluster Arena created, arena clusters destroy {cluster_id}"
+        f"helm uninstall {AGENT_RELEASE} --namespace {AGENT_NAMESPACE}, or "
+        f"'arena clusters destroy {cluster_id}' for an Arena-provisioned cluster"
     )
     if removed["outcome"] == "deregistering":
         console.print(
-            "The operator is removing its job namespaces; then the cluster leaves "
-            f"Arena. After that, uninstall the operator: {uninstall}"
+            "The operator is removing job namespaces before removing the cluster "
+            f"from Arena. Once complete, uninstall the operator: {uninstall}."
         )
     else:
         console.print(
-            "Removed. The operator could not clean up, so uninstall it yourself: "
-            f"{uninstall}"
+            "Removed cluster from Arena. The operator could not run cleanup; "
+            f"uninstall it manually: {uninstall}."
         )
 
 
@@ -429,8 +432,8 @@ def cluster_health(settings: Settings, cluster_id: str) -> None:
 @yes_option
 @click.pass_obj
 def cluster_disable(settings: Settings, cluster_id: str, yes: bool) -> None:
-    """Stop sending work to a cluster, and revoke its tokens."""
-    confirm(f"Stop sending work to cluster {cluster_id}?", yes)
+    """Disable a cluster so it stops accepting new work and revoke its tokens."""
+    confirm(f"Disable cluster {cluster_id} and stop sending work to it?", yes)
     with arena(settings) as client:
         cluster = client.request("POST", cluster_path(cluster_id, "disable"))
     emit_change(cluster, f"Disabled {cluster['name']}.")
@@ -440,7 +443,7 @@ def cluster_disable(settings: Settings, cluster_id: str, yes: bool) -> None:
 @cluster_argument
 @click.pass_obj
 def cluster_enable(settings: Settings, cluster_id: str) -> None:
-    """Send work to a disabled cluster again; then run 'arena clusters reconnect'."""
+    """Re-enable a disabled cluster to accept work; then run 'arena clusters reconnect'."""
     with arena(settings) as client:
         cluster = client.request("POST", cluster_path(cluster_id, "enable"))
     name = cluster["name"]
@@ -452,7 +455,7 @@ def cluster_enable(settings: Settings, cluster_id: str) -> None:
 
 @clusters_group.group("credential")
 def credential_group() -> None:
-    """The operator's own credential."""
+    """Manage the cluster operator's credential."""
 
 
 @credential_group.command("renew")
@@ -460,9 +463,10 @@ def credential_group() -> None:
 @yes_option
 @click.pass_obj
 def credential_renew(settings: Settings, cluster_id: str, yes: bool) -> None:
-    """Have the operator swap its credential for a new one on its next poll."""
+    """Schedule the operator to replace its credential on its next poll."""
     confirm(
-        f"Renew {cluster_id}'s operator credential? The operator swaps it on its next poll.",
+        f"Renew the operator credential for cluster {cluster_id}? "
+        "The operator will replace it on its next poll.",
         yes,
     )
     with arena(settings) as client:
@@ -473,7 +477,8 @@ def credential_renew(settings: Settings, cluster_id: str, yes: bool) -> None:
         emit_result(cluster)
         return
     print_text(
-        f"Cluster {cluster['name']}'s operator renews its credential on its next poll."
+        f"The operator for cluster {cluster['name']} will renew its credential "
+        "on its next poll."
     )
 
 
@@ -481,7 +486,7 @@ def credential_renew(settings: Settings, cluster_id: str, yes: bool) -> None:
 @cluster_argument
 @click.pass_obj
 def cluster_rbac(settings: Settings, cluster_id: str) -> None:
-    """Print the operator's RBAC manifest, to apply with kubectl."""
+    """Print the operator's RBAC manifest to apply with kubectl."""
     with arena(settings) as client:
         click.echo(
             client.request("GET", cluster_path(cluster_id, "operator-rbac-manifest")),
@@ -491,7 +496,7 @@ def cluster_rbac(settings: Settings, cluster_id: str) -> None:
 
 @clusters_group.group("classes")
 def classes_group() -> None:
-    """A cluster's resource classes: the machine shapes work is placed on."""
+    """Manage a cluster's resource classes (machine configurations for scheduling workloads)."""
 
 
 @classes_group.command("list")
@@ -508,7 +513,7 @@ def classes_list(settings: Settings, cluster_id: str) -> None:
 @cluster_argument
 @click.pass_obj
 def classes_suggested(settings: Settings, cluster_id: str) -> None:
-    """Show the classes Arena suggests from the operator's node report."""
+    """Show resource classes suggested from the operator's reported nodes."""
     with arena(settings) as client:
         suggested = client.request(
             "GET", cluster_path(cluster_id, "resource-classes", "suggested")
@@ -521,7 +526,7 @@ def classes_suggested(settings: Settings, cluster_id: str) -> None:
         print_text(f"No node matches: {unmatched}.")
     if suggested["needsOperatorUpgrade"]:
         click.echo(
-            "Upgrade the operator first, so it reports its nodes: "
+            "Upgrade the operator so it can report cluster nodes: "
             f"arena clusters upgrade {cluster_id}"
         )
 
@@ -531,7 +536,7 @@ def classes_suggested(settings: Settings, cluster_id: str) -> None:
 @file_option
 @click.pass_obj
 def classes_create(settings: Settings, cluster_id: str, file: Path) -> None:
-    """Create a resource class from -f, Arena's class body."""
+    """Create a resource class from a manifest file (-f)."""
     with arena(settings) as client:
         created = client.request(
             "POST",
@@ -549,7 +554,7 @@ def classes_create(settings: Settings, cluster_id: str, file: Path) -> None:
 def classes_update(
     settings: Settings, cluster_id: str, class_id: str, file: Path
 ) -> None:
-    """Change a resource class from -f, the fields to change."""
+    """Update a resource class from a manifest file (-f) containing the fields to change."""
     with arena(settings) as client:
         updated = client.request(
             "PATCH",
@@ -567,7 +572,7 @@ def classes_update(
 def classes_archive(
     settings: Settings, cluster_id: str, class_id: str, yes: bool
 ) -> None:
-    """Archive a resource class: nothing new is placed on it."""
+    """Archive a resource class so no new workloads are scheduled on it."""
     confirm(f"Archive resource class {class_id}?", yes)
     with arena(settings) as client:
         client.request(
@@ -578,18 +583,18 @@ def classes_archive(
 
 @clusters_group.group("regions")
 def regions_group() -> None:
-    """The regions Arena detected in a cluster's cloud account. Jobs on the cluster go only to regions that are on, and at least one stays on."""
+    """Manage cloud regions detected for a cluster. Jobs are scheduled only in enabled regions, and at least one region must remain enabled."""
 
 
 @regions_group.command("list")
 @cluster_argument
 @click.pass_obj
 def regions_list(settings: Settings, cluster_id: str) -> None:
-    """List CLUSTER's regions and whether each is on.
+    """List regions for CLUSTER and their enabled status.
 
-    A quota of none marks a region where the cloud account has no quota for the
-    cluster's machines: Arena keeps it off until quota appears, unless you
-    switch it yourself.
+    A Quota value of "none" indicates the cloud account has no quota for the
+    cluster's machine types in that region. Arena keeps these regions disabled
+    until quota is available unless you enable them manually.
     """
     with arena(settings) as client:
         view = client.request("GET", cluster_path(cluster_id, "regions"))
@@ -610,15 +615,15 @@ def regions_list(settings: Settings, cluster_id: str) -> None:
 @click.argument("region")
 @click.pass_obj
 def regions_enable(settings: Settings, cluster_id: str, region: str) -> None:
-    """Switch REGION on: new jobs may go there."""
+    """Enable REGION so new jobs can be scheduled there."""
     view = set_region(settings, cluster_id, region, enabled=True)
     if any(row["region"] == region and row["noQuota"] for row in view["regions"]):
         error_console.print(
-            f"Warning: {region} is on, but the cloud account has no quota "
-            "there for this cluster's machines: jobs won't be placed there until "
-            "the quota is raised."
+            f"Warning: {region} is enabled, but the cloud account has no quota "
+            "for this cluster's machine types in that region. Jobs will not be "
+            "scheduled there until the quota is increased."
         )
-    emit_change(view, f"{region} is on.")
+    emit_change(view, f"Enabled region {region}.")
 
 
 @regions_group.command("disable")
@@ -626,9 +631,9 @@ def regions_enable(settings: Settings, cluster_id: str, region: str) -> None:
 @click.argument("region")
 @click.pass_obj
 def regions_disable(settings: Settings, cluster_id: str, region: str) -> None:
-    """Switch REGION off: it takes no new jobs; jobs running there finish."""
+    """Disable REGION for new jobs; running jobs continue until completion."""
     view = set_region(settings, cluster_id, region, enabled=False)
-    emit_change(view, f"{region} is off.")
+    emit_change(view, f"Disabled region {region}.")
 
 
 def set_region(settings: Settings, cluster_id: str, region: str, enabled: bool) -> dict:
@@ -653,12 +658,18 @@ def set_region(settings: Settings, cluster_id: str, region: str, enabled: bool) 
 @click.option(
     "--reinstall",
     is_flag=True,
-    help="The cluster already runs this cluster's operator, which is not a second one.",
+    help=(
+        "Treat this cluster's existing operator release as an in-place reinstall "
+        "rather than a conflicting agent."
+    ),
 )
 @click.option(
     "--storage-class",
     default=None,
-    help="StorageClass for the training data disk; default: the cluster's default.",
+    help=(
+        "StorageClass for the training data disk "
+        "(defaults to the cluster's default StorageClass)."
+    ),
 )
 def cluster_preflight(
     kubeconfig: Path | None,
@@ -710,11 +721,11 @@ def cluster_connect(
     wait_timeout: float,
     yes: bool,
 ) -> None:
-    """Check a Kubernetes cluster, register it from -f, install the operator and wait for it.
+    """Run preflight checks, register a Kubernetes cluster from -f, install the operator, and wait for it to connect.
 
-    -f holds Arena's register body: the cluster's name, storage and ingress.
-    Arena records the Kubernetes cluster's identity and refuses tokens and
-    installs for any other.
+    The manifest file (-f) specifies the cluster name, storage, and ingress
+    settings. Arena records the Kubernetes cluster's identity and rejects
+    tokens or installs targeting any other cluster.
     """
     body = merge(
         read_manifest(file),
@@ -766,22 +777,26 @@ def cluster_connect(
 @click.option(
     "--rbac-applied",
     is_flag=True,
-    help="A cluster admin has applied the new RBAC ('arena clusters rbac').",
+    help=(
+        "Confirm that a cluster admin has applied the updated RBAC manifest "
+        "('arena clusters rbac')."
+    ),
 )
 @yes_option
 @click.pass_obj
 def cluster_upgrade(
     settings: Settings, cluster_id: str, rbac_applied: bool, yes: bool
 ) -> None:
-    """Ask the operator's in-cluster upgrade Job to install the release staff approved.
+    """Trigger the operator's in-cluster upgrade Job to install the approved release.
 
-    On a cluster Arena created in AWS whose operator reports Cilium agents
-    older than the release this CLI pins, it first upgrades Cilium and restarts
-    its agents one node at a time, checking each node's network policy before
-    the next. Only then does it need you signed in to the cluster's AWS account,
-    with kubectl and Helm, as for create. If a node fails the check, the rest
-    keep their old agents until you run it again. Like the operator, Cilium
-    restarts only once the cluster's runs and deployments have ended.
+    For Arena-provisioned AWS clusters running Cilium agents older than the
+    version pinned by this CLI, this command first upgrades Cilium and
+    restarts agents one node at a time, verifying network policy on each node
+    before proceeding. That step requires AWS credentials for the cluster's
+    account, kubectl, and Helm (as with 'create'). If a node fails
+    verification, remaining nodes keep their existing agents until you rerun
+    the command. Both Cilium restarts and operator upgrades require all active
+    runs and deployments to finish first.
     """
     path = cluster_path(cluster_id, "operator-upgrade")
     with arena(settings) as client:
@@ -802,14 +817,15 @@ def cluster_upgrade(
             emit_result(view)
             return
         if step == "current" and reported == target:
-            print_text(f"The operator already runs chart {target}.")
+            print_text(f"The operator is already running chart {target}.")
             return
         if step == "current":
             msg = (
-                f"The operator reports chart {reported or 'nothing yet'}; the approved "
-                f"chart is {target}. Its upgrade Job can't install this one (no report "
-                "yet, a GitOps tool owns upgrades, or the chart predates the Job or "
-                "relabels RBAC): a cluster admin upgrades it with Helm."
+                f"The operator reports chart {reported or 'none'}; the approved chart "
+                f"is {target}. The in-cluster upgrade Job cannot install this release "
+                "(the operator has not reported yet, upgrades are managed by GitOps, "
+                "or the chart predates the upgrade Job or relabels RBAC). Have a "
+                "cluster admin upgrade it with Helm."
             )
             raise click.ClickException(printable(msg))
         if not json_output_enabled():
@@ -823,23 +839,25 @@ def cluster_upgrade(
                 )
         if step == "rbac":
             msg = (
-                "This release changes the upgrader's ClusterRole or the upgrader's "
-                "Role, which the upgrade can't grant itself. Have a cluster admin "
-                f"apply 'arena clusters rbac {cluster_id}', then run this again with "
-                "--rbac-applied. If an upgrade fails, apply it again before you retry."
+                "This release changes the upgrader's ClusterRole or Role, which the "
+                "upgrade Job cannot grant itself. Have a cluster admin apply the "
+                f"manifest from 'arena clusters rbac {cluster_id}', then rerun this "
+                "command with --rbac-applied. If an upgrade fails, reapply the RBAC "
+                "manifest before retrying."
             )
             raise click.ClickException(msg)
         if view.get("liveWork") and not json_output_enabled():
             console.print(
-                "Work is live on the cluster: Arena refuses the upgrade until its "
-                "training runs, evaluations, deployments and dataset imports end."
+                "Active workloads are running on this cluster. Arena will reject the "
+                "upgrade until all training runs, evaluations, deployments, and "
+                "dataset imports have finished."
             )
         confirm(f"Upgrade the operator on cluster {cluster_id}?", yes)
         body = {"rbacApplied": True} if rbac_applied else {}
         ref = click.get_current_context().meta[CLUSTER_REF_META_KEY]
         emit_change(
             client.request("POST", path, json=body),
-            f"Asked the operator on {ref} to upgrade to chart {target}.",
+            f"Requested operator upgrade on {ref} to chart {target}.",
         )
 
 
@@ -859,12 +877,12 @@ def cluster_reconnect(
     wait_timeout: float,
     yes: bool,
 ) -> None:
-    """Reinstall the operator with a new enrollment token, revoking its old ones.
+    """Reinstall the operator with a new enrollment token and revoke previous tokens.
 
-    For an operator that lost its credential, or a cluster enabled again.
+    Use this if the operator lost its credential or after re-enabling a cluster.
     """
     confirm(
-        f"Revoke cluster {cluster_id}'s tokens and reinstall its operator with a new one?",
+        f"Revoke existing tokens for cluster {cluster_id} and reinstall its operator with a new token?",
         yes,
     )
     require_install_tools()
@@ -931,17 +949,18 @@ def cluster_create(
     wait_timeout: float,
     yes: bool,
 ) -> None:
-    """Create a cluster you registered with a cloud provider, and connect it.
+    """Provision a registered cloud cluster with Terraform and connect it to Arena.
 
-    Run it signed in to Arena and to the cloud account the cluster is for.
-    It creates the cluster with Terraform, installs the Arena operator and
-    its edge, and waits for the cluster to connect. The edge runs on one node
-    with a public address (see register's provider.edgeSourceRanges); a
-    training cluster gets none. Running it again resumes, and on a connected
-    cluster it brings the edge node and the edge up to date; the operator
-    keeps its credential. The question names any cluster module change. An
-    upgrade it chooses itself stops before a plan that deletes or replaces a
-    resource; --module-version applies one.
+    Requires active authentication to Arena and the target cloud account.
+    Creates the cluster with Terraform, installs the Arena operator and edge,
+    and waits for the operator to connect. The edge runs on a single node with
+    a public IP address (see 'register' for provider.edgeSourceRanges);
+    training-only clusters do not create an edge node. Rerunning resumes
+    provisioning; on an already connected cluster, it updates the edge node
+    and edge installation while preserving the operator credential. Any module
+    version change is shown in the confirmation prompt. Automatic module
+    upgrades abort if the Terraform plan deletes or replaces resources; pass
+    --module-version to apply such a plan explicitly.
     """
     ask = must_ask(yes, f"Create cluster {cluster_id} in your cloud account?")
     modules = ModuleSource(
@@ -969,7 +988,7 @@ def cluster_outputs(
     module_catalog_url: str | None,
     module_catalog_public_key: str | None,
 ) -> None:
-    """Show the Terraform outputs of a cluster 'create' made, reading its spec from Arena."""
+    """Show Terraform outputs for an Arena-provisioned cluster, reading its spec from Arena."""
     modules = ModuleSource(
         module_version, module_catalog_url, module_catalog_public_key
     )
@@ -985,10 +1004,10 @@ def cluster_outputs(
 def cluster_reservations(
     settings: Settings, cluster_id: str, file: Path, yes: bool
 ) -> None:
-    """Set the GPU reservations a cluster Arena creates uses, from -f, Arena's reservations body."""
+    """Configure GPU reservations for an Arena-provisioned cluster from a manifest file (-f)."""
     body = read_manifest(file)
     confirm(
-        f"Change cluster {cluster_id}'s GPU reservations? Your cloud may bill for them.",
+        f"Update GPU reservations for cluster {cluster_id}? Your cloud provider may bill for reserved capacity.",
         yes,
     )
     call(
@@ -1005,10 +1024,10 @@ def cluster_reservations(
     "--delete-storage",
     is_flag=True,
     help=(
-        "Also force-delete the cluster's storage: the data bucket (datasets, "
-        "metrics and checkpoints), its IAM and the Terraform state bucket. "
-        "Lists the items the bucket holds and deletes them with it, then "
-        "removes the cluster from Arena."
+        "Also force-delete the cluster's storage: data bucket (datasets, "
+        "metrics, and checkpoints), storage IAM resources, and Terraform state "
+        "bucket. Lists items in the bucket, deletes them along with the bucket, "
+        "and removes the cluster from Arena."
     ),
 )
 @output_dir_option
@@ -1025,17 +1044,16 @@ def cluster_destroy(
     module_catalog_public_key: str | None,
     yes: bool,
 ) -> None:
-    """Destroy a cluster 'create' made in your cloud, reading its spec from Arena.
+    """Destroy an Arena-provisioned cloud cluster, reading its spec from Arena.
 
-    Run it signed in to Arena and to the cloud account, from any folder; it
-    keeps its working files in --output-dir, as create does. It refuses
-    while the cluster's job VMs remain. It disables the cluster in Arena
-    before deleting anything, and Arena then shows it as Destroyed
-    (storage kept). The data bucket and the Terraform state bucket are kept
-    unless you pass --delete-storage, which lists what the bucket holds,
-    deletes it with the bucket once you confirm, and removes the cluster
-    from Arena. It works before or after 'arena clusters remove' takes the
-    cluster out of Arena.
+    Requires active authentication to Arena and the target cloud account, and
+    can be run from any directory (working files are stored in --output-dir,
+    matching 'create'). Aborts if any job VMs are still running. Disables the
+    cluster in Arena before teardown and marks it as Destroyed (storage kept).
+    The data bucket and Terraform state bucket are retained unless
+    --delete-storage is passed, which lists stored items, deletes them with
+    the buckets after confirmation, and removes the cluster from Arena. Can be
+    run before or after 'arena clusters remove'.
     """
     ask = must_ask(yes, f"Destroy cluster {cluster_id} in your cloud account?")
     modules = ModuleSource(

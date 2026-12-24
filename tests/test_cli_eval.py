@@ -863,7 +863,7 @@ def test_eval_with_an_arena_that_sends_no_prompt_or_judge_per_line_still_starts(
     result = run(fake_arena, "eval", "--version", MODEL, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert f"Started eval run {RUN} (about $4.65)." in result.stdout.splitlines()
+    assert f"Started eval run {RUN} (~$4.65)." in result.stdout.splitlines()
 
 
 def test_eval_runs_list_with_no_flags_prints_the_runs(fake_arena: FakeArena) -> None:
@@ -896,8 +896,8 @@ def test_latest_with_no_result_names_the_newest_run_still_going(
     assert result.exit_code == 0, result.output
     assert result.stdout == (
         "No eval run has finished with a result yet. "
-        f"Still going: {RUN} (release:v1). "
-        f"See it with 'arena agent eval-runs show {RUN}'.\n"
+        f"In progress: {RUN} (release:v1). "
+        f"Inspect with 'arena agent eval-runs show {RUN}'.\n"
     )
 
 
@@ -929,7 +929,7 @@ def test_latest_with_a_version_ignores_runs_of_other_versions(
     result = run(unscored_arena, "eval-runs", "latest", "--version", other)
 
     assert result.exit_code == 0, result.output
-    assert result.stdout == f"No eval runs of model version {other} yet.\n"
+    assert result.stdout == f"No eval runs for model version {other} yet.\n"
 
 
 def test_latest_with_a_version_names_its_comparison_run_still_going(
@@ -944,9 +944,9 @@ def test_latest_with_a_version_names_its_comparison_run_still_going(
 
     assert result.exit_code == 0, result.output
     assert result.stdout == (
-        f"No eval run of model version {MODEL} has finished with a result yet. "
-        f"Still going: {RUN} (release:v1). "
-        f"See it with 'arena agent eval-runs show {RUN}'.\n"
+        f"No eval run for model version {MODEL} has finished with a result yet. "
+        f"In progress: {RUN} (release:v1). "
+        f"Inspect with 'arena agent eval-runs show {RUN}'.\n"
     )
 
 
@@ -1040,7 +1040,7 @@ def test_eval_prints_the_system_prompt_each_eval_sends(
     [
         ("promptAndAnswer", "support:v3", "system prompt support:v3"),
         ("promptAndAnswer", None, "no system prompt"),
-        ("environment", None, "takes no prompt (environment)"),
+        ("environment", None, "system prompt not used (environment)"),
         ("traces", None, "rows sent as recorded (traces)"),
     ],
     ids=["a prompt", "no prompt", "environment", "traces"],

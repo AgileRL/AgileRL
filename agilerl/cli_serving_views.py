@@ -198,6 +198,24 @@ DEPLOYMENT_COLUMNS: Columns = {
 }
 
 
+def not_ready_reason(deployment: dict) -> str | None:
+    """Return the non-serving reason for a deployment, or ``None``.
+
+    :param deployment: Arena deployment response.
+    :return: ``Ready`` condition message, or ``None`` if serving, user-stopped, or absent.
+    """
+    # User-initiated stops are reflected in status; ignore stale billing messages.
+    if deployment["suspendedBy"] == "user":
+        return None
+    for condition in deployment.get("conditions") or []:
+        if condition["type"] == "Ready" and condition["status"] != "True":
+            message = condition["message"]
+            # Restarting clears ``suspendedBy`` before the ``Ready`` message is updated.
+            user_stop = message == "serving stopped: stopped_by_user"
+            return None if user_stop else message or None
+    return None
+
+
 def serving_text(deployment: dict) -> str:
     """How a deployment is served.
 
@@ -222,6 +240,7 @@ def deployment_lines(deployment: dict) -> Lines:
         ("Revision", deployment["revision"]),
         ("Model", deployed_model(deployment)),
         ("Status", with_reach(status(deployment["phase"]), deployment)),
+        ("Reason", not_ready_reason(deployment)),
         ("Serving", serving_text(deployment)),
         ("Compute", deployment["compute"]),
         ("System prompt", deployment["promptReference"]),
@@ -247,6 +266,6 @@ def idle_time(minutes: int) -> str:
     """How long a deployment is idle before it scales to zero.
 
     :param minutes: The minutes.
-    :return: ``10 idle minutes``.
+    :return: ``10 minutes idle``.
     """
-    return "1 idle minute" if minutes == 1 else f"{minutes} idle minutes"
+    return "1 minute idle" if minutes == 1 else f"{minutes} minutes idle"

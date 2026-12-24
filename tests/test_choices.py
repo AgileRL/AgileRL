@@ -202,7 +202,9 @@ def test_no_time_range_sends_no_window() -> None:
 def test_one_end_of_a_time_range_is_refused(
     start: datetime | None, end: datetime | None
 ) -> None:
-    with pytest.raises(click.UsageError, match="both ends of the time range"):
+    with pytest.raises(
+        click.UsageError, match="both the start and end of the time range"
+    ):
         trace_window(start, end)
 
 
@@ -564,7 +566,7 @@ def test_manifest_create_harness_points_to_train_harness() -> None:
 
     with pytest.raises(
         click.UsageError,
-        match=r"name the harness per run: arena agent train --harness NAME",
+        match=r"specify per training run with 'arena agent train --harness NAME'",
     ):
         manifest_create(manifest)
 
@@ -771,7 +773,7 @@ def test_manifest_create_unknown_serving_field_lists_cluster_llm_among_the_field
         "serving": {"mode": "managed", "replicas": 2},
     }
 
-    with pytest.raises(click.UsageError, match=r"serving takes .*\bcluster_llm\b"):
+    with pytest.raises(click.UsageError, match=r"serving accepts .*\bcluster_llm\b"):
         manifest_create(manifest)
 
 

@@ -22,6 +22,8 @@ VERSION = "01JF8Z5R2M3N4P5Q6R7S8T9V0V"
 SUITE_RUNS_PATH = f"/api/agents/{AGENT}/eval-suite-runs"
 # Every answer carries this total and is complete, so a suite run's quote prices at it.
 TOTAL_USD = 4.65
+# docs/design/af14-1050-cli-wording.md promise 2.
+NO_TERMINAL = "No interactive terminal. Rerun with --yes to confirm:"
 
 EVAL = [
     "agent",
@@ -179,14 +181,17 @@ def test_without_a_terminal_or_yes_the_command_sends_nothing_and_names_yes(
 
     assert result.exit_code != 0
     assert (method, path) not in arena.requests
-    assert question in result.output
-    assert "--yes" in result.output
+    needs, asked = result.stderr.splitlines()[-2:]
+    assert needs == f"Error: {NO_TERMINAL}"
+    assert question in asked
 
 
 def test_must_confirm_without_a_terminal_or_yes_carries_the_question() -> None:
     """Promise 4."""
-    with pytest.raises(ArenaConfigError, match=r"Delete it\?(.|\n)*--yes"):
+    with pytest.raises(ArenaConfigError) as raised:
         must_confirm(yes=False, interactive=False, question="Delete it?")
+
+    assert str(raised.value) == f"{NO_TERMINAL}\nDelete it?"
 
 
 @pytest.mark.parametrize(
@@ -218,7 +223,7 @@ def test_a_change_on_gpus_shows_the_price_and_sends_it_back_confirmed(
     result = run(arena, args, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "This deployment bills $3.60 an hour on GPUs." in result.output
+    assert "This GPU deployment is billed at $3.60 per hour." in result.output
     assert arena.requests == [("POST", path), ("POST", path)]
     assert arena.bodies == [sent, {**sent, "confirmPricePerHourUsd": 3.6}]
 
@@ -232,6 +237,6 @@ def test_a_prompt_serve_on_a_stopped_agent_sends_once_and_asks_no_price(
     result = run(arena, ["agent", "prompts", "serve", "--none"])
 
     assert result.exit_code == 0, result.output
-    assert "an hour on GPUs" not in result.output
+    assert "per hour" not in result.output
     assert arena.requests == [("POST", path)]
     assert arena.bodies == [{"prompt": None}]

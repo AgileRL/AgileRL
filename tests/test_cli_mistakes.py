@@ -38,8 +38,9 @@ def test_json_after_the_command_says_where_it_goes(arena: FakeArena) -> None:
     result = arena.cli("agent", "runs", "list", "--json")
 
     assert result.exit_code == 2
-    assert "--json goes before the command: arena --json agent runs list" in (
-        result.output
+    assert (
+        "--json must be placed before the command: arena --json agent runs list"
+        in result.output
     )
     assert arena.calls == []
 
@@ -75,7 +76,9 @@ def test_an_environment_version_with_two_sources_is_one_line_without_a_traceback
 
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit)
-    assert "Give exactly one of --files, --package, --image or --url." in result.output
+    assert (
+        "Specify exactly one of --files, --package, --image, or --url." in result.output
+    )
     assert arena.writes() == []
 
 
@@ -112,8 +115,9 @@ def test_secrets_set_without_a_terminal_names_value(arena: FakeArena) -> None:
     result = arena.cli("secrets", "set", "OPENAI_API_KEY")
 
     assert result.exit_code == 2
-    assert "There is no terminal to ask on; pipe the value in, or pass --value." in (
-        " ".join(result.output.split())
+    assert (
+        "No interactive terminal; pipe the value via stdin or pass --value."
+        in " ".join(result.output.split())
     )
     assert arena.calls == []
 
@@ -268,5 +272,5 @@ def test_cli_read_timeout_exits_1_and_keeps_arena_api_error_in_json(
     assert result.exit_code == 1
     payload = json.loads(result.stderr)
     assert payload["type"] == "ArenaAPIError"
-    assert f"Arena at {arena.url} did not answer within 75 s." in payload["error"]
+    assert f"Arena at {arena.url} did not respond within 75s." in payload["error"]
     assert "Could not reach" not in payload["error"]

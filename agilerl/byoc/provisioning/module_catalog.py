@@ -402,7 +402,8 @@ def parse_manifest(payload: bytes) -> ModuleManifest:
     orchestration = _require_text(raw, "orchestration")
     if orchestration not in CONTRACTS:
         _fail(
-            f"Module orchestration {orchestration!r} is not implemented. Upgrade the arena CLI."
+            f"Module orchestration {orchestration!r} is not supported by this CLI. "
+            "Upgrade the Arena CLI."
         )
     files = raw.get("files")
     if (
@@ -533,8 +534,8 @@ def selected_module_version(
         return version
     if spec_version is not None:
         click.echo(
-            f"The cluster spec pins module {spec_version}, older than "
-            f"{floor.minimum}. It keeps the spec's release."
+            f"Cluster spec pins module {spec_version}, which is older than "
+            f"{floor.minimum}. Keeping the pinned version."
         )
         return version
     return floor.upgrade_to
@@ -545,8 +546,8 @@ def check_module(module_dir: Path, manifest: ModuleManifest) -> None:
     contract = CONTRACTS[manifest.orchestration]
     if manifest.provider != contract.provider:
         _fail(
-            f"Module {manifest.name} provider is {manifest.provider!r}, "
-            f"orchestration {contract.name} is {contract.provider}."
+            f"Module {manifest.name} declares provider {manifest.provider!r}, but "
+            f"orchestration {contract.name} requires {contract.provider!r}."
         )
     if manifest.name != MODULE_NAMES[contract.provider]:
         _fail(
@@ -570,8 +571,9 @@ def check_module(module_dir: Path, manifest: ModuleManifest) -> None:
     )
     if required_extras:
         _fail(
-            f"Module {manifest.name} {manifest.version} adds required variables "
-            f"{', '.join(required_extras)}. That needs a new orchestration contract."
+            f"Module {manifest.name} {manifest.version} defines unsupported required "
+            f"variables: {', '.join(required_extras)}. A newer orchestration contract "
+            "is required."
         )
     outputs = set(OUTPUT_NAMES.findall(text))
     missing_outputs = sorted(contract.required_outputs - outputs)
@@ -591,10 +593,10 @@ def check_module(module_dir: Path, manifest: ModuleManifest) -> None:
     digest = module_digest(module_dir, manifest.files)
     if digest != manifest.digest:
         _fail(
-            f"Module {manifest.name} {manifest.version} files hash to {digest}, "
-            f"but manifest.json says {manifest.digest}. "
-            f"If you edited the module, set manifest.json digest to {digest}. "
-            "Otherwise reinstall arena and do not apply this module."
+            f"Digest mismatch for module {manifest.name} {manifest.version}: "
+            f"computed {digest}, expected {manifest.digest} from manifest.json. "
+            f"If you modified the module locally, update manifest.json to {digest}; "
+            "otherwise, reinstall the Arena CLI and do not apply this module."
         )
 
 
@@ -680,7 +682,7 @@ class ModuleCatalog:
             (item for item in self.index(provider) if item.version == version), None
         )
         if listed is None:
-            _fail(f"Module catalog has no {provider} {version}.")
+            _fail(f"Module {provider} {version} not found in catalog.")
         prefix = f"modules/{provider}/{version}"
         manifest_bytes = self._signed(f"{prefix}/manifest.json")
         manifest = parse_manifest(manifest_bytes)
@@ -842,7 +844,7 @@ def _extract_module(archive: bytes, dest: Path, names: tuple[str, ...]) -> None:
     try:
         tar = tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz")
     except tarfile.TarError as exc:
-        msg = "Module archive is not a gzip tar."
+        msg = "Module archive is not a valid gzip-compressed tar archive."
         raise click.ClickException(msg) from exc
     with tar:
         members = [

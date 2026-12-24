@@ -2,7 +2,7 @@
   "$defs": {
     "CheckpointExportSpec": {
       "additionalProperties": false,
-      "description": "When to write a merged Hugging Face package next to adapter checkpoints.\n\n:param format: ``adapter`` writes LoRA weights only; ``merged`` also\n    writes ``merged/`` after a durable adapter save when ``trigger`` matches.\n:param trigger: ``final`` (last durable save of the run), ``best`` (best\n    checkpoint if the trainer marks one, otherwise ``final``), ``on_demand``\n    (no merge during train), or ``every`` (after every adapter save).",
+      "description": "Configuration for writing a merged Hugging Face model alongside adapter checkpoints.",
       "properties": {
         "format": {
           "default": "adapter",
@@ -32,10 +32,10 @@
     },
     "DatasetFilter": {
       "additionalProperties": false,
-      "description": "``dataset`` as an object: the dataset and which of its sessions to use.",
+      "description": "Dataset object form with optional trace filters.",
       "properties": {
         "name": {
-          "description": "The dataset: name, name:vN or id.",
+          "description": "Dataset name, name:vN, or ID.",
           "title": "Name",
           "type": "string"
         },
@@ -49,7 +49,7 @@
             }
           ],
           "default": null,
-          "description": "For the live traces (traffic): sessions that started at or after this whole hour, UTC, e.g. 2026-12-01T00:00:00Z. Left out: from the start.",
+          "description": "Live traces (traffic) only: include conversations started at or after this UTC whole hour (e.g. 2026-12-01T00:00:00Z). Default: beginning of dataset.",
           "title": "From"
         },
         "to": {
@@ -62,7 +62,7 @@
             }
           ],
           "default": null,
-          "description": "For the live traces (traffic): sessions that started before this whole hour, UTC. Left out: up to the present.",
+          "description": "Live traces (traffic) only: include conversations started before this UTC whole hour. Default: present.",
           "title": "To"
         },
         "last": {
@@ -76,7 +76,7 @@
             }
           ],
           "default": null,
-          "description": "For the live traces (traffic), instead of from and to: a rolling window ending now, such as 7d (days) or 12h (hours).",
+          "description": "Live traces (traffic) only (alternative to from/to): rolling window ending now, e.g. 7d (days) or 12h (hours).",
           "title": "Last"
         },
         "model_versions": {
@@ -93,7 +93,7 @@
             }
           ],
           "default": null,
-          "description": "For the live traces (traffic), and older datasets saved from them: rows served by these versions of the agent's model, by label or id. Left out: all.",
+          "description": "Live traces (traffic) and datasets saved from them: include rows served by these model versions (labels or IDs). Default: all.",
           "title": "Model Versions"
         }
       },
@@ -105,10 +105,10 @@
     },
     "EvalSuiteRef": {
       "additionalProperties": false,
-      "description": "``eval`` when it names a suite.",
+      "description": "Eval suite reference for the 'eval' field.",
       "properties": {
         "suite": {
-          "description": "The eval suite: NAME, or NAME:vN for a version.",
+          "description": "Eval suite name: NAME, or NAME:vN for a specific version.",
           "title": "Suite",
           "type": "string"
         }
@@ -121,7 +121,7 @@
     },
     "TrainingOptions": {
       "additionalProperties": false,
-      "description": "The training manifest's ``training`` block: the trainer settings a user may set.",
+      "description": "Configurable trainer settings for the training manifest's 'training' block.",
       "properties": {
         "checkpoint_export": {
           "anyOf": [
@@ -133,7 +133,7 @@
             }
           ],
           "default": null,
-          "description": "What each checkpoint holds: format merged also writes a merged Hugging Face model when trigger matches, so the checkpoint can be exported whole. Default: the LoRA adapter only."
+          "description": "Checkpoint contents: setting format to 'merged' also writes a merged Hugging Face model when 'trigger' matches, enabling full-model export. Default: LoRA adapter only."
         },
         "reasoning_effort": {
           "anyOf": [
@@ -153,7 +153,7 @@
             }
           ],
           "default": null,
-          "description": "Reinforcement and distillation only. How hard the model reasons on each rollout turn, rendered into its chat template as the nearest level the template takes; on a template with only a thinking switch, none turns thinking off and any other level turns it on. Unset renders the template's default.",
+          "description": "Reinforcement and distillation only. Reasoning effort per rollout turn, mapped to the nearest level supported by the model's chat template. On templates with a binary thinking toggle, 'none' disables thinking and any other level enables it. Unset uses the template default.",
           "title": "Reasoning Effort"
         }
       },
@@ -162,7 +162,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "The training manifest a user writes; every scalar field is top-level so it is a CLI flag.",
+  "description": "Training run manifest. Every top-level scalar field is also exposed as a CLI flag.",
   "properties": {
     "name": {
       "anyOf": [
@@ -174,7 +174,7 @@
         }
       ],
       "default": null,
-      "description": "The run's name. Default: <agent>-<type>-<n>.",
+      "description": "Run name. Default: <base-model>-<type>-<YYYY-MM-DD-HHMM> UTC (e.g., qwen3.5-27b-sft-2026-12-09-1124).",
       "title": "Name"
     },
     "description": {
@@ -191,7 +191,7 @@
       "title": "Description"
     },
     "training_type": {
-      "description": "The kind of training: supervised or preference on a dataset; distillation (on-policy, from a teacher) on a dataset; reinforcement (trains with CISPO, scored by a rubric) on a dataset or in an environment.",
+      "description": "Training method: supervised or preference (on a dataset), distillation (on-policy from a teacher, on a dataset), or reinforcement (CISPO scored by a rubric, on a dataset or in an environment).",
       "enum": [
         "supervised",
         "preference",
@@ -203,7 +203,7 @@
     },
     "start_model": {
       "default": "current",
-      "description": "The model version to train from: current (the version the agent serves, else its base model), a version label or id, or a live catalog Hub id such as Qwen/Qwen3.5-2B to train a new model from that base.",
+      "description": "Starting model: 'current' (the agent's served version, or its base model if none is served), a version label or ID, or a live catalog Hub ID such as Qwen/Qwen3.5-2B to train a new model from that base.",
       "title": "Start Model",
       "type": "string"
     },
@@ -220,7 +220,7 @@
         }
       ],
       "default": null,
-      "description": "The dataset to train on: name or id, or in a file an object with name and, for the live traces (traffic), filters: from, to, last, model_versions. Set this or environment, not both.",
+      "description": "Dataset to train on: name, ID, or (in a manifest file) a dataset filter object with name and, for live traces (traffic), filters (from, to, last, model_versions). Set this or environment, not both.",
       "title": "Dataset"
     },
     "environment": {
@@ -233,7 +233,7 @@
         }
       ],
       "default": null,
-      "description": "The environment to train in: name, name:vN or id. Reinforcement only. Set this or dataset, not both.",
+      "description": "The environment to train in: name, name:vN, or ID. Reinforcement only. Set this or dataset, not both.",
       "title": "Environment"
     },
     "rubric": {
@@ -246,7 +246,7 @@
         }
       ],
       "default": null,
-      "description": "How rollouts are scored: name, name:vN or id of a rubric, including its judge. Required for reinforcement, except on Arena's built-in environments (AgentWorldModel, VisualWebArena), which score their own tasks; optional for distillation, where it adds a task reward to the teacher's signal; not used by supervised or preference.",
+      "description": "Rubric (including its judge) used to score rollouts: name, name:vN, or ID. Required for reinforcement, except on Arena's built-in environments (AgentWorldModel, VisualWebArena), which score their own tasks. Optional for distillation to add a task reward to the teacher signal. Not used by supervised or preference.",
       "title": "Rubric"
     },
     "teacher": {
@@ -259,7 +259,7 @@
         }
       ],
       "default": null,
-      "description": "The model a distillation run learns from: a model version id, or a catalog model of the same family. Required for distillation; the other kinds don't take one.",
+      "description": "Teacher model for distillation: a model version ID or a catalog model of the same family. Required for distillation; not used by other training types.",
       "title": "Teacher"
     },
     "prompt": {
@@ -272,7 +272,7 @@
         }
       ],
       "default": null,
-      "description": "A system prompt for this run: name, name:vN or id. Default: the agent's.",
+      "description": "System prompt for this run (name, name:vN, or ID). Default: the agent's system prompt.",
       "title": "Prompt"
     },
     "harness": {
@@ -285,7 +285,7 @@
         }
       ],
       "default": null,
-      "description": "The harness this run's episodes go through: a catalog name for its latest version, or name@version. Default: harness_config's harness, else none, so Arena sends each session's messages to the model itself.",
+      "description": "Harness used to execute this run's episodes: a catalog name (latest version) or name@version. Default: the harness of harness_config, or none (Arena sends session messages directly to the model).",
       "title": "Harness"
     },
     "harness_config": {
@@ -298,7 +298,7 @@
         }
       ],
       "default": null,
-      "description": "The harness config for this run: name, name:vN, or name:v0 for the built-in. Its name is its harness's. Default: with a harness, the agent's current config for it, else v0.",
+      "description": "Harness configuration for this run: name, name:vN, or name:v0 for the built-in default (the config name matches its harness name). When a harness is set, defaults to the agent's current config for that harness, or v0.",
       "title": "Harness Config"
     },
     "context_length": {
@@ -312,7 +312,7 @@
         }
       ],
       "default": null,
-      "description": "Tokens per training sequence, up to the agent's context length. Default: 2048, or 8192 for reinforcement and distillation when the model thinks before it answers, or the agent's context length if smaller; for supervised and preference runs on a dataset whose rows are measured, the shortest length that holds 95% of its rows when that is longer. A run with a harness defaults to 32768, or the agent's context length if smaller, and needs at least 16384.",
+      "description": "Maximum tokens per training sequence, up to the agent's context length. Defaults to 2048, or 8192 for reinforcement and distillation with reasoning (thinking) models, capped at the agent's context length. For supervised and preference runs on a dataset with measured row lengths, uses the shortest length covering 95% of rows when longer. Runs with a harness default to 32768 (or the agent's context length if smaller) and require at least 16384.",
       "title": "Context Length"
     },
     "steps": {
@@ -340,7 +340,7 @@
         }
       ],
       "default": null,
-      "description": "Where the run goes: hosted, or one of your organization's clusters. It runs only there. Default: hosted if your organization has no cluster; otherwise required.",
+      "description": "Compute target: 'hosted' or one of your organization's clusters (the run executes only on the selected target). Default: 'hosted' if your organization has no cluster; otherwise required.",
       "title": "Compute"
     },
     "resource_class": {
@@ -353,7 +353,7 @@
         }
       ],
       "default": null,
-      "description": "The GPU shape to run on, e.g. l40sx4. Default: the cheapest one on the compute that fits.",
+      "description": "Resource class (GPU configuration) to run on, e.g. l40sx4. Default: the cheapest compatible class on the selected compute.",
       "title": "Resource Class"
     },
     "gpus": {
@@ -367,7 +367,7 @@
         }
       ],
       "default": null,
-      "description": "GPUs to train on as <type>x<count>, e.g. h100-80x8, instead of resource_class. Arena packs them into as few machines as it can, on compute, or else on the cheapest compute that has them.",
+      "description": "GPUs to train on as <type>x<count> (e.g., h100-80x8), instead of resource_class. Arena packs them onto as few machines as possible on the specified compute, or on the cheapest compute with those GPUs if compute is unset.",
       "title": "Gpus"
     },
     "training": {
@@ -393,7 +393,7 @@
         }
       ],
       "default": null,
-      "description": "Reinforcement on a traces dataset only: how its simulated sessions run, with the eval file's keys (max_turns, max_simulated, tool_simulator, user_simulator, no_simulate). Default: the eval file's defaults.",
+      "description": "Simulation settings for reinforcement runs on a traces dataset, using the eval file keys (max_turns, max_simulated, tool_simulator, user_simulator, no_simulate). Default: the eval file defaults.",
       "title": "Simulation"
     },
     "eval": {
@@ -410,7 +410,7 @@
         }
       ],
       "default": null,
-      "description": "The eval suite Arena runs on the run's best checkpoint, or none to skip it. Default: the agent's default suite.",
+      "description": "Eval suite to run on the best checkpoint, or 'none' to skip. Default: the agent's default suite.",
       "title": "Eval"
     }
   },

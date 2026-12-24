@@ -131,7 +131,7 @@ def restart_nodes(
             restart_agent(agents[node], env, run, sleep)
         if node in envoys:
             replace_pod(envoys[node], ENVOY_SELECTOR, env, run, sleep)
-        click.echo(f"  {node}: Cilium restarted and checked.")
+        click.echo(f"  {node}: Cilium restarted and verified.")
 
 
 def outdated_agents_and_envoys(
@@ -223,7 +223,7 @@ def restart_agent(
     problems = node_problems(new, enforced, check_rows, env, run, sleep)
     if problems:
         click.echo(
-            f"  {agent.node}: recomputing every identity's policy on {new.name}."
+            f"  {agent.node}: recomputing policies for all identities on {new.name}."
         )
         recompute_all(new, env, run, sleep)
         wait_for_restore(new, env, run, sleep)
@@ -231,10 +231,11 @@ def restart_agent(
     if problems:
         details = "\n".join(f"  {problem.message}" for problem in problems)
         msg = (
-            f"Cilium agent {new.name} on node {agent.node} restarted, but:\n{details}\n"
-            "Nodes after this one still run their old agents. Delete the pods of the "
-            "endpoints listed above so Cilium gives them their policy, then run this "
-            "command again to restart the rest."
+            f"Cilium agent {new.name} on node {agent.node} restarted with policy "
+            f"errors:\n{details}\n"
+            "Remaining nodes are still running the previous agents. Delete the pods "
+            "for the endpoints listed above so Cilium reapplies their policies, then "
+            "rerun this command to restart the remaining nodes."
         )
         raise click.ClickException(msg)
 
@@ -256,7 +257,10 @@ def replace_pod(
         for candidate in daemon_pods(selector, pod.node, env, run):
             if candidate.name != pod.name and candidate.ready:
                 return candidate
-    msg = f"No Ready replacement for Cilium pod {pod.name} on node {pod.node}."
+    msg = (
+        f"Timed out waiting for a Ready replacement for Cilium pod {pod.name} "
+        f"on node {pod.node}."
+    )
     raise click.ClickException(msg)
 
 
@@ -328,7 +332,7 @@ def agent_problems(
     problems = [
         Problem(
             ("unenforced", address),
-            f"endpoint {endpoint['id']} ({address}) enforces no policy; it did before the restart",
+            f"endpoint {endpoint['id']} ({address}) is not enforcing policy (policy was enforced before restart)",
         )
         for endpoint in endpoint_list(agent, env, run)
         if (address := endpoint_address(endpoint)) in enforced
@@ -347,7 +351,7 @@ def agent_problems(
     problems += [
         Problem(
             ("stale", identity),
-            f"identity {identity} has policy from revision {revision}; the newest is {newest}",
+            f"identity {identity} is at policy revision {revision} (latest is {newest})",
         )
         for identity, revision in current.items()
         if revision < newest

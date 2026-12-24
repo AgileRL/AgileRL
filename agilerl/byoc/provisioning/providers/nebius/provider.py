@@ -155,10 +155,10 @@ def validate_nebius_spec(spec: ClusterSpec) -> None:
         spec.nebius_cloud().service_account_id or nebius_service_account_id()
     ):
         msg = (
-            "Arena makes the service accounts this cluster's nodes and provisioner "
-            "use. Unset SA_ID and nebius.service_account_id, sign in with the Nebius "
-            "CLI, and run again. To give the nodes more access, add a permit to the "
-            f"group `{spec.name}-nodes`."
+            "Arena creates the service accounts used by this cluster's nodes and "
+            "provisioner. Unset SA_ID and nebius.service_account_id, sign in with "
+            "the Nebius CLI, and rerun the command. To grant additional permissions "
+            f"to nodes, add an access permit to group `{spec.name}-nodes`."
         )
         raise click.ClickException(msg)
     if nebius_service_account_id():
@@ -299,9 +299,10 @@ def _bootstrap_nebius_projects(
             # destroy and status only read what create made; they never make it.
             project = spec.nebius_cloud().storage_project_id or f"{spec.name}-storage"
             msg = (
-                f"Cluster {spec.name!r} has no Terraform state in Nebius: no state "
-                f"bucket {spec.terraform_state.bucket!r} in project {project!r}. It "
-                "was never created, or is already destroyed."
+                f"Cluster {spec.name!r} has no Terraform state in Nebius: state "
+                f"bucket {spec.terraform_state.bucket!r} was not found in project "
+                f"{project!r}. The cluster was either never created or has already "
+                "been destroyed."
             )
             raise click.ClickException(msg)
         # Nothing exists yet, so a short quota stops here with nothing to
@@ -555,9 +556,10 @@ class NebiusProvider:
             return False
         if query.work_is_live():
             msg = (
-                "Work is live on this cluster, such as a training run, evaluation, "
-                "deployment or dataset import. This upgrade restarts the provisioner "
-                "that makes their machines. Run it again once they have ended."
+                "Active workloads are running on this cluster (such as a training "
+                "run, evaluation, deployment, or dataset import). This upgrade "
+                "restarts the provisioner that manages their VMs. Rerun the upgrade "
+                "once those workloads have finished."
             )
             raise click.ClickException(msg)
         runner.apply_targets(query.work_dir, NEBIUS_NODES_VIEWER_RESOURCES)
@@ -786,11 +788,11 @@ def echo_kept_projects(kept: list[str], delete_storage: bool) -> None:
         click.echo(f"{note}.")
     again = " with --delete-storage" if delete_storage else ""
     click.echo(
-        "Nebius makes a project's default public IP pool with its first network "
-        "and keeps it after the network goes. No tenant may delete the pool, and "
-        "Nebius won't delete a project that holds one. The pool costs nothing. "
-        f"Ask Nebius support to delete it, then run this destroy again{again} "
-        "to delete the project."
+        "Nebius creates a default public IP pool with a project's first network and "
+        "retains it after the network is deleted. Tenants cannot delete this pool, "
+        "and Nebius will not delete a project that still contains one. The pool "
+        "incurs no charges. Contact Nebius support to delete the pool, then rerun "
+        f"destroy{again} to delete the project."
     )
 
 

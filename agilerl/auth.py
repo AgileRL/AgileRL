@@ -51,7 +51,7 @@ def login_server(url: str) -> str:
         "::1",
     }
     if parts.scheme != "https" and not local:
-        msg = f"Sign in only over https (or http to this machine), not {url}."
+        msg = f"Login requires HTTPS (or HTTP to localhost), not {url}."
         raise ArenaConfigError(msg)
     return url.rstrip("/")
 
@@ -68,7 +68,7 @@ def keycloak_for(base_url: str, explicit: str | None) -> str:
         return explicit
     if base_url in KEYCLOAK_URLS:
         return KEYCLOAK_URLS[base_url]
-    msg = f"Pass --keycloak-url (or set {KEYCLOAK_URL_ENV}) with the Keycloak that signs in to {base_url}."
+    msg = f"Pass --keycloak-url (or set {KEYCLOAK_URL_ENV}) with the Keycloak server URL for {base_url}."
     raise ArenaConfigError(msg)
 
 
@@ -156,8 +156,9 @@ def browser_sign_in(
     keycloak = KeycloakLogin(url)
     tokens = keycloak.device_login(timeout)
     refused = (
-        f"{base_url} refused the sign-in from {url}. If that isn't this server's "
-        "Keycloak, pass the --keycloak-url that is; otherwise the sign-in expired, so run the command again."
+        f"{base_url} rejected the sign-in from {url}. Verify that --keycloak-url "
+        "matches this server's Keycloak instance, or run the command again if the "
+        "sign-in expired."
     )
     try:
         with refused_bearer(refused):

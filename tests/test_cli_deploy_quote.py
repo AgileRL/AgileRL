@@ -32,7 +32,7 @@ def test_quote_prints_the_price_and_deploys_nothing(
     result = arena.agent(*DEPLOY, "--quote", *extra)
 
     assert result.exit_code == 0, result.output
-    assert result.stdout == "This deploy bills $3.60 an hour on l4x1.\n"
+    assert result.stdout == "Estimated deployment cost: $3.60/hour on l4x1.\n"
     assert [path for _, path, _ in arena.writes()] == [QUOTE]
 
 
@@ -52,7 +52,7 @@ def test_quote_of_a_managed_deploy_says_it_bills_no_hourly_price(
 
     result = arena.agent(*DEPLOY, "--quote")
 
-    assert result.stdout == "This deploy bills no hourly price.\n"
+    assert result.stdout == "Estimated deployment cost: no hourly charge.\n"
 
 
 def test_without_a_terminal_the_refused_question_names_the_price(
@@ -62,7 +62,7 @@ def test_without_a_terminal_the_refused_question_names_the_price(
 
     assert result.exit_code == 1
     shown = " ".join(result.output.split())
-    assert f"Deploy {VERSION} on {AGENT}? It bills $3.60 an hour on l4x1." in shown
+    assert f"Deploy {VERSION} on {AGENT}? Estimated cost: $3.60/hour on l4x1." in shown
     assert "--yes" in shown
     assert [path for _, path, _ in arena.writes()] == [QUOTE]
 

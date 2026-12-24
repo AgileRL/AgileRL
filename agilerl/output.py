@@ -294,7 +294,7 @@ def emit_validation(view: dict[str, Any]) -> None:
         verdict = "ok"
         if output_mode() == "table":
             verdict = click.style(verdict, fg="green")
-        click.echo(f"{verdict}: the manifest makes a run.")
+        click.echo(f"{verdict}: manifest is valid.")
     else:
         error_console.print("[red bold]The manifest is invalid.[/red bold]")
         for error in view["errors"]:

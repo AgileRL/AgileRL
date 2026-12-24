@@ -29,6 +29,7 @@ from agilerl.config import store_key, stored_key
 from tests.arena_views import (
     ANY_WRITE,
     DATASET_VERSION_VIEW,
+    DATASET_VIEW,
     DEPLOYED_VIEW,
     ENV_VERSION_VIEW,
     EVAL_QUOTE,
@@ -390,7 +391,7 @@ def test_deploy_help_says_a_model_version_or_a_catalog_model(arena: FakeArena) -
     result = arena.cli("agent", "deploy", "--help")
 
     assert result.exit_code == 0, result.output
-    assert "a model version or a catalog model" in " ".join(result.output.split())
+    assert "a model version or catalog model" in " ".join(result.output.split())
 
 
 # Promise 4: the serving history.
@@ -534,11 +535,9 @@ def test_org_list_marks_an_archived_organization(arena: FakeArena) -> None:
 def test_datasets_list_shows_how_far_a_validating_import_is(arena: FakeArena) -> None:
     """Walkthrough row 75 (22 Dec regression): an import redacted for hours read only ``Validating``."""
     ready = {
-        "id": DATASET,
+        **DATASET_VIEW,
         "name": "helpdesk",
         "kind": "traces",
-        "source": "upload",
-        "phase": "Ready",
         "rowCount": 12,
         "conditions": [
             {"type": "Ready", "status": "True", "reason": "Ready", "message": "Done."}
@@ -876,7 +875,9 @@ def test_follow_ends_with_exit_1_when_the_stream_closes(arena: FakeArena) -> Non
     result = arena.agent("traces", "list", "--follow")
 
     assert result.exit_code == 1, result.output
-    assert "The trace stream closed; run it again." in " ".join(result.output.split())
+    assert "The trace stream closed. Run the command again to reconnect." in " ".join(
+        result.output.split()
+    )
     assert len(arena.gets(f"{TRACES}/stream")) == 1
     assert len(arena.gets(TRACES)) == 2
 
@@ -1642,7 +1643,7 @@ def test_model_versions_remove_of_an_unknown_name_is_refused_without_asking(
     result = arena.agent("model-versions", "remove", "missing", terminal_input="y\n")
 
     assert result.exit_code != 0
-    assert "No model version is named or numbered 'missing'" in " ".join(
+    assert "No model version found with ID or name 'missing'" in " ".join(
         result.output.split()
     )
     assert "[y/N]" not in result.output

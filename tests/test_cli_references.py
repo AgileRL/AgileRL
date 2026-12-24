@@ -177,7 +177,7 @@ def test_deploy_says_the_revision_its_phase_and_how_to_follow_it(
     assert result.exit_code == 0, result.output
     assert result.stdout == (
         "Revision 3 is Pending on hosted. "
-        f"'arena agent deployments show {DEPLOYMENT} --agent {AGENT}' shows when it serves.\n"
+        f"Run 'arena agent deployments show {DEPLOYMENT} --agent {AGENT}' to check when it is serving.\n"
     )
 
 
@@ -186,8 +186,8 @@ def test_deploy_says_the_revision_its_phase_and_how_to_follow_it(
     [
         ("Serving", None, ""),
         ("Idle", None, ""),
-        ("Stopped", "user", f" 'arena agent start --agent {AGENT}' serves it."),
-        ("Serving", "user", f" 'arena agent start --agent {AGENT}' serves it."),
+        ("Stopped", "user", f" Run 'arena agent start --agent {AGENT}' to serve it."),
+        ("Serving", "user", f" Run 'arena agent start --agent {AGENT}' to serve it."),
     ],
     ids=["serving", "idle", "stopped", "stopping"],
 )

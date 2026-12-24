@@ -196,7 +196,7 @@ def _wait_for_cluster_admin(kubeconfig_path: Path, run: KubectlRun) -> None:
             return
         time.sleep(ACCESS_CHECK_INTERVAL_SECONDS)
     msg = (
-        f"EKS did not give this IAM principal cluster admin within "
+        "EKS did not grant cluster-admin access to this IAM principal within "
         f"{ACCESS_WAIT_SECONDS} seconds of associating {CLUSTER_ADMIN_POLICY_ARN}. "
         f"kubectl {' '.join(ACCESS_CHECK)}: {_detail(answer)}"
     )

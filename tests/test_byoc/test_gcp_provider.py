@@ -98,7 +98,7 @@ def test_the_login_check_refuses_another_project(project: str, named: str) -> No
     with pytest.raises(click.ClickException) as raised:
         require_gcloud_login("acme-arena-1", run=login(0, project))
 
-    assert f"gcloud is set to {named}" in raised.value.message
+    assert f"gcloud is configured for {named}" in raised.value.message
     assert "gcloud config set project acme-arena-1" in raised.value.message
 
 

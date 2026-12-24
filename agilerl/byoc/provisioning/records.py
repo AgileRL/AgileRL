@@ -56,7 +56,7 @@ class Record:
         fields = {field.name: field for field in input_fields(cls)}
         for key in data:
             if key not in fields:
-                msg = f"{join(path, str(key))} is not a field."
+                msg = f"{join(path, str(key))} is not a valid field."
                 raise ValueError(msg)
         hints = type_hints(cls)
         kwargs: dict[str, object] = {}

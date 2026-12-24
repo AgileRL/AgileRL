@@ -30,7 +30,7 @@ from agilerl.byoc.provisioning.spec import ClusterSpec
 MISSING_STATE_MARKER = "no state file was found"
 PLAN_FILE = "arena.tfplan"
 NEBIUS_NODE_GROUP = "nebius_mk8s_v1_node_group."
-NODES_REPLACED = "changed: its nodes may be replaced one at a time"
+NODES_REPLACED = "updated; nodes may be replaced one at a time"
 MODULES_PACKAGE = "agilerl.byoc.provisioning.terraform_modules"
 # The `module.NAME.` or `module.NAME[KEY].` steps before a child module's resource.
 CHILD_MODULE_PREFIX = re.compile(r"^(module\.[^.\[]+(\[[^\]]*\])?\.)+")
@@ -152,7 +152,7 @@ def checked_job_network(
     It holds every one of *keys*, and may hold any of *optional*.
     """
     if not isinstance(value, dict) or not keys <= set(value) <= keys | optional:
-        msg = f"Terraform output job_network must hold {', '.join(sorted(keys))}.{hint}"
+        msg = f"Terraform output job_network must include {', '.join(sorted(keys))}.{hint}"
         raise click.ClickException(msg)
     return value
 

@@ -70,9 +70,9 @@ def rename_message(missing: str) -> str:
     :return: ``missing`` followed by how to rename the import.
     """
     return (
-        f"{missing}. agilerl.arena was renamed: the SDK is now the agilerl package "
-        "(formerly agilerl-arena), so drop '.arena' from the import (for example "
-        "agilerl.arena.client -> agilerl.client, or from agilerl import ArenaClient)"
+        f"{missing}. agilerl.arena has been renamed to agilerl (formerly agilerl-arena). "
+        "Remove '.arena' from the import (for example, "
+        "agilerl.arena.client -> agilerl.client, or from agilerl import ArenaClient)."
     )
 
 

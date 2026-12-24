@@ -96,8 +96,9 @@ class GcpProvider:
         """Reject a spec this provider cannot apply."""
         if spec.terraform_state.key is not None:
             msg = (
-                "terraform_state.key is an S3 object key. GCP keeps state under "
-                f"clusters/{spec.name}/ in the state bucket: leave key out."
+                "terraform_state.key is only valid for S3 backends. GCP stores state "
+                f"under clusters/{spec.name}/ in the state bucket; omit "
+                "terraform_state.key."
             )
             raise click.ClickException(msg)
         require_gcloud_tools()

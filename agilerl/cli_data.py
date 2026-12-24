@@ -64,7 +64,7 @@ EXISTING_FILE = click.Path(exists=True, dir_okay=False, path_type=Path)
 
 @click.group("environments")
 def environments_group() -> None:
-    """The agent's environments, versioned. ENV and VERSION are a name or an id."""
+    """Manage the agent's versioned environments. ENV and VERSION accept a name or ID."""
 
 
 def environment_path(client: ArenaClient, agent: str, env: str) -> str:
@@ -125,7 +125,7 @@ def env_version_path(
 
 
 @environments_group.command("list")
-@click.option("--include-archived", is_flag=True, help="Also list archived ones.")
+@click.option("--include-archived", is_flag=True, help="Include archived environments.")
 @page_options
 @agent_command
 @click.pass_obj
@@ -183,8 +183,10 @@ def shown_environment_lines(client: ArenaClient, path: str, view: dict) -> Lines
 
 @environments_group.command("create")
 @click.argument("name")
-@click.option("--description", default=None, help="What the environment is.")
-@click.option("--multi-agent", is_flag=True, help="More than one agent acts in it.")
+@click.option("--description", default=None, help="Environment description.")
+@click.option(
+    "--multi-agent", is_flag=True, help="Multiple agents act in this environment."
+)
 @agent_command
 @click.pass_obj
 def env_create(
@@ -194,7 +196,7 @@ def env_create(
     description: str | None,
     multi_agent: bool,
 ) -> None:
-    """Create environment NAME, with no versions yet."""
+    """Create environment NAME with no initial versions."""
     body = {"name": name, "description": description, "multiAgent": multi_agent}
     with arena(settings) as client:
         created = client.request("POST", agent_path(agent, "environments"), json=body)
@@ -229,8 +231,11 @@ def env_update(
 @agent_command
 @click.pass_obj
 def env_archive(settings: Settings, agent: str, env: str, yes: bool) -> None:
-    """Archive environment ENV."""
-    confirm(f"Archive environment {env}?", yes)
+    """Archive environment ENV. Cannot be restored; the name cannot be reused."""
+    confirm(
+        f"Archive environment {env}? Cannot be restored; the name cannot be reused.",
+        yes,
+    )
     with arena(settings) as client:
         client.request("POST", f"{environment_path(client, agent, env)}/archive")
     emit_done(f"Archived {env}.", archived=env)
@@ -239,13 +244,18 @@ def env_archive(settings: Settings, agent: str, env: str, yes: bool) -> None:
 @environments_group.command("share")
 @click.argument("env")
 @click.option("--to", "to_agent", required=True, help="The agent to share it with.")
-@click.option("--as", "as_name", default=None, help="Its name for that agent.")
+@click.option(
+    "--as",
+    "as_name",
+    default=None,
+    help="Name for the environment in the target agent.",
+)
 @agent_command
 @click.pass_obj
 def env_share(
     settings: Settings, agent: str, env: str, to_agent: str, as_name: str | None
 ) -> None:
-    """Share environment ENV, every version, by link with another agent of your organization."""
+    """Share environment ENV (all versions) by link with another agent in your organization."""
     with arena(settings) as client:
         path = f"{environment_path(client, agent, env)}/share"
         body = {"toAgentId": agent_id(client, to_agent), "name": as_name}
@@ -259,7 +269,7 @@ def env_share(
     "--from",
     "from_agent",
     default=None,
-    help="The agent to stop sharing it with; default: this agent.",
+    help="Agent to stop sharing the environment with (default: current agent).",
 )
 @yes_option
 @agent_command
@@ -267,7 +277,7 @@ def env_share(
 def env_unshare(
     settings: Settings, agent: str, env: str, from_agent: str | None, yes: bool
 ) -> None:
-    """Stop sharing environment ENV with an agent; its owner keeps it."""
+    """Stop sharing environment ENV with an agent; the owning agent retains it."""
     with arena(settings) as client:
         item_id = environment_id(client, agent, env)
         unshare(client, agent, "environments", item_id, env, from_agent, yes)
@@ -279,26 +289,26 @@ def env_unshare(
 @agent_command
 @click.pass_obj
 def env_set_current(settings: Settings, agent: str, env: str, version: str) -> None:
-    """Make VERSION environment ENV's current version."""
+    """Set VERSION as the current version of environment ENV."""
     with arena(settings) as client:
         path = environment_path(client, agent, env)
         body = {"versionId": version_id(client, path, version)}
         changed = client.request("PUT", f"{path}/current-version", json=body)
-    emit_change(changed, f"{version} is now {env}'s current version.")
+    emit_change(changed, f"{version} is now the current version of {env}.")
 
 
 @environments_group.group("versions")
 def env_versions_group() -> None:
-    """An environment's versions."""
+    """Manage environment versions."""
 
 
 @env_versions_group.command("list")
 @click.argument("env")
-@click.option("--include-archived", is_flag=True, help="Also list archived versions.")
+@click.option("--include-archived", is_flag=True, help="Include archived versions.")
 @click.option(
     "--include-failed/--hide-failed",
     default=True,
-    help="List versions whose check failed too (the default), or hide them.",
+    help="Include or hide versions whose check failed (default: include).",
 )
 @page_options
 @agent_command
@@ -312,7 +322,7 @@ def env_versions_list(
     cursor: str | None,
     page_size: int | None,
 ) -> None:
-    """List environment ENV's versions, those that failed their check too, each with its state (``checkState``) and why training refuses it (``trainingRefusal``)."""
+    """List versions of environment ENV, including those whose check failed, with each version's check state (checkState) and training refusal reason (trainingRefusal)."""
     params = {
         "cursor": cursor,
         "pageSize": page_size,
@@ -347,7 +357,7 @@ def env_versions_show(settings: Settings, agent: str, env: str, version: str) ->
 @click.option(
     "--compute",
     default=None,
-    help="Only this compute: 'hosted' or a cluster's name. Default: every one not built.",
+    help="Target compute ('hosted' or a cluster name); default: all unbuilt targets.",
 )
 @yes_option
 @agent_command
@@ -360,12 +370,12 @@ def env_versions_rebuild_image(
     compute: str | None,
     yes: bool,
 ) -> None:
-    """Build pip or upload version VERSION's sandbox image again where it failed or is missing."""
+    """Rebuild the sandbox image for pip or upload version VERSION where it failed or is missing."""
     with arena(settings) as client:
         path = env_version_path(client, agent, env, version, "sandbox-image")
-        confirm(f"Rebuild {version}'s sandbox image?", yes)
+        confirm(f"Rebuild the sandbox image for version {version}?", yes)
         rebuilt = client.request("POST", path, params={"compute": compute})
-    emit_change(rebuilt, f"Rebuilding {version}'s sandbox image.")
+    emit_change(rebuilt, f"Rebuilding the sandbox image for version {version}.")
 
 
 @env_versions_group.command("delete")
@@ -393,10 +403,13 @@ def env_versions_delete(
 def env_versions_archive(
     settings: Settings, agent: str, env: str, version: str, yes: bool
 ) -> None:
-    """Archive version VERSION of environment ENV: training can't use it, and it stays readable."""
+    """Archive version VERSION of environment ENV. It cannot be used for training but remains readable."""
     with arena(settings) as client:
         path = env_version_path(client, agent, env, version, "archive")
-        confirm(f"Archive version {version} of {env}? Training can't use it.", yes)
+        confirm(
+            f"Archive version {version} of {env}? It cannot be used for training.",
+            yes,
+        )
         archived = client.request("POST", path)
     emit_change(archived, f"Archived {version}.")
 
@@ -423,26 +436,31 @@ def emit_new_version(created: dict, said: str, env: str) -> None:
     "files_dir",
     type=click.Path(exists=True, file_okay=False, path_type=Path),
     default=None,
-    help="A directory of the environment's code to upload.",
+    help="Directory containing the environment code to upload.",
 )
 @click.option(
     "--package",
     "packages",
     multiple=True,
-    help="A pip spec to install; repeat for more. With --files, what the upload needs.",
+    help="Pip package specification to install (repeatable). With --files, specifies dependencies required by the uploaded code.",
 )
-@click.option("--image", default=None, help="A container image that serves it.")
-@click.option("--url", "urls", multiple=True, help="Where it runs; repeat for more.")
+@click.option("--image", default=None, help="Container image serving the environment.")
+@click.option(
+    "--url",
+    "urls",
+    multiple=True,
+    help="URL where the environment is running (repeatable).",
+)
 @click.option("--port", type=int, default=None, help="The image's port; default: 8000.")
 @click.option(
     "--command",
     default=None,
-    help="The image's command, as a JSON array of strings; only with --image.",
+    help="Container command as a JSON array of strings (only valid with --image).",
 )
-@click.option("--entrypoint", default=None, help="module:Class of the environment.")
 @click.option(
-    "--factory", default=None, help="The callable the entrypoint is passed to."
+    "--entrypoint", default=None, help="Environment entrypoint in module:Class format."
 )
+@click.option("--factory", default=None, help="Callable that receives the entrypoint.")
 @click.option(
     "--max-turns", type=click.IntRange(1), default=None, help="Turns per episode."
 )
@@ -451,7 +469,7 @@ def emit_new_version(created: dict, said: str, env: str) -> None:
     "--env-config",
     type=EXISTING_FILE,
     default=None,
-    help="A YAML file of the environment's arguments and its eval tasks.",
+    help="YAML file defining environment arguments and eval tasks.",
 )
 @agent_command
 @click.pass_obj
@@ -518,7 +536,7 @@ def env_versions_add(
 @click.option(
     "--to-environment",
     default=None,
-    help="Another environment of this agent to copy it to; default: ENV.",
+    help="Target environment on the same agent to copy to (default: ENV).",
 )
 @agent_command
 @click.pass_obj
@@ -565,7 +583,7 @@ def version_number(value: str) -> int:
     """
     digits = value.removeprefix("v")
     if not digits.isdigit():
-        msg = f"{value!r} is not a version: give vN or N."
+        msg = f"{value!r} is not a valid version; expected vN or N."
         raise click.BadParameter(msg)
     return int(digits)
 
@@ -596,11 +614,11 @@ JSON_OPTION = click.option(
     is_flag=True,
     expose_value=False,
     callback=as_json,
-    help="Print the whole version as JSON.",
+    help="Output the full version as JSON.",
 )
 TITLE_OPTION = click.option("--title", default=None, help="A display title.")
 TAG_OPTION = click.option(
-    "--tag", "tags", multiple=True, help="A tag; repeat for more."
+    "--tag", "tags", multiple=True, help="Tag to apply (repeatable)."
 )
 
 
@@ -648,7 +666,7 @@ def add_contract_commands(
 
     @group.command(
         "set-current",
-        help=f"Make VERSION (vN or N) {noun} NAME's current version, the one NAME alone names.",
+        help=f"Set VERSION (vN or N) as the current version of {noun} NAME (used when referencing NAME without a version).",
     )
     @click.argument("name")
     @click.argument("version")
@@ -663,13 +681,13 @@ def add_contract_commands(
 
     @group.command(
         "label",
-        help=f"Set {noun} NAME's title or tags; others are unchanged. --tag replaces its tags.",
+        help=f"Update the title or tags of {noun} NAME; omitted fields remain unchanged. Passing --tag replaces all existing tags.",
     )
     @click.argument("name")
     @TITLE_OPTION
     @TAG_OPTION
     @click.option("--clear-title", is_flag=True, help="Remove the title.")
-    @click.option("--no-tags", is_flag=True, help="Remove every tag.")
+    @click.option("--no-tags", is_flag=True, help="Remove all tags.")
     @agent_command
     @click.pass_obj
     def label(
@@ -701,12 +719,12 @@ def add_contract_commands(
         emit_change(changed, f"Updated {name}.")
 
     version_help = (
-        f"Archive VERSION (vN or N) of {noun} NAME: it stays readable as NAME:vN "
-        "but can't be made current."
+        f"Archive VERSION (vN or N) of {noun} NAME. It remains readable as NAME:vN "
+        "but cannot be set as current."
     )
     whole_help = (
-        f" Without VERSION, archive {noun} NAME itself: it leaves the list, nothing "
-        "finds it, and its name stays taken."
+        f" Without VERSION, archives {noun} NAME itself: it is removed from listings, "
+        "can no longer be referenced, and its name cannot be reused."
     )
 
     @group.command("archive", help=version_help + (whole_help if archive_whole else ""))
@@ -723,7 +741,9 @@ def add_contract_commands(
             parts, said = (name, "archive"), name
         else:
             number = version_number(version)
-            confirm(f"Archive {name}:v{number}? It can't be made current again.", yes)
+            confirm(
+                f"Archive {name}:v{number}? It cannot be set as current again.", yes
+            )
             parts = (name, "versions", str(number), "archive")
             said = f"{name}:v{number}"
         with arena(settings) as client:
@@ -759,7 +779,8 @@ def versioned_file_group(
             body["metadata"] = sent
 
     @click.group(
-        route, help=f"The agent's {noun}s, versioned: each push is a new version."
+        route,
+        help=f"Manage the agent's versioned {noun}s. Each push creates a new version.",
     )
     def group() -> None:
         pass
@@ -817,7 +838,7 @@ def versioned_file_group(
         add_metadata(body, flags)
         save(settings, agent_path(agent, route, name, "versions"), body)
 
-    @group.command("versions", help=f"List {noun} NAME's versions.")
+    @group.command("versions", help=f"List versions of {noun} NAME.")
     @click.argument("name")
     @agent_command
     @click.pass_obj
@@ -872,16 +893,16 @@ prompt_group = versioned_file_group("prompts", "system prompt")
 def serve_prompt(
     settings: Settings, agent: str, reference: str | None, no_prompt: bool, yes: bool
 ) -> None:
-    """Serve system prompt NAME, or NAME:vN: a new revision of a live agent, or a stopped agent's next start."""
+    """Serve system prompt NAME or NAME:vN. Creates a new revision on a live agent, or applies on next start for a stopped agent."""
     if (reference is None) != no_prompt:
-        msg = "Name a prompt, or pass --none, not both."
+        msg = "Specify a prompt reference or pass --none, not both."
         raise click.UsageError(msg)
     path = agent_path(agent, "deployments", "current", "prompt")
     with arena(settings) as client:
         served = post_confirming_price(client, path, {"prompt": reference}, yes)
     # A prompt change starts nothing on the live deployment, or on one the user stopped.
     if served["suspendedBy"] == "user":
-        follow = f"'arena agent start --agent {agent}' serves it."
+        follow = f"Run 'arena agent start --agent {agent}' to serve it."
     elif served["live"]:
         follow = ""
     else:
@@ -922,20 +943,20 @@ def judge_choice(
     given_limits = {key: value for key, value in limits.items() if value is not None}
     if model is None:
         if any((provider, base_url, key_secret, region, given_limits)):
-            msg = "--judge-* flags need --judge-model."
+            msg = "--judge-* options require --judge-model."
             raise click.UsageError(msg)
         return None
     if provider is None:
         if any((base_url, key_secret, region)):
-            msg = "--judge-base-url, --judge-key-secret and --judge-region need --judge-provider; a managed judge takes none."
+            msg = "--judge-base-url, --judge-key-secret, and --judge-region require --judge-provider; managed judges do not accept them."
             raise click.UsageError(msg)
         if "max_concurrency" in given_limits:
-            msg = "A managed judge takes no --judge-max-concurrency: Arena caps its calls in flight. It is for a judge on your own key."
+            msg = "--judge-max-concurrency cannot be used with a managed judge because Arena manages concurrency limits; it applies only to own-key judges."
             raise click.UsageError(msg)
         return {"kind": "managed", "model": model, **given_limits}
     if provider in CLOUD_JUDGE_PROVIDERS:
         if not region or any((base_url, key_secret)):
-            msg = f"A {provider} judge needs --judge-region and takes no --judge-base-url or --judge-key-secret: it runs on your own cluster, which calls the model with its own cloud identity."
+            msg = f"A {provider} judge requires --judge-region and does not accept --judge-base-url or --judge-key-secret; it runs on your cluster using the cluster's cloud identity."
             raise click.UsageError(msg)
         return {
             "kind": "own_key",
@@ -967,10 +988,10 @@ def key_judge(
     :raises click.UsageError: If the flags cannot describe the judge.
     """
     if region:
-        msg = "--judge-region is for a bedrock or vertex judge only."
+        msg = "--judge-region is only valid for bedrock or vertex judges."
         raise click.UsageError(msg)
     if key_secret is None:
-        msg = "--judge-provider needs --judge-key-secret, the secret that holds the API key."
+        msg = "--judge-provider requires --judge-key-secret (the secret containing the API key)."
         raise click.UsageError(msg)
     return {
         "kind": "own_key",
@@ -1020,26 +1041,26 @@ RUBRIC_METADATA_OPTIONS = (
     click.option(
         "--entrypoint",
         default=None,
-        help="The rubric, class or function in the file that scores a row; default: the one Arena finds.",
+        help="Rubric, class, or function in the file that scores a row (default: auto-detected by Arena).",
     ),
     click.option(
         "--judge-model",
         default=None,
         help=(
-            "The judge's model; alone, a managed (Arena-paid) judge, which training runs "
-            "take. With --judge-provider, a judge on your own key."
+            "Judge model. Used alone, configures a managed (Arena-paid) judge "
+            "supported by training runs; with --judge-provider, configures an own-key judge."
         ),
     ),
     click.option(
         "--judge-provider",
         type=click.Choice(JUDGE_PROVIDERS),
         default=None,
-        help="Run the judge on your own key with this provider.",
+        help="Provider for running an own-key judge.",
     ),
     click.option(
         "--judge-base-url",
         default=None,
-        help="The provider's URL; default: its hosted API.",
+        help="Custom base URL for the judge provider (default: the provider's hosted API).",
     ),
     click.option(
         "--judge-key-secret",
@@ -1049,19 +1070,19 @@ RUBRIC_METADATA_OPTIONS = (
     click.option(
         "--judge-region",
         default=None,
-        help="Where a bedrock or vertex judge's model runs: an AWS region (us-east-1) or a Vertex AI location (global).",
+        help="Cloud region for a bedrock or vertex judge: an AWS region (e.g., us-east-1) or Vertex AI location (e.g., global).",
     ),
     click.option(
         "--judge-max-concurrency",
         type=click.IntRange(min=1),
         default=None,
-        help="Judge calls in flight at once, to stay under your provider's rate limit; own-key judges only.",
+        help="Maximum concurrent judge requests to stay within your provider's rate limit (own-key judges only).",
     ),
     click.option(
         "--judge-max-output-tokens",
         type=click.IntRange(min=1),
         default=None,
-        help="Most output tokens per judge reply, thinking included; default 8192. Too few cuts the verdict off and scores 0.",
+        help="Maximum output tokens per judge response, including thinking tokens (default: 8192). Setting this too low truncates the verdict and scores 0.",
     ),
 )
 
@@ -1071,8 +1092,8 @@ rubric_group = versioned_file_group(
     metadata=MetadataFlags(
         options=RUBRIC_METADATA_OPTIONS,
         build=rubric_metadata,
-        push_help="Without --entrypoint, Arena finds the scorer in the new file again. "
-        "Without judge flags it keeps the current version's judge, if the new scorer takes one.",
+        push_help="Without --entrypoint, Arena auto-detects the scorer in the new file. "
+        "Without judge flags, preserves the current version's judge if the new scorer uses one.",
     ),
     archive_whole=True,
 )

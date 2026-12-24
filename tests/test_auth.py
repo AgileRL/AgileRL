@@ -118,7 +118,7 @@ def test_a_refused_token_names_the_keycloak_to_fix(ended: list[str]) -> None:
     refused = ArenaAPIError("Invalid token.", status_code=401)
     with (
         pytest.raises(
-            ArenaAuthError, match=re.escape("refused the sign-in from https://kc.test")
+            ArenaAuthError, match=re.escape("rejected the sign-in from https://kc.test")
         ),
         browser_sign_in("https://arena.test", "https://kc.test"),
     ):

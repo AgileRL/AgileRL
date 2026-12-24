@@ -130,6 +130,18 @@ def test_update_sends_the_idle_minutes(server) -> None:
     ]
 
 
+@pytest.mark.parametrize("flag", ["--yes", "-y"])
+def test_update_accepts_yes(server, flag) -> None:
+    """AF14.1050 promise 3."""
+    result = run_cli(
+        *(server, "deployments", "update", DEPLOYMENT),
+        *("--scale-to-zero", "20", flag),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [method for method, *_ in server.sent] == ["PATCH"]
+
+
 def test_update_with_off_sends_null_to_turn_scale_to_zero_off(server) -> None:
     result = update(server, "off")
 

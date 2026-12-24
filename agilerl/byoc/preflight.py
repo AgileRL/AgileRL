@@ -116,8 +116,8 @@ def kubernetes_version_check(env: dict[str, str]) -> PreflightCheck:
             name,
             CheckStatus.FAIL,
             detail,
-            f"Upgrade the cluster to Kubernetes {minimum} or later. Arena refuses an "
-            "older cluster.",
+            f"Upgrade the cluster to Kubernetes {minimum} or later. Arena does not "
+            "support older versions.",
         )
     return PreflightCheck(name, CheckStatus.PASS, detail)
 
@@ -146,7 +146,7 @@ def _permission_check(
     name = f"can_{verb}_{kind}"
     answer = _can_i(env, verb, resource, None)
     if answer == "yes":
-        return PreflightCheck(name, CheckStatus.PASS, f"You may {verb} {kind}")
+        return PreflightCheck(name, CheckStatus.PASS, f"Allowed to {verb} {kind}")
     if answer != "no":
         return PreflightCheck(
             name, CheckStatus.WARN, f"Could not check {verb} {kind}: {answer}"
@@ -155,16 +155,17 @@ def _permission_check(
         return PreflightCheck(
             name,
             CheckStatus.FAIL,
-            f"You may not {verb} {kind}",
-            "Use a kubeconfig with cluster-admin, which the agent install needs once.",
+            f"Not allowed to {verb} {kind}",
+            "Use a kubeconfig with cluster-admin permissions (required once for "
+            "initial agent installation).",
         )
     return PreflightCheck(
         name,
         CheckStatus.WARN,
-        f"You may not {verb} {kind}",
-        "Without escalate and bind on clusterroles, Helm can create the agent's "
-        "ClusterRoles only if you already hold every right they grant. "
-        "cluster-admin has both.",
+        f"Not allowed to {verb} {kind}",
+        "Without escalate and bind permissions on ClusterRoles, Helm can create "
+        "the agent's ClusterRoles only if your user already has all permissions "
+        "they grant. cluster-admin includes both.",
     )
 
 
@@ -232,7 +233,7 @@ def storage_class_check(
         return PreflightCheck(
             name,
             CheckStatus.FAIL,
-            f"StorageClass {ray_data_storage_class_name}, set for Ray data, does not exist",
+            f"StorageClass {ray_data_storage_class_name} (configured for Ray data) does not exist",
             "Create that StorageClass or pass another --ray-data-storage-class-name.",
         )
     default_annotations = (
@@ -252,7 +253,7 @@ def storage_class_check(
             name, CheckStatus.PASS, f"Default StorageClass {defaults[0]}"
         )
     detail = (
-        f"Several default StorageClasses: {', '.join(defaults)}"
+        f"Multiple default StorageClasses: {', '.join(defaults)}"
         if defaults
         else "No default StorageClass"
     )
@@ -326,7 +327,7 @@ def privileged_pod_check(env: dict[str, str], agent_namespace: str) -> Preflight
         return PreflightCheck(
             name,
             CheckStatus.WARN,
-            f"Could not check: you may not create pods in namespace {probe_namespace}",
+            f"Could not check: not allowed to create pods in namespace {probe_namespace}",
         )
     result = _dry_run_privileged_pod(env, probe_namespace)
     where = f"namespace {probe_namespace}"
@@ -334,7 +335,7 @@ def privileged_pod_check(env: dict[str, str], agent_namespace: str) -> Preflight
         where += f" (namespace {agent_namespace} does not exist yet)"
     if result.returncode == 0:
         return PreflightCheck(
-            name, CheckStatus.PASS, f"A privileged pod is admitted in {where}"
+            name, CheckStatus.PASS, f"Privileged pods are admitted in {where}"
         )
     error = result.stderr.strip()
     refused_by_admission = (
@@ -346,18 +347,18 @@ def privileged_pod_check(env: dict[str, str], agent_namespace: str) -> Preflight
         return PreflightCheck(
             name,
             CheckStatus.FAIL,
-            f"A privileged pod is refused in {where}: {error}",
-            f"Label namespace {agent_namespace} pod-security.kubernetes.io/enforce="
-            "privileged (create it first if needed), or exempt it from the policy that "
-            "refused the pod.",
+            f"Privileged pods are rejected in {where}: {error}",
+            f"Label namespace {agent_namespace} with "
+            "pod-security.kubernetes.io/enforce=privileged (creating the namespace "
+            "first if needed), or exempt it from the blocking admission policy.",
         )
     if "(AlreadyExists)" in error:
         return PreflightCheck(
             name,
             CheckStatus.WARN,
             f"Could not check in {where}: {error}",
-            "Delete pod arena-preflight-privileged in that namespace and run again. "
-            "The dry run uses that name.",
+            "Delete existing pod arena-preflight-privileged in that namespace (the "
+            "name used by the dry run) and rerun.",
         )
     return PreflightCheck(
         name, CheckStatus.WARN, f"Could not check in {where}: {error}"
@@ -404,14 +405,16 @@ def one_agent_check(
         if (namespace, release) != (agent_namespace, own_agent_release):
             others.add(f"{namespace}/{release}")
     if not others:
-        return PreflightCheck(name, CheckStatus.PASS, "No other Arena agent")
+        return PreflightCheck(
+            name, CheckStatus.PASS, "No conflicting Arena agent installed"
+        )
     return PreflightCheck(
         name,
         CheckStatus.FAIL,
         f"Arena agents already in this cluster: {', '.join(sorted(others))}",
-        "Arena runs one agent per Kubernetes cluster. Unregister the cluster that "
-        "agent belongs to, or remove it with helm uninstall --namespace <namespace> "
-        "<release>.",
+        "Arena supports only one agent per Kubernetes cluster. Unregister the "
+        "existing cluster or uninstall the agent with 'helm uninstall "
+        "--namespace <namespace> <release>'.",
     )
 
 
@@ -481,7 +484,7 @@ def require_passed(checks: list[PreflightCheck]) -> None:
     failed = [check.name for check in checks if check.status is CheckStatus.FAIL]
     if failed:
         msg = (
-            f"Preflight failed: {', '.join(failed)}. Fix them and run again; nothing "
-            "was changed in Arena or the cluster."
+            f"Preflight failed: {', '.join(failed)}. Resolve these issues and rerun; "
+            "no changes were made to Arena or the cluster."
         )
         raise click.ClickException(msg)

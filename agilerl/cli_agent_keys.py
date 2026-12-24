@@ -30,7 +30,7 @@ from agilerl.exceptions import (
     ArenaNotFoundError,
 )
 from agilerl.formatting import moment
-from agilerl.harness_connect import AGENT_KEY_ENV
+from agilerl.harness_connect import AGENT_KEY_ENV, valid_context
 from agilerl.output import emit_done, emit_result, emit_rows, json_output_enabled
 
 timeout_option = click.option(
@@ -43,13 +43,16 @@ timeout_option = click.option(
 )
 
 
-def check_agent_key(url: str, key: str, harness: str, timeout: float | None) -> None:
+def check_agent_key(
+    url: str, key: str, harness: str, timeout: float | None
+) -> int | None:
     """Ask the agent's ``/v1/models`` whether it takes *key*.
 
     :param url: The agent's URL.
     :param key: The agent key.
     :param harness: The harness, named in the fix for a refused key.
     :param timeout: Seconds to wait, or ``None`` for the defaults.
+    :return: Served model context window in tokens, if reported.
     :raises ArenaAuthError: The key is refused (401) or not this agent's (403).
     :raises ArenaAPIError: The agent can't be reached or isn't serving.
     """
@@ -60,12 +63,12 @@ def check_agent_key(url: str, key: str, harness: str, timeout: float | None) -> 
             timeout=http_timeout(timeout),
         )
     except httpx.HTTPError as exc:
-        msg = f"Could not reach the agent at {url}: {exc}. An agent on your own cluster answers only inside your network."
+        msg = f"Could not reach the agent at {url}: {exc}. Agents on your own cluster are only reachable from within your network."
         raise ArenaAPIError(msg) from exc
     if response.status_code == httpx.codes.UNAUTHORIZED:
         msg = (
-            "The agent key was refused: it is revoked, expired or not this agent's. "
-            f"Make one with 'arena agent connect {harness} --new-key'."
+            "Agent key rejected: the key is revoked, expired, or does not belong to this agent. "
+            f"Create one with 'arena agent connect {harness} --new-key'."
         )
         raise ArenaAuthError(msg)
     if response.status_code == httpx.codes.FORBIDDEN:
@@ -73,18 +76,25 @@ def check_agent_key(url: str, key: str, harness: str, timeout: float | None) -> 
         raise ArenaAuthError(msg)
     if response.is_error:
         raise response_error(response.status_code, response.text)
+    try:
+        context = response.json()["data"][0].get("max_model_len")
+    except (ValueError, LookupError, TypeError, AttributeError):
+        # Missing or unexpected payload shapes still validate the key; omit context window.
+        return None
+    # Validate strictly because this value is written to shell config files.
+    return valid_context(context)
 
 
 @click.group("keys")
 def keys_group() -> None:
-    """Agent keys, for calling the agent's URL. Rotate them in the Arena UI."""
+    """Manage agent keys for calling the agent's URL. Rotate keys in the Arena UI."""
 
 
 @keys_group.command("create")
 @click.option(
     "--label",
     default=None,
-    help="The key's label; default: cli and this machine's name.",
+    help="Label for the key. Defaults to 'cli <hostname>'.",
 )
 @click.option(
     "--expires-in",
@@ -102,7 +112,7 @@ def keys_create(
     expires_in: int | None,
     wait: int,
 ) -> None:
-    """Make an agent key through a browser sign-in and print it once, on stdout. Nothing is stored."""
+    """Create an agent key via browser sign-in and print it once to stdout without storing it locally."""
     with arena(settings) as client:
         created = create_agent_key(
             client,
@@ -149,8 +159,9 @@ def create_agent_key(
             )
         except ArenaNotFoundError as exc:
             msg = (
-                f"{exc.detail} The browser sign-in acts in your account's current organization, "
-                "which isn't this agent's. Switch with 'arena org use' or in the web app."
+                f"{exc.detail} Browser sign-in uses your account's current organization, "
+                "which does not match this agent's organization. Switch organizations with "
+                "'arena org use' or in the web app."
             )
             raise ArenaConfigError(msg) from exc
 
@@ -162,11 +173,11 @@ def show_created_key(created: dict) -> None:
     """
     click.echo(created["token"])
     error_console.print(
-        f"Made agent key {created['label']} (ending {created['secretLastFour']}, id {created['id']}).",
+        f"Created agent key {created['label']} (ending in {created['secretLastFour']}, ID {created['id']}).",
         markup=False,
     )
     error_console.print(
-        f"Set it with: export {AGENT_KEY_ENV}=<the key above>",
+        f"Export it with: export {AGENT_KEY_ENV}=<key printed above>",
         markup=False,
     )
 
@@ -175,7 +186,7 @@ def show_created_key(created: dict) -> None:
 @agent_command
 @click.pass_obj
 def keys_list(settings: Settings, agent: str) -> None:
-    """List the agent's keys (never their secrets)."""
+    """List the agent's keys (secrets are omitted)."""
     with arena(settings) as client:
         keys = client.request("GET", agent_path(agent, "keys"))
     emit_rows(
@@ -196,7 +207,7 @@ def keys_list(settings: Settings, agent: str) -> None:
 @agent_command
 @click.pass_obj
 def keys_revoke(settings: Settings, agent: str, key: str, yes: bool) -> None:
-    """Revoke KEY (its label or id); callers using it are refused at once."""
+    """Revoke KEY (label or ID). Requests using it are rejected immediately."""
     with arena(settings) as client:
         path = agent_path(agent, "keys", key_id(client, agent, key))
         confirm(f"Revoke key {key}?", yes)

@@ -785,9 +785,9 @@ def test_a_failed_upgrade_says_the_old_secret_was_put_back_and_no_more(
     assert result.exit_code != 0
     assert world.secret == old
     said = " ".join(result.stderr.split())
-    assert "old Secret" in said
-    assert "put back" in said
-    assert "back on" not in said, "nobody checked that the old Secret works"
+    assert "previous Secret" in said
+    assert "Restored" in said
+    assert "reverted" not in said, "nobody checked that the old Secret works"
 
 
 @pytest.mark.parametrize(
@@ -830,7 +830,7 @@ def test_a_failed_upgrade_does_not_put_back_an_old_secret_with_unreadable_fields
     assert result.exit_code != 0
     assert "quota" in result.stderr.lower()
     assert world.signs_in_as(world.secret) == world.account
-    assert "old Secret" not in result.stderr
+    assert "previous Secret" not in result.stderr
 
 
 def test_the_old_secret_goes_back_when_nebius_cannot_say_if_its_key_works(
@@ -1183,7 +1183,8 @@ def test_a_new_secret_stays_after_a_failure(
     assert result.exit_code != 0
     assert world.timeline[steps:].count("write the Secret") == 1
     assert world.signs_in_as(world.secret) == world.account
-    assert "back on" not in result.output, "it isn't back on its old key"
+    assert "previous Secret" not in result.output, "it isn't back on its old key"
+    assert "reverted" not in result.output, "it isn't back on its old key"
     assert set(DESTROYED) & terraform.keys() <= world.state.terraform.keys()
     key = world.secret_key
     world.faults = []
@@ -1524,7 +1525,7 @@ def test_a_new_key_nebius_accepts_late_needs_no_advice_or_extra_restart(
 
     assert_upgraded(world, result)
     assert world.waited >= 90
-    assert "delete the secret" not in " ".join(result.output.split()).lower()
+    assert "delete secret" not in " ".join(result.output.split()).lower()
     assert len(world.restarted_at) == restarts
 
 
@@ -1788,7 +1789,7 @@ def test_leftover_keys_stay_when_another_run_changes_the_secret(world: World) ->
     assert result.exit_code != 0
     assert world.keys(world.account) == [*before, world.secret_key]
     said = " ".join(result.stderr.split())
-    assert "again" in said
+    assert "Rerun" in said
     assert "create" in said
     assert_upgraded(world, world.create())
 

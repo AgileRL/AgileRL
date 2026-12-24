@@ -91,7 +91,7 @@ def test_model_versions_show_prints_a_version_with_its_id_last(
         (("label", MODEL_VERSION, "v3"), f"Labelled {MODEL_VERSION} as v3."),
         (
             ("label", MODEL_VERSION, "--clear"),
-            f"Removed the label of {MODEL_VERSION}.",
+            f"Removed label from {MODEL_VERSION}.",
         ),
         (
             ("remove", MODEL_VERSION, "--yes"),
@@ -109,7 +109,7 @@ def test_a_change_to_a_version_prints_one_line(
 @pytest.mark.parametrize(
     ("args", "said"),
     [
-        (("label", "v2", "--clear"), f"Removed the label of {OTHER_VERSION}."),
+        (("label", "v2", "--clear"), f"Removed label from {OTHER_VERSION}."),
         (("remove", "v2", "--yes"), "Removed v2 from the registry."),
     ],
     ids=["clear", "remove"],

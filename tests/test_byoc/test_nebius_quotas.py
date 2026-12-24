@@ -104,7 +104,7 @@ class TestRegionQuotas:
             check(quotas)
 
         message = raised.value.message
-        assert "mk8s.cluster.count in eu-west1: needs 1, 0 free of 2" in message
+        assert "mk8s.cluster.count in eu-west1: requires 1, 0 available of 2" in message
         assert "Nothing was created" in message
         assert "vcpu" not in message
 
@@ -114,7 +114,7 @@ class TestRegionQuotas:
         with pytest.raises(
             click.ClickException,
             match=re.escape(
-                "compute.instance.non-gpu.vcpu in eu-west1: needs 4, 0 free of 0"
+                "compute.instance.non-gpu.vcpu in eu-west1: requires 4, 0 available of 0"
             ),
         ):
             check(quotas)
@@ -128,8 +128,8 @@ class TestRegionQuotas:
         with pytest.raises(
             click.ClickException,
             match=re.escape(
-                "storage.bucket.size.standard in eu-west1: needs 1001 GiB, "
-                "896 GiB free of 1024 GiB"
+                "storage.bucket.size.standard in eu-west1: requires 1001 GiB, "
+                "896 GiB available of 1024 GiB"
             ),
         ):
             check(quotas)
@@ -140,7 +140,7 @@ class TestRegionQuotas:
         with pytest.raises(
             click.ClickException,
             match=re.escape(
-                "iam.storageaccesspolicy.count in eu-west1: needs 2, 1 free of 10"
+                "iam.storageaccesspolicy.count in eu-west1: requires 2, 1 available of 10"
             ),
         ):
             check(quotas)
@@ -157,7 +157,7 @@ class TestRegionQuotas:
 
         message = raised.value.message
         assert "mk8s.cluster.count in eu-west1" in message
-        assert "compute.disk.size.network-ssd in eu-west1: needs 186 GiB" in message
+        assert "compute.disk.size.network-ssd in eu-west1: requires 186 GiB" in message
 
     def test_a_quota_nebius_has_no_allowance_for_is_not_checked(self) -> None:
         quotas = dict(FRESH_TENANT)
@@ -184,7 +184,7 @@ class TestRegionQuotas:
         with pytest.raises(
             click.ClickException,
             match=re.escape(
-                "compute.filesystem.size.network-ssd in eu-west1: needs 256 GiB"
+                "compute.filesystem.size.network-ssd in eu-west1: requires 256 GiB"
             ),
         ):
             nebius_terraform.require_region_quotas(spec, run=fake_nebius(quotas, []))

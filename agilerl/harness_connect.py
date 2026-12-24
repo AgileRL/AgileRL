@@ -17,9 +17,12 @@ AGENT_KEY_ENV = "ARENA_AGENT_KEY"
 PROVIDER = "arena"
 # The deployment picks the model, so every harness asks for this one.
 MODEL = "agent"
-OWN_CLUSTER = (
-    "The agent's URL is your cluster's edge, reachable only inside your network."
-)
+OWN_CLUSTER = "The agent's URL points to your cluster's edge and is reachable only from within your network."
+
+
+def valid_context(value: object) -> int | None:
+    """Return *value* when it is a positive int (excluding ``bool``), else ``None``."""
+    return value if type(value) is int and value > 0 else None
 
 
 @dataclass(frozen=True)
@@ -52,11 +55,14 @@ class Setup:
     files: dict[str, str]
 
 
-def claude_code_env(url: str, key: str | None) -> dict[str, str | None]:
+def claude_code_env(
+    url: str, key: str | None, context: int | None = None
+) -> dict[str, str | None]:
     """Claude Code's env: the agent as its Anthropic endpoint, and :data:`MODEL` for every model it asks for.
 
     :param url: The agent's URL; the Anthropic SDK adds ``/v1`` itself.
     :param key: The agent key, or ``None`` when it wasn't given.
+    :param context: Served model context window in tokens, or ``None`` if unknown.
     :return: The env variables.
     """
     models = (
@@ -67,7 +73,7 @@ def claude_code_env(url: str, key: str | None) -> dict[str, str | None]:
         "ANTHROPIC_DEFAULT_HAIKU_MODEL",
         "CLAUDE_CODE_SUBAGENT_MODEL",
     )
-    return {
+    env: dict[str, str | None] = {
         "ANTHROPIC_BASE_URL": url,
         "ANTHROPIC_AUTH_TOKEN": key,
         **dict.fromkeys(models, MODEL),
@@ -77,76 +83,107 @@ def claude_code_env(url: str, key: str | None) -> dict[str, str | None]:
         # Cleared so Claude Code doesn't also send the user's own Anthropic key to the agent.
         "ANTHROPIC_API_KEY": "",
     }
+    if context := valid_context(context):
+        max_output = 32_000
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(context)
+        env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(min(context // 8, max_output))
+    return env
 
 
-def harness_setup(harness: str, url: str, folder: Path, key: str | None) -> Setup:
-    """The env variables and files that point *harness* at the agent.
+def codex_setup(
+    base_url: str, folder: Path, key: str | None, context: int | None
+) -> Setup:
+    """Build Codex harness setup from the agent's ``/v1`` URL and optional context window."""
+    max_window = 272_000
+    window = f"model_context_window = {min(context, max_window)}\n" if context else ""
+    config = (
+        f'model = "{MODEL}"\n'
+        f"{window}"
+        f'model_provider = "{PROVIDER}"\n'
+        'web_search = "disabled"\n'
+        f"\n[model_providers.{PROVIDER}]\n"
+        f'name = "{PROVIDER}"\n'
+        f"base_url = {json.dumps(base_url)}\n"
+        f'env_key = "{AGENT_KEY_ENV}"\n'
+        'wire_api = "responses"\n'
+    )
+    return Setup(
+        {"CODEX_HOME": str(folder), AGENT_KEY_ENV: key}, {"config.toml": config}
+    )
 
-    :param harness: A name in :data:`HARNESSES`.
-    :param url: The agent's URL, without ``/v1``.
-    :param folder: The harness's directory under ``~/.arena/harnesses``.
-    :param key: The agent key, or ``None`` when it wasn't given.
-    :return: The setup; the key is in its env only.
-    """
-    base_url = f"{url}/v1"
-    if harness == "claude-code":
-        return Setup(claude_code_env(url, key), {})
-    if harness == "codex":
-        config = (
-            f'model = "{MODEL}"\n'
-            f'model_provider = "{PROVIDER}"\n'
-            'web_search = "disabled"\n'
-            f"\n[model_providers.{PROVIDER}]\n"
-            f'name = "{PROVIDER}"\n'
-            f"base_url = {json.dumps(base_url)}\n"
-            f'env_key = "{AGENT_KEY_ENV}"\n'
-            'wire_api = "responses"\n'
-        )
-        return Setup(
-            {"CODEX_HOME": str(folder), AGENT_KEY_ENV: key}, {"config.toml": config}
-        )
-    if harness == "hermes":
-        endpoint = {"provider": "custom", "model": MODEL, "base_url": base_url}
-        config = {
-            "model": {"default": MODEL, "provider": "custom", "base_url": base_url},
-            "auxiliary": {"vision": endpoint, "compression": endpoint},
-        }
-        env = {
-            "HERMES_HOME": str(folder),
-            "OPENAI_BASE_URL": base_url,
-            "OPENAI_API_KEY": key,
-        }
-        return Setup(env, {"config.yaml": yaml.safe_dump(config, sort_keys=False)})
-    if harness == "opencode":
-        config = {
-            "provider": {
-                PROVIDER: {
-                    "npm": "@ai-sdk/openai-compatible",
-                    "name": PROVIDER,
-                    "options": {
-                        "baseURL": base_url,
-                        "apiKey": f"{{env:{AGENT_KEY_ENV}}}",
-                    },
-                    "models": {MODEL: {"name": MODEL}},
-                }
-            },
-            "enabled_providers": [PROVIDER],
-            "model": f"{PROVIDER}/{MODEL}",
-            "small_model": f"{PROVIDER}/{MODEL}",
-        }
-        env = {"OPENCODE_CONFIG": str(folder / "opencode.json"), AGENT_KEY_ENV: key}
-        return Setup(env, {"opencode.json": json.dumps(config, indent=2) + "\n"})
+
+def hermes_setup(
+    base_url: str, folder: Path, key: str | None, context: int | None
+) -> Setup:
+    """Build Hermes harness setup from the agent's ``/v1`` URL and optional context window."""
+    endpoint = {"provider": "custom", "model": MODEL, "base_url": base_url}
+    model = {"default": MODEL, "provider": "custom", "base_url": base_url}
+    if context:
+        model["context_length"] = context
+    config = {
+        "model": model,
+        "auxiliary": {"vision": endpoint, "compression": endpoint},
+    }
+    env = {
+        "HERMES_HOME": str(folder),
+        "OPENAI_BASE_URL": base_url,
+        "OPENAI_API_KEY": key,
+    }
+    return Setup(env, {"config.yaml": yaml.safe_dump(config, sort_keys=False)})
+
+
+def opencode_setup(
+    base_url: str, folder: Path, key: str | None, context: int | None
+) -> Setup:
+    """Build opencode harness setup from the agent's ``/v1`` URL and optional context window."""
+    model = {"name": MODEL}
+    if context:
+        max_output = 32_000
+        output = min(context // 4, max_output)
+        model["limit"] = {"context": context, "output": output}
+    config = {
+        "provider": {
+            PROVIDER: {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": PROVIDER,
+                "options": {
+                    "baseURL": base_url,
+                    "apiKey": f"{{env:{AGENT_KEY_ENV}}}",
+                },
+                "models": {MODEL: model},
+            }
+        },
+        "enabled_providers": [PROVIDER],
+        "model": f"{PROVIDER}/{MODEL}",
+        "small_model": f"{PROVIDER}/{MODEL}",
+    }
+    env = {"OPENCODE_CONFIG": str(folder / "opencode.json"), AGENT_KEY_ENV: key}
+    return Setup(env, {"opencode.json": json.dumps(config, indent=2) + "\n"})
+
+
+def pi_setup(
+    base_url: str, folder: Path, key: str | None, context: int | None
+) -> Setup:
+    """Build pi harness setup from the agent's ``/v1`` URL and optional context window."""
+    model = {"id": MODEL}
+    if context:
+        max_output = 16_384
+        model["contextWindow"] = context
+        model["maxTokens"] = min(context // 8, max_output)
     models_config = {
         "providers": {
             PROVIDER: {
                 "baseUrl": base_url,
                 "api": "openai-completions",
                 "apiKey": AGENT_KEY_ENV,
-                "models": [{"id": MODEL}],
+                "models": [model],
             }
         }
     }
-    settings = {"defaultProvider": PROVIDER, "defaultModel": MODEL}
+    settings: dict[str, object] = {"defaultProvider": PROVIDER, "defaultModel": MODEL}
+    if context:
+        # pi triggers compaction when remaining tokens drop below reserveTokens.
+        settings["compaction"] = {"reserveTokens": context // 4}
     return Setup(
         {"PI_CODING_AGENT_DIR": str(folder), AGENT_KEY_ENV: key},
         {
@@ -154,6 +191,30 @@ def harness_setup(harness: str, url: str, folder: Path, key: str | None) -> Setu
             "settings.json": json.dumps(settings, indent=2) + "\n",
         },
     )
+
+
+def harness_setup(
+    harness: str, url: str, folder: Path, key: str | None, context: int | None
+) -> Setup:
+    """The env variables and files that point *harness* at the agent.
+
+    :param harness: A name in :data:`HARNESSES`.
+    :param url: The agent's URL, without ``/v1``.
+    :param folder: The harness's directory under ``~/.arena/harnesses``.
+    :param key: The agent key, or ``None`` when it wasn't given.
+    :param context: Served model context window in tokens, or ``None`` if unknown.
+    :return: The setup; the key is in its env only.
+    """
+    context = valid_context(context)
+    if harness == "claude-code":
+        return Setup(claude_code_env(url, key, context), {})
+    setups = {
+        "codex": codex_setup,
+        "hermes": hermes_setup,
+        "opencode": opencode_setup,
+        "pi": pi_setup,
+    }
+    return setups[harness](f"{url}/v1", folder, key, context)
 
 
 def env_lines(env: dict[str, str | None], shell: str) -> list[str]:

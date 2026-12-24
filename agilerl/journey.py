@@ -39,28 +39,30 @@ def next_step(state: JourneyState) -> NextStep:
         return NextStep("sign in", ("arena login",))
     if state.agent is None:
         return NextStep(
-            "create an agent, or pick one",
+            "create or select an agent",
             ("arena agent create -f agent.yaml", "arena agent use NAME"),
         )
     if state.serving is None:
-        return NextStep("serve it", ("arena agent deploy",))
+        return NextStep("deploy the agent", ("arena agent deploy",))
     if state.serving == "Stopped":
-        return NextStep("serve it again", ("arena agent start",))
+        return NextStep("start the stopped deployment", ("arena agent start",))
     if state.serving == "Serving" and state.unreachable_reason:
         return NextStep(
-            f"calls can't reach it yet. {state.unreachable_reason} Fix the cluster's edge, then check it",
+            f"requests cannot reach the deployment yet. {state.unreachable_reason} Fix the cluster edge, then check status",
             ("arena agent show",),
         )
     if state.serving == "Serving":
         return NextStep(
-            "call it with an agent key from the UI, then look at its live traces",
+            "call the agent using an agent key from the UI, then inspect its live traces",
             (
                 "arena agent endpoint",
                 "arena agent datasets preview traffic",
                 "arena agent train -f run.yaml --quote",
             ),
         )
-    return NextStep(f"its deployment is {state.serving}", ("arena agent show",))
+    return NextStep(
+        f"deployment is {state.serving}; check status", ("arena agent show",)
+    )
 
 
 def show_welcome(

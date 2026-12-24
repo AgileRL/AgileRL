@@ -127,8 +127,6 @@ def supported_kubernetes_version(value: str) -> str:
         msg = f"must be a Kubernetes release such as {minimum}, not {value!r}."
         raise ValueError(msg)
     if (int(parts[0]), int(parts[1])) < MIN_KUBERNETES_VERSION:
-        msg = (
-            f"must be Kubernetes {minimum} or later, the oldest release Arena runs on."
-        )
+        msg = f"must be Kubernetes {minimum} or later (minimum version supported by Arena)."
         raise ValueError(msg)
     return stripped

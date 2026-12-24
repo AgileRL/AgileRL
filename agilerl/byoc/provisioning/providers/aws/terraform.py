@@ -318,8 +318,9 @@ def provision_tfstate_user(
         _delete_access_key(user_name, access_key_id, run)
     if older:
         click.echo(
-            f"Deleted {len(older)} older Terraform state access key(s) of IAM user "
-            f"{user_name!r}; a folder that saved one makes a new key on its next run."
+            f"Deleted {len(older)} older Terraform state access key(s) for IAM user "
+            f"{user_name!r}; any working directory using a deleted key will generate "
+            "a new one on its next run."
         )
     credentials = _create_access_key(user_name, run=run)
     _wait_for_access_key(credentials, spec.aws_cloud().region, run=run)

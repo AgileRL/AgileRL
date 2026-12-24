@@ -33,14 +33,14 @@ from agilerl.choices import (
     trace_window,
 )
 from agilerl.client import ArenaClient, segment
-from agilerl.config import AGENT_ENV, resolve_agent, saved_agent
+from agilerl.config import AGENT_ENV, resolve_agent, saved_agent, saved_agent_name
 from agilerl.exceptions import (
     ArenaConfigError,
     ArenaError,
     ArenaRouteMissingError,
     ArenaValidationError,
 )
-from agilerl.formatting import money
+from agilerl.formatting import money, printable
 from agilerl.manifest_flags import (
     bundled_schema,
     cached_schema,
@@ -102,7 +102,7 @@ class SectionedGroup(click.Group):
             rows = [
                 (
                     name,
-                    f"Another name for '{self.commands[name].name}'."
+                    f"Alias for '{self.commands[name].name}'."
                     if self.commands[name].name != name
                     else self.commands[name].get_short_help_str(limit),
                 )
@@ -141,7 +141,7 @@ class RootGroup(SectionedGroup):
             _, _, command = exc.ctx.command_path.partition(" ")
             takes_value = isinstance(misplaced, click.Option) and not misplaced.is_flag
             shown = exc.option_name + (" VALUE" if takes_value else "")
-            msg = f"{exc.option_name} goes before the command: arena {shown} {command}"
+            msg = f"{exc.option_name} must be placed before the command: arena {shown} {command}"
             raise click.UsageError(msg, exc.ctx) from exc
 
 
@@ -220,9 +220,9 @@ def yes_option(func: F) -> F:
     :param func: The command callback; it takes ``yes: bool``.
     :return: The decorated callback.
     """
-    return click.option(
-        "--yes", "-y", is_flag=True, help="Don't ask for confirmation."
-    )(func)
+    return click.option("--yes", "-y", is_flag=True, help="Skip confirmation prompts.")(
+        func
+    )
 
 
 def yes_unneeded_option(func: F) -> F:
@@ -236,7 +236,7 @@ def yes_unneeded_option(func: F) -> F:
         "-y",
         is_flag=True,
         expose_value=False,
-        help="Accepted for scripts; this command never asks.",
+        help="Accepted for script compatibility; this command does not prompt for confirmation.",
     )(func)
 
 
@@ -263,15 +263,15 @@ def window_options(end_flag: str) -> Callable[[F], F]:
             "end",
             type=hour,
             default=None,
-            help="Only conversations that started before this whole hour, UTC.",
+            help="Include only conversations that started before this whole hour (UTC).",
         )
         start_option = click.option(
             "--from",
             "start",
             type=hour,
             default=None,
-            help="Only conversations that started at or after this whole hour, UTC, "
-            f"e.g. 2026-12-01T09:00. Give it with {end_flag}.",
+            help="Include only conversations that started at or after this whole hour (UTC), "
+            f"e.g. 2026-12-01T09:00. Must be paired with {end_flag}.",
         )
         return cast("F", start_option(end_option(wrapper)))
 
@@ -352,17 +352,19 @@ def url_change_line(current: str | None, new: str | None) -> str:
     """
     if new is None:
         moved = (
-            "The agent moves to a cluster with no published address, so it has no URL "
-            "until that cluster's edge is published."
+            "The agent will move to a cluster with no published address, so it will "
+            "have no URL until that cluster's edge is published."
         )
         return (
-            f"{moved} Callers using {current} stop reaching it." if current else moved
+            f"{moved} Callers using {current} will no longer be able to reach it."
+            if current
+            else moved
         )
     if current is None:
-        return f"The agent's URL becomes {new}."
+        return f"The agent's URL will become {new}."
     return (
-        f"The agent's URL changes from {current} to {new}. "
-        f"Callers using {current} stop reaching it once {new} takes over."
+        f"The agent's URL will change from {current} to {new}. "
+        f"Callers using {current} will no longer be able to reach it once {new} is active."
     )
 
 
@@ -377,11 +379,11 @@ def shorter_context_line(check: dict | None) -> str | None:
     candidate = check["candidate"]["contextTokens"]
     current = check["current"]["contextTokens"]
     return (
-        f"This version serves at {candidate:,} tokens; the agent serves at {current:,} now. "
-        f"Calls longer than {candidate:,} tokens will be refused. "
-        "To serve longer calls, deploy it with --max-context-length and "
-        "either --resource-class or --gpu-type, up to its base model's context. "
-        "Without either, Arena can keep the live engine, which rejects a context override."
+        f"This version has a {candidate:,}-token context limit (currently {current:,} tokens); "
+        f"requests exceeding {candidate:,} tokens will be rejected. "
+        "To allow longer requests, deploy with --max-context-length and either "
+        "--resource-class or --gpu-type (up to the base model's context limit). "
+        "Otherwise, Arena may reuse the live engine, which rejects context overrides."
     )
 
 
@@ -404,15 +406,15 @@ def resend_confirming_price(
     price = unconfirmed_price(refusal)
     if price is None:
         raise refusal
-    print_text(f"This deployment bills {money(price)} an hour on GPUs.", err=True)
-    confirm(f"Start billing at {money(price)} an hour?", yes)
+    print_text(f"This GPU deployment is billed at {money(price)} per hour.", err=True)
+    confirm(f"Start billing at {money(price)} per hour?", yes)
     try:
         return client.request("POST", path, json=confirmed(body, price))
     except ArenaValidationError as moved:
         new_price = unconfirmed_price(moved)
         if new_price is None:
             raise
-        msg = f"The price moved to {money(new_price)} an hour. Run the command again to confirm it."
+        msg = f"The hourly price changed to {money(new_price)} per hour. Run the command again to confirm."
         raise ArenaConfigError(msg) from moved
 
 
@@ -435,7 +437,7 @@ def post_confirming_price(
             reply = resend_confirming_price(client, path, body, exc, yes)
         else:
             print_text(url_change_line(*urls), err=True)
-            confirm("Go ahead?", yes)
+            confirm("Continue with this URL change?", yes)
             body = {**body, "confirmUrlChange": True}
             try:
                 reply = client.request("POST", path, json=body)
@@ -445,7 +447,10 @@ def post_confirming_price(
         print_text(warning, err=True)
     check = reply.get("featureCheck")
     if check is not None and "images" in check["warnings"]:
-        print_text("This version doesn't read images; the agent does now.", err=True)
+        print_text(
+            "This version does not support image inputs; the current deployment does.",
+            err=True,
+        )
     context = shorter_context_line(check)
     if context is not None:
         print_text(context, err=True)
@@ -459,7 +464,7 @@ def follow_deployment(agent: str, deployment_id: str) -> str:
     :param deployment_id: The deployment's id.
     :return: The sentence that names the command.
     """
-    return f"'arena agent deployments show {deployment_id} --agent {agent}' shows when it serves."
+    return f"Run 'arena agent deployments show {deployment_id} --agent {agent}' to check when it is serving."
 
 
 def emit_deployment(agent: str, reply: dict, follow: str | None = None) -> None:
@@ -591,7 +596,7 @@ class CallbackWithoutSubcommand(click.Command):
             and ctx.get_parameter_source(param.name) is ParameterSource.COMMANDLINE
         ]
         if given:
-            msg = f"Put {', '.join(given)} after {ctx.invoked_subcommand}."
+            msg = f"Pass {', '.join(given)} after {ctx.invoked_subcommand}."
             raise click.UsageError(msg, ctx)
         return None
 
@@ -624,7 +629,7 @@ def page_options(command: Callable[..., None]) -> Callable[..., None]:
         "--page-size", type=click.IntRange(1, 200), default=None, help="Rows per page."
     )
     cursor = click.option(
-        "--cursor", default=None, help="The next cursor a previous page printed."
+        "--cursor", default=None, help="Pagination cursor returned by a previous page."
     )
     return cursor(page_size(command))
 
@@ -706,7 +711,6 @@ def paged_id(
     name_key: str,
     noun: str,
     params: dict[str, str | int] | None = None,
-    alias_key: str | None = None,
 ) -> str:
     """The id of the row ``ref`` names on a paged list route; an id is used as given.
 
@@ -716,14 +720,13 @@ def paged_id(
     :param name_key: The field that holds a row's name.
     :param noun: What a row is, for the error.
     :param params: The list route's filters, if any.
-    :param alias_key: A second field that names a row, when no row has the name.
     :return: The id.
     :raises ArenaConfigError: No row has the name, or several do.
     """
     if is_ulid(ref):
         return ref
     rows = every_row(client, path, params)
-    return find_row(ref, rows, name_key, noun, alias_key=alias_key)["id"]
+    return find_row(ref, rows, name_key, noun)["id"]
 
 
 def live_key_id(client: ArenaClient, path: str, key: str, noun: str) -> str:
@@ -748,12 +751,23 @@ def agent_id(client: ArenaClient, ref: str) -> str:
     :param client: The client.
     :param ref: An agent id, name or slug.
     :return: The agent's id.
-    :raises ArenaConfigError: No agent or several share the name, or Arena can't list agents yet.
+    """
+    return ref if is_ulid(ref) else agent_row(client, ref)["id"]
+
+
+def agent_row(client: ArenaClient, ref: str) -> dict:
+    """Look up an agent row by name or slug from the agents list.
+
+    :param client: Arena API client.
+    :param ref: Agent name or slug.
+    :return: Matching agent row.
+    :raises ArenaConfigError: No match, ambiguous match, or server cannot list agents.
     """
     try:
-        return paged_id(client, "agents", ref, "name", "agent", alias_key="slug")
+        rows = every_row(client, "agents")
+        return find_row(ref, rows, "name", "agent", alias_key="slug")
     except ArenaRouteMissingError as exc:
-        msg = f"This Arena server can't look up agents by name yet; use the agent's id, not {ref!r}."
+        msg = f"This Arena server does not support agent lookup by name yet; pass the agent ID instead of {ref!r}."
         raise ArenaConfigError(msg) from exc
 
 
@@ -761,7 +775,7 @@ agent_option = click.option(
     "--agent",
     "agent_flag",
     default=None,
-    help=f"Agent id, or a name or slug looked up once; else {AGENT_ENV}, else the saved agent.",
+    help=f"Agent ID, name, or slug (names and slugs are resolved via lookup). Falls back to {AGENT_ENV}, then the saved agent.",
 )
 
 
@@ -773,7 +787,7 @@ def print_chosen(noun: str, ref: str, found: str) -> None:
     :param found: Its id.
     """
     if not json_output_enabled():
-        shown = found if found == ref else f"{escape(ref)} ({found})"
+        shown = found if found == ref else f"{escape(printable(ref))} ({found})"
         error_console.print(f"{noun}: {shown}")
 
 
@@ -789,6 +803,8 @@ def chosen_agent(flag: str | None) -> str:
         settings = click.get_current_context().find_object(Settings)
         with arena(settings) as client:
             agent = agent_id(client, ref)
+    if agent == ref == saved_agent():
+        ref = saved_agent_name() or ref
     print_chosen("agent", ref, agent)
     return agent
 
@@ -913,16 +929,17 @@ def unshare(
         if item["ownerAgentId"] == agent:
             linked = ", ".join(link["agentId"] for link in item["sharedWith"])
             msg = f"This agent owns {name}. " + (
-                f"Pass --from AGENT; it is shared with: {linked}."
+                f"Pass --from AGENT to revoke access; currently shared with: {linked}."
                 if linked
-                else "It isn't shared with another agent."
+                else "It is not shared with any other agent."
             )
             raise click.UsageError(msg)
         loser = agent
     else:
         loser = agent_id(client, from_agent)
     confirm(
-        f"Stop sharing {name} with {from_agent or agent}? That agent loses access.", yes
+        f"Stop sharing {name} with {from_agent or agent}? That agent will lose access.",
+        yes,
     )
     client.request("DELETE", agent_path(loser, kind, item_id, "link"))
     emit_done(f"Unshared {name}.", unshared=name)

@@ -235,13 +235,16 @@ def require_caller_account(
     profile = os.getenv("AWS_PROFILE")
     default_profile = os.getenv("AWS_DEFAULT_PROFILE")
     if profile and default_profile and profile != default_profile:
-        msg = "Set only one AWS profile or use the same value for both AWS profile variables."
+        msg = (
+            "Set only one of AWS_PROFILE or AWS_DEFAULT_PROFILE, or set both to "
+            "the same value."
+        )
         raise click.ClickException(msg)
     if (profile or default_profile) and any(
         os.getenv(name)
         for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
     ):
-        msg = "Choose an AWS profile or environment credentials before running this command."
+        msg = "Use either an AWS profile or AWS environment credentials, not both."
         raise click.ClickException(msg)
     identity = run_aws_json(["sts", "get-caller-identity", "--output", "json"], run)
     caller = str(identity.get("Account", ""))
@@ -254,8 +257,8 @@ def require_caller_account(
         raise click.ClickException(msg)
     if isinstance(arn, str) and f":sts::{caller}:federated-user/" in arn:
         msg = (
-            "Use an AWS IAM user or an assumed IAM role. EKS cannot give an access "
-            "entry to an STS GetFederationToken session."
+            "Use an AWS IAM user or an assumed IAM role. EKS cannot create an access "
+            "entry for an STS GetFederationToken session."
         )
         raise click.ClickException(msg)
     if not isinstance(arn, str) or not re.fullmatch(
@@ -266,15 +269,15 @@ def require_caller_account(
         raise click.ClickException(msg)
     if cluster_teardown and arn.endswith(f":user/{PROVISIONER_USER}"):
         msg = (
-            "The shared byoc-provisioner user cannot finish deleting cluster IAM roles. "
-            "Select a same-account cleanup identity with EKS access and IAM cleanup rights."
+            "The shared byoc-provisioner user cannot delete cluster IAM roles. "
+            "Select a same-account identity with EKS access and IAM cleanup permissions."
         )
         raise click.ClickException(msg)
     if account_id is not None and caller != account_id:
         msg = (
-            f"This cluster is for AWS account {account_id}, but your AWS login "
-            f"is in account {caller}. Sign in to account {account_id} and run "
-            "the command again."
+            f"This cluster belongs to AWS account {account_id}, but the current AWS "
+            f"credentials are for account {caller}. Sign in to account {account_id} "
+            "and rerun the command."
         )
         raise click.ClickException(msg)
     return caller
@@ -354,8 +357,9 @@ def _ensure_profile_key(region: str, run: AwsRun) -> None:
         return
     if len(metadata) >= 2:
         msg = (
-            f"IAM user {PROVISIONER_USER!r} already has two access keys and "
-            f"neither is in AWS profile {PROVISIONER_PROFILE!r}. Delete one."
+            f"IAM user {PROVISIONER_USER!r} already has two access keys, and neither "
+            f"matches AWS profile {PROVISIONER_PROFILE!r}. Delete an unused key and "
+            "retry."
         )
         raise click.ClickException(msg)
     created = run_aws_json(

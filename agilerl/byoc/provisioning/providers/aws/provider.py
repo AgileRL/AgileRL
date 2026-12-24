@@ -482,7 +482,7 @@ class AwsProvider:
             return None
         vpc_id = terraform_outputs.get("vpc_id")
         if not isinstance(vpc_id, str) or not vpc_id:
-            msg = "Terraform did not return the VPC id."
+            msg = "Terraform did not return the VPC ID."
             raise click.ClickException(msg)
         values = _aws_values(spec)
         # Pinned kubeconfig is deleted with its directory. The webhook CA stays beside the durable one.
@@ -577,7 +577,7 @@ class AwsProvider:
         runner = query.runner
         delete_storage = query.delete_storage
         _aws_values(spec)
-        click.echo("Deleting IAM as the calling AWS user.")
+        click.echo("Deleting cluster IAM resources using the calling AWS identity.")
         storage_user = f"{spec.name}-storage"
         # IAM refuses to delete a user that still has keys Terraform does not track.
         if delete_storage and iam_user_exists(storage_user, run=subprocess.run):

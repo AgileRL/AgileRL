@@ -79,23 +79,26 @@ def test_a_vertex_provider_and_location_make_an_own_key_judge_with_no_key() -> N
 @pytest.mark.parametrize(
     ("args", "error"),
     [
-        ((None, "openai", None, "KEY", NO_LIMITS), "need --judge-model"),
-        ((None, None, None, None, NO_LIMITS, "us-east-1"), "need --judge-model"),
-        (("m", None, None, None, NO_LIMITS, "us-east-1"), "need --judge-provider"),
-        (("m", "bedrock", None, None, NO_LIMITS), "needs --judge-region"),
-        (("m", "bedrock", None, "KEY", NO_LIMITS, "us-east-1"), "needs --judge-region"),
-        (("m", "vertex", None, None, NO_LIMITS), "needs --judge-region"),
+        ((None, "openai", None, "KEY", NO_LIMITS), "require --judge-model"),
+        ((None, None, None, None, NO_LIMITS, "us-east-1"), "require --judge-model"),
+        (("m", None, None, None, NO_LIMITS, "us-east-1"), "require --judge-provider"),
+        (("m", "bedrock", None, None, NO_LIMITS), "requires --judge-region"),
+        (
+            ("m", "bedrock", None, "KEY", NO_LIMITS, "us-east-1"),
+            "requires --judge-region",
+        ),
+        (("m", "vertex", None, None, NO_LIMITS), "requires --judge-region"),
         (
             ("m", "openai", None, "KEY", NO_LIMITS, "us-east-1"),
-            "for a bedrock or vertex judge only",
+            "only valid for bedrock or vertex judges",
         ),
         (
             (None, None, None, None, {**NO_LIMITS, "max_output_tokens": 512}),
-            "need --judge-model",
+            "require --judge-model",
         ),
-        (("m", None, None, "KEY", NO_LIMITS), "need --judge-provider"),
-        (("m", None, "https://x.test", None, NO_LIMITS), "need --judge-provider"),
-        (("m", "openai", None, None, NO_LIMITS), "needs --judge-key-secret"),
+        (("m", None, None, "KEY", NO_LIMITS), "require --judge-provider"),
+        (("m", None, "https://x.test", None, NO_LIMITS), "require --judge-provider"),
+        (("m", "openai", None, None, NO_LIMITS), "requires --judge-key-secret"),
     ],
 )
 def test_refuses_flags_that_cannot_describe_one_judge(
@@ -416,7 +419,7 @@ def test_a_failed_part_aborts_the_upload_and_deletes_the_dataset(
         "fileName": "big.csv",
         "uploadId": "u1",
     }
-    assert "The store refused a part: HTTP 500." in result.output
+    assert "Upload storage rejected a part (HTTP 500)." in result.output
     assert "No dataset was created." in result.output
 
 
@@ -603,7 +606,7 @@ def test_share_refuses_a_dataset_name_the_agent_does_not_have(
     )
 
     assert result.exit_code != 0
-    assert "No dataset is named or numbered 'missing'" in result.output
+    assert "No dataset found with ID or name 'missing'" in result.output
     assert fake.sent() == []
 
 
@@ -794,7 +797,7 @@ def test_rebuild_image_posts_the_versions_sandbox_image_and_names_the_version(
     assert [(r.method, r.url.path, dict(r.url.params)) for r in sent] == [
         ("POST", f"{VERSION_PATH}/sandbox-image", {})
     ]
-    assert result.stdout == "Rebuilding v1's sandbox image.\n"
+    assert result.stdout == "Rebuilding the sandbox image for version v1.\n"
 
 
 def test_rebuild_image_compute_names_the_one_compute_to_build(
@@ -947,8 +950,8 @@ def test_env_config_path_that_does_not_exist_is_a_usage_error_with_no_request(
 # Uploads that lose an answer: the promises of docs/design/upload-recovery.md.
 
 KEPT = (
-    f"so Arena may still store the file. Dataset {DATASET} was kept. "
-    "Check it with 'arena agent datasets show'. If it still has no file after "
+    f"the file may still be stored on Arena. Dataset {DATASET} was kept. "
+    "Check it with 'arena agent datasets show'; if it still has no file after "
     "5 minutes, delete it and upload again."
 )
 
@@ -1000,7 +1003,7 @@ def test_three_uncertain_sends_keep_the_dataset(
     assert result.exit_code == 1
     assert fake.steps() == ["create", *["file", "read"] * 3]
     assert waits == [0.25, 0.5]
-    assert f"The file upload timed out, {KEPT}" in printed(result)
+    assert f"The file upload timed out; {KEPT}" in printed(result)
     assert "No dataset was created" not in result.output
 
 
@@ -1644,7 +1647,9 @@ def test_ctrl_c_keeps_a_dataset_only_when_its_file_may_be_stored(
     assert fake.steps().count(step) == 1
     assert ("abort" in fake.steps(), "delete" in fake.steps()) == (not kept, not kept)
     assert (f"Dataset {DATASET} was kept" in printed(result)) == kept
-    assert ("was interrupted, so Arena may still store" in printed(result)) == kept
+    assert (
+        "was interrupted; the file may still be stored on Arena" in printed(result)
+    ) == kept
 
 
 # `interrupted_wait` is the wait Ctrl-C comes in, the first being 1; at 0 it comes in a request.
@@ -1692,7 +1697,7 @@ def test_ctrl_c_while_settling_a_send_keeps_the_dataset(
     assert "delete" not in fake.steps()
     assert fake.steps().count(step) == len(sends)
     assert f"Dataset {DATASET} was kept" in printed(result)
-    assert "was interrupted, so Arena may still store" in printed(result)
+    assert "was interrupted; the file may still be stored on Arena" in printed(result)
 
 
 # Makes what stops the program: Ctrl-C, or `sys.exit` in a signal handler.
@@ -2073,6 +2078,8 @@ def run_live(
     def fake(request: httpx.Request) -> httpx.Response:
         if request.url.path == f"/api/agents/{AGENT}/datasets":
             return httpx.Response(200, json=[{"id": DATASET, "name": "traffic"}])
+        if request.url.path == DATASET_PATH:
+            return httpx.Response(200, json={**DATASET_VIEW, "name": "traffic"})
         assert request.url.path == f"{DATASET_PATH}/{route}"
         return httpx.Response(200, json=body)
 
@@ -2095,7 +2102,7 @@ def left_out_lines(
     """The stderr lines of a live ``route`` whose page left out ``left_out``, once stdout has no such line."""
     result = run_live(monkeypatch, route, {**page, "skippedByReason": left_out})
     assert result.exit_code == 0, result.output
-    assert "Left out:" not in result.stdout
+    assert "Omitted:" not in result.stdout
     return [line.strip() for line in result.stderr.splitlines()]
 
 
@@ -2105,8 +2112,8 @@ def test_one_left_out_conversation_and_one_side_call_are_singular(
 ) -> None:
     lines = left_out_lines(monkeypatch, route, page, {"no_content": 1, "side_call": 1})
 
-    assert "Left out: 1 conversation with no usable reply" in lines
-    assert "Left out: 1 side call your agent's harness made for itself" in lines
+    assert "Omitted: 1 conversation with no usable reply" in lines
+    assert "Omitted: 1 side call generated internally by the agent harness" in lines
     output = "\n".join(lines)
     assert "1 conversations" not in output
     assert "1 side calls" not in output
@@ -2118,8 +2125,8 @@ def test_many_left_out_conversations_and_side_calls_are_plural(
 ) -> None:
     lines = left_out_lines(monkeypatch, route, page, {"no_content": 11, "side_call": 7})
 
-    assert "Left out: 11 conversations with no usable reply" in lines
-    assert "Left out: 7 side calls your agent's harness made for itself" in lines
+    assert "Omitted: 11 conversations with no usable reply" in lines
+    assert "Omitted: 7 side calls generated internally by the agent harness" in lines
 
 
 @LIVE_PAGES
@@ -2133,17 +2140,19 @@ def test_each_known_left_out_reason_reads_as_a_phrase(
         {"error_or_cancelled": 1, "invalid": 2, "with_images": 1},
     )
 
-    assert "Left out: 1 conversation that ended in an error or a cancellation" in lines
-    assert "Left out: 2 conversations that couldn't be read as a conversation" in lines
-    assert "Left out: 1 conversation that included images" in lines
+    assert "Omitted: 1 conversation that ended in an error or cancellation" in lines
+    assert (
+        "Omitted: 2 conversations that could not be parsed as a conversation" in lines
+    )
+    assert "Omitted: 1 conversation containing images" in lines
 
 
 @LIVE_PAGES
 @pytest.mark.parametrize(
     ("count", "line"),
     [
-        (1, "Left out: 1 conversation (new_reason)"),
-        (1234, "Left out: 1,234 conversations (new_reason)"),
+        (1, "Omitted: 1 conversation (new_reason)"),
+        (1234, "Omitted: 1,234 conversations (new_reason)"),
     ],
     ids=["singular", "plural"],
 )

@@ -106,7 +106,7 @@ def release_volumes(kubeconfig_path: Path, run: KubectlRun = subprocess.run) -> 
     if listed.returncode != 0:
         click.echo(
             "Could not list the cluster's volume claims, so their EBS volumes may "
-            "outlive it; look for them in EC2.",
+            "remain after deletion. Check EC2 for leftover volumes.",
             err=True,
         )
         return
@@ -144,6 +144,7 @@ def release_volumes(kubeconfig_path: Path, run: KubectlRun = subprocess.run) -> 
     ]
     if ebs:
         click.echo(
-            f"These EBS volumes outlive the cluster; delete them in EC2: {', '.join(ebs)}.",
+            "These EBS volumes were not deleted with the cluster; delete them in "
+            f"EC2: {', '.join(ebs)}.",
             err=True,
         )

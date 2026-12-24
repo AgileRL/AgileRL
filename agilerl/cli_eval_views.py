@@ -238,7 +238,7 @@ def quote_note(line: dict) -> str:
     notes = [
         "scores the compared version" if line["forComparison"] else "",
         "reuses an earlier run" if line["reusedEvalRunId"] else "",
-        "no price yet" if line["estimateUsd"] is None else "",
+        "not yet priced" if line["estimateUsd"] is None else "",
         window(scored["from"], scored["to"]) if scored else "",
     ]
     return ", ".join(filter(None, notes))

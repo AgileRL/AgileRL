@@ -49,7 +49,8 @@ def mark_post_apply_complete(state_dir: Path) -> None:
 def live_work_unknown() -> bool:
     """Stop: the caller of ``provision`` gave no way to ask Arena about live work."""
     msg = (
-        "Can't tell whether work is live on the cluster, so its access stays as it is."
+        "Cannot determine whether workloads are active on the cluster; "
+        "leaving cluster access unchanged."
     )
     raise click.ClickException(msg)
 
@@ -75,11 +76,11 @@ def echo_imports_to_forget(
 ) -> None:
     """Say which imported resources Terraform still has to forget, and how."""
     click.echo(
-        f"Terraform couldn't forget the resources this run imported ({reason}). "
-        f"Before running module {pinned} again, run `terraform state rm` in "
-        f"{work_dir} for any of these it lists: {', '.join(sorted(candidates))}. "
-        "If Terraform says the state is locked, run "
-        "`terraform force-unlock <lock id>` there first.",
+        f"Failed to remove newly imported resources from Terraform state ({reason}). "
+        f"Before rerunning module {pinned}, run `terraform state rm` in {work_dir} "
+        "for any of the following addresses present in state: "
+        f"{', '.join(sorted(candidates))}. If the state is locked, run "
+        "`terraform force-unlock <lock id>` in that directory first.",
         err=True,
     )
 
@@ -361,14 +362,15 @@ class ClusterProvisioner:
             f"  {address} ({change})" for address, change in deletions.items()
         )
         moved_from = "" if pinned is None else f" from {pinned}"
-        keeps = "" if pinned is None else f"The cluster keeps module {pinned}. "
+        keeps = (
+            "" if pinned is None else f"The cluster remains pinned to module {pinned}. "
+        )
         msg = (
             f"Upgrading the cluster module{moved_from} to "
-            f"{self.runner.module_version} deletes or replaces these resources, "
-            f"so it stopped before applying them:\n{listed}\n"
-            f"{keeps}The plan is in {work_dir / PLAN_FILE}. To apply it anyway, "
-            "read the plan, then run again with --module-version "
-            f"{self.runner.module_version}."
+            f"{self.runner.module_version} would delete or replace the following "
+            f"resources; aborting before apply:\n{listed}\n"
+            f"{keeps}Saved plan: {work_dir / PLAN_FILE}. Review the plan and rerun "
+            f"with --module-version {self.runner.module_version} to apply it."
         )
         raise click.ClickException(msg)
 

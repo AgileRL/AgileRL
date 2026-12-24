@@ -37,8 +37,8 @@ JOB_NETWORK_OPTIONAL_KEYS = frozenset({"egress", "regions"})
 # The on-demand vCPU quotas GPU job VMs count against: P, and G and VT.
 GPU_QUOTA_CODES = ("L-417A185B", "L-DB2E81BA")
 UPGRADE_HINT = (
-    " Clusters whose jobs run on per-job VMs need module 2.0.0 or later, which "
-    "grants the name prefix Arena names: run the command again with "
+    " Clusters using per-job VMs require module 2.0.0 or later (which grants "
+    "permissions for the Arena-assigned name prefix). Rerun the command with "
     "--module-version 2.0.0."
 )
 # The provisioner tags everything it makes with its name prefix, and as its own.

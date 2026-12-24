@@ -63,7 +63,7 @@ ROLLOUT_TIMEOUT = "10m"
 ACCESS_CHECK_SECONDS = 120.0
 ACCESS_CHECK_PAUSE_SECONDS = 5.0
 # The provisioner's first check, as its failure names it.
-SIGN_IN = "sign in"
+SIGN_IN = "authenticate"
 # How Nebius says it doesn't accept a key: it is deleted, deactivated or brand new,
 # or the private key is wrong. InvalidArgument, the code of both, covers other errors.
 KEY_REFUSED = re.compile(
@@ -121,8 +121,8 @@ def ensure_ephemeral_regions(
         regions.append(cloud.region)
     if not regions:
         msg = (
-            f"Tenant {cloud.tenant_id!r} has no default projects and "
-            "nebius.region is unset, so there is no ephemeral region to ensure."
+            f"Tenant {cloud.tenant_id!r} has no default projects and nebius.region "
+            "is unset, so no ephemeral regions can be configured."
         )
         raise click.ClickException(msg)
     click.echo(f"Ensuring ephemeral Nebius projects for {', '.join(regions)}.")
@@ -190,7 +190,7 @@ class InstalledProvisioner:
         )
         if result.returncode != 0:
             reason = credential_error_detail(result.stderr)
-            msg = f"Could not read the Secret {NEBIUS_CREDENTIALS_SECRET}{reason}."
+            msg = f"Could not read Secret {NEBIUS_CREDENTIALS_SECRET}{reason}."
             raise click.ClickException(msg)
         if not result.stdout.strip():
             return None
@@ -235,9 +235,7 @@ class InstalledProvisioner:
         try:
             self._kubectl(*wait, deployment, f"--timeout={ROLLOUT_TIMEOUT}")
         except click.ClickException as exc:
-            msg = (
-                f"The cluster's provisioner ({deployment}) isn't running. {exc.message}"
-            )
+            msg = f"Cluster provisioner ({deployment}) is not running. {exc.message}"
             raise ProvisionerNotRunningError(msg) from exc
 
     def missing_access(self, access: ProvisionerAccess) -> MissingAccess | None:
@@ -245,13 +243,13 @@ class InstalledProvisioner:
         tenant = ["--parent-id", access.tenant_id]
         reads = [
             (SIGN_IN, ["iam", "whoami"]),
-            ("list the tenant's projects", ["iam", "v2", "project", "list", *tenant]),
+            ("list tenant projects", ["iam", "v2", "project", "list", *tenant]),
             ("read quotas", ["quotas", "quota-allowance", "list", *tenant]),
             ("read capacity", ["capacity", "resource-advice", "list", *tenant]),
         ]
         reads += [
             (
-                f"list the VMs in {project_id}",
+                f"list VMs for project {project_id}",
                 ["compute", "instance", "list", "--parent-id", project_id],
             )
             for project_id in access.region_project_ids
@@ -306,17 +304,17 @@ class InstalledProvisioner:
         :raises click.ClickException: When the new pod can't do all it needs.
         """
         click.echo(
-            "Restarting the cluster's provisioner with its own Nebius key. This "
-            "can take several minutes."
+            "Restarting the cluster provisioner with its Nebius service account key. "
+            "This may take several minutes."
         )
         self.restart()
         missing = self.wait_for_access(access)
         if missing is not None:
-            msg = f"The restarted provisioner can't {missing.what} in Nebius."
+            msg = f"The restarted provisioner cannot {missing.what} in Nebius."
             if kept and missing.key_refused:
                 msg += (
-                    f" Delete the Secret {NEBIUS_CREDENTIALS_SECRET} in namespace "
-                    f"{AGENT_NAMESPACE} and run create again to make a new key."
+                    f" Delete Secret {NEBIUS_CREDENTIALS_SECRET} in namespace "
+                    f"{AGENT_NAMESPACE} and rerun create to generate a new key."
                 )
             raise click.ClickException(msg)
 
@@ -394,8 +392,8 @@ def check_provisioner_identity(
         _prove_key(access, provisioner, kept=not new_key, run=run)
         if _secret_key_id(provisioner.secret(), access.account_id) != current:
             msg = (
-                "Someone else changed the provisioner's Nebius key during this run. "
-                "Run create again once their run has ended."
+                "The provisioner's Nebius key was modified by another process during "
+                "this run. Rerun create once that operation has completed."
             )
             raise click.ClickException(msg)
         for key_id in sorted(keys - {current}):
@@ -449,11 +447,12 @@ def refuse_another_clusters_account(
     if _may_be_another_clusters(account_id, _own_group_id(spec, run), run):
         group = _own_group(spec)
         msg = (
-            f"The service account {PROVISIONER_SERVICE_ACCOUNT} ({account_id}) in "
-            f"project {project_id} already has keys but isn't in the group {group}, "
-            "so another cluster may be using it. If only this cluster uses it, add "
-            "it to that group, making the group in your tenant if it's missing, and "
-            "run create again. Otherwise use a different project for this cluster."
+            f"Service account {PROVISIONER_SERVICE_ACCOUNT} ({account_id}) in "
+            f"project {project_id} already has keys but is not a member of group "
+            f"{group}, so another cluster may be using it. If only this cluster uses "
+            f"this service account, add it to group {group} (creating the group in "
+            "your tenant if needed) and rerun create. Otherwise, use a different "
+            "project for this cluster."
         )
         raise click.ClickException(msg)
 
@@ -506,8 +505,8 @@ def _naming_leftover_keys(
             leftover = set()
         for key_id in sorted(leftover):
             click.echo(
-                f"Nebius key {key_id} is still active but isn't in the cluster's "
-                "Secret. The next successful run deletes it.",
+                f"Nebius key {key_id} is still active but is not stored in the "
+                "cluster Secret. It will be deleted on the next successful run.",
                 err=True,
             )
         raise
@@ -533,7 +532,9 @@ def _prove_key(
 
     :param kept: An earlier run made the key.
     """
-    click.echo("Checking that the cluster's provisioner can use its Nebius key.")
+    click.echo(
+        "Verifying that the cluster provisioner can authenticate with its Nebius key."
+    )
     provisioner.wait_until_available()
     if (
         _leftover_keys(access, provisioner, run)
@@ -617,8 +618,8 @@ def _put_old_secret_back(
             raise
         if restarted:
             click.echo(
-                "The provisioner's old Secret was put back, and the provisioner "
-                "restarted.",
+                "Restored the provisioner's previous Secret and restarted the "
+                "provisioner.",
                 err=True,
             )
     try:
@@ -632,8 +633,8 @@ def _put_old_secret_back(
 def _echo_old_key_unconfirmed(reason: str) -> None:
     """Say the provisioner may not be back on its old key."""
     click.echo(
-        "Couldn't confirm that the provisioner is back on its old Nebius key "
-        f"({reason}), so its old and new keys both stay.",
+        "Could not confirm that the provisioner reverted to its previous Nebius "
+        f"key ({reason}); both the old and new keys have been retained.",
         err=True,
     )
 
@@ -772,9 +773,10 @@ def delete_provisioner_identity(
                 account_id, group_id, run
             ):
                 click.echo(
-                    f"Kept the service account {PROVISIONER_SERVICE_ACCOUNT} "
-                    f"({account_id}) in project {project_id}. It has keys but isn't "
-                    "in this cluster's group, so another cluster may be using it."
+                    f"Retained service account {PROVISIONER_SERVICE_ACCOUNT} "
+                    f"({account_id}) in project {project_id}: it has keys and is "
+                    "not a member of this cluster's group, so another cluster may "
+                    "be using it."
                 )
             else:
                 _delete_provisioner_account(cloud.tenant_id, account_id, run)
@@ -992,8 +994,8 @@ def _cluster_project_id(spec: ClusterSpec, run: NebiusRun) -> str:
     found = find_tenant_project_id(spec.nebius_cloud().tenant_id, spec.name, run=run)
     if found is None:
         msg = (
-            f"Nebius project {spec.name!r} was not found. "
-            f"Service account {PROVISIONER_SERVICE_ACCOUNT!r} is created there."
+            f"Nebius project {spec.name!r} was not found; it is required to create "
+            f"service account {PROVISIONER_SERVICE_ACCOUNT!r}."
         )
         raise click.ClickException(msg)
     return found

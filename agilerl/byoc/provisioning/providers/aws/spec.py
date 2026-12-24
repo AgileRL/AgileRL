@@ -149,7 +149,7 @@ class AwsSpec(Record):
         reserved = sorted(RESERVED_GROUP_NAMES.intersection(names))
         if reserved:
             listed = ", ".join(repr(name) for name in reserved)
-            msg = f"aws.workers names must not be the module's own groups: {listed}."
+            msg = f"aws.workers names must not use reserved group names: {listed}."
             raise ValueError(msg)
 
     def terraform_values(

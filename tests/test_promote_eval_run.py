@@ -200,12 +200,11 @@ def test_cli_deploy_to_a_shorter_context_prints_both_contexts_and_how_to_serve_l
     assert result.exit_code == 0, result.output
     # Rich wraps a long line at the runner's 80 columns.
     assert (
-        "This version serves at 2,048 tokens; the agent serves at 262,144 now. "
-        "Calls longer than 2,048 tokens will be refused. "
-        "To serve longer calls, deploy it with --max-context-length and "
-        "either --resource-class or --gpu-type, up to its base model's context. "
-        "Without either, Arena can keep the live engine, which rejects a "
-        "context override."
+        "This version has a 2,048-token context limit (currently 262,144 tokens); "
+        "requests exceeding 2,048 tokens will be rejected. "
+        "To allow longer requests, deploy with --max-context-length and either "
+        "--resource-class or --gpu-type (up to the base model's context limit). "
+        "Otherwise, Arena may reuse the live engine, which rejects context overrides."
     ) in " ".join(result.stderr.split())
 
 
@@ -222,7 +221,7 @@ def test_cli_deploy_to_a_context_no_shorter_prints_no_context_line(
     result = run_deploy(server.url)
 
     assert result.exit_code == 0, result.output
-    assert "will be refused" not in " ".join(result.output.split())
+    assert "will be rejected" not in " ".join(result.output.split())
 
 
 def test_cli_deploy_json_prints_the_context_line_on_stderr(server) -> None:
@@ -247,7 +246,7 @@ def test_cli_deploy_json_prints_the_context_line_on_stderr(server) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert "Calls longer than 2,048 tokens will be refused." in " ".join(
+    assert "requests exceeding 2,048 tokens will be rejected." in " ".join(
         result.stderr.split()
     )
     assert json.loads(result.stdout)["featureCheck"]["warnings"] == ["context"]
@@ -262,7 +261,7 @@ def test_cli_gpu_target_prints_the_price_and_resends_with_it_confirmed(
     result = run_cli(server.url, "agent", *command, "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "bills $2.50" in result.stderr
+    assert "billed at $2.50" in result.stderr
     assert "confirmPricePerHourUsd" not in server.posted[0]
     assert server.posted[1] == {**server.posted[0], "confirmPricePerHourUsd": 2.5}
 
@@ -288,8 +287,8 @@ def test_cli_gpu_price_line_goes_to_stderr_under_json(server, command) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert "bills $2.50" in result.stderr
-    assert "bills" not in result.stdout
+    assert "billed at $2.50" in result.stderr
+    assert "billed" not in result.stdout
 
 
 @pytest.fixture
@@ -339,7 +338,7 @@ def test_cli_gpu_price_that_moved_stops_with_the_new_price(server, command) -> N
     result = run_cli(server.url, "agent", *command, "--yes")
 
     assert result.exit_code != 0
-    assert "The price moved to $3.50 an hour" in result.output
+    assert "The hourly price changed to $3.50 per hour." in result.output
     assert len(server.posted) == 2
 
 
@@ -350,7 +349,7 @@ def test_cli_managed_target_sends_no_price(server, command) -> None:
     assert result.exit_code == 0, result.output
     assert len(server.posted) == 1
     assert "confirmPricePerHourUsd" not in server.posted[0]
-    assert "bills" not in result.output
+    assert "billed" not in result.output
 
 
 def test_sdk_deploy_with_eval_run_id_sends_it(server) -> None:

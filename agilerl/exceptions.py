@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, ClassVar
 
 # Keys an Arena error body may carry its message under, most specific first.
@@ -18,7 +19,20 @@ def field_error_line(error: dict[str, str]) -> str:
     :param error: A ``{"path", "message"}`` item of Arena's ``errors``.
     :return: Its line.
     """
-    return f"{error['path']}: {error['message']}" if error["path"] else error["message"]
+    line = f"{error['path']}: {error['message']}" if error["path"] else error["message"]
+    return without_reduced(line)
+
+
+def without_reduced(text: str) -> str:
+    """Strip the internal ``reduced.`` prefix from manifest field paths in *text*.
+
+    :param text: Error text from Arena.
+    :return: Text with unquoted ``reduced.`` field prefixes removed.
+    """
+    # Preserve user names inside quotes (e.g. "my reduced.v2"); ignore apostrophes in words.
+    quoted = r"""("[^"]*"|`[^`]*`|(?<!\w)'[^']*'(?!\w))"""
+    quoted_or_reduced = quoted + r"|(?<![^\s(,;:])reduced\.(?=\w)"
+    return re.sub(quoted_or_reduced, lambda found: found[1] or "", text)
 
 
 def field_errors(body: dict[str, Any] | None) -> list[dict[str, str]]:
@@ -104,13 +118,14 @@ class ArenaAPIError(ArenaError):
         self.status_code = status_code
         self.body = body
         self.errors = field_errors(body)
-        if self._label is None:
-            message = detail
-        else:
+        said = without_reduced(detail)
+        others = [
+            line for error in self.errors if (line := field_error_line(error)) != said
+        ]
+        if self._label is not None:
             prefix = f"{self._label} ({status_code})" if status_code else self._label
-            message = f"{prefix}: {detail}"
-        lines = [message, *(f"  {field_error_line(error)}" for error in self.errors)]
-        super().__init__("\n".join(lines))
+            said = f"{prefix}: {said}"
+        super().__init__("\n".join([said, *(f"  {line}" for line in others)]))
 
 
 class ArenaValidationError(ArenaAPIError):

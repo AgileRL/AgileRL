@@ -538,9 +538,10 @@ def assert_account_refused(message: str) -> None:
     """The refusal says what to unset, and which group gives the nodes more access."""
     said, _, group = " ".join(message.split()).rpartition(" ")
     assert said == (
-        "Arena makes the service accounts this cluster's nodes and provisioner use. "
-        "Unset SA_ID and nebius.service_account_id, sign in with the Nebius CLI, and "
-        "run again. To give the nodes more access, add a permit to the group"
+        "Arena creates the service accounts used by this cluster's nodes and "
+        "provisioner. Unset SA_ID and nebius.service_account_id, sign in with the "
+        "Nebius CLI, and rerun the command. To grant additional permissions to nodes, "
+        "add an access permit to group"
     )
     assert group.strip("`.") == f"{NEBIUS_SPEC['name']}-nodes"
 

@@ -33,7 +33,7 @@ def test_an_unreachable_deployment_shows_why() -> None:
     }
 
     assert live_row(unreachable) == (
-        "01M9GAHVHDQZVN1M3XCMH0259N · lab-gcp · Serving, not reachable. "
+        "01M9GAHVHDQZVN1M3XCMH0259N · lab-gcp · Serving, not reachable: "
         "The cluster's edge has no public address."
     )
 
@@ -63,7 +63,7 @@ def test_the_status_box_next_step_does_not_invite_calls_it_cannot_reach() -> Non
     rows, state = read_status(client, online=True)
 
     assert rows["live"].endswith(
-        "Serving, not reachable. The cluster's edge has no public address."
+        "Serving, not reachable: The cluster's edge has no public address."
     )
     assert state is not None
     step = next_step(state)

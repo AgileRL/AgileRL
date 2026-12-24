@@ -72,7 +72,10 @@ def require_install_tools() -> None:
     """
     missing = [tool for tool in INSTALL_TOOLS if shutil.which(tool) is None]
     if missing:
-        msg = f"Install {', '.join(missing)} and run the command again: the operator install needs them."
+        msg = (
+            f"Missing required tools for operator installation: {', '.join(missing)}. "
+            "Install them and rerun the command."
+        )
         raise click.ClickException(msg)
 
 
@@ -144,7 +147,7 @@ def extract_package(archive: bytes, out_dir: Path) -> Path:
         tar.extractall(out_dir, members=members, **safe)
     root = out_dir / PACKAGE_DIR
     if not (root / VALUES_FILE).is_file():
-        msg = f"The install package from Arena has no {VALUES_FILE}."
+        msg = f"Arena install package is missing {VALUES_FILE}."
         raise click.ClickException(msg)
     for secret in (root / "secrets").glob("*"):
         secret.chmod(0o600)
@@ -279,7 +282,7 @@ def kubernetes_namespace(namespace: str) -> str:
     :raises click.ClickException: When it isn't one.
     """
     if DNS_LABEL.fullmatch(namespace) is None:
-        msg = f"The edge namespace {namespace!r} is not a Kubernetes namespace name."
+        msg = f"Edge namespace {namespace!r} is not a valid Kubernetes namespace name."
         raise click.ClickException(msg)
     return namespace
 
@@ -408,7 +411,7 @@ def operator_chart_version(kubeconfig: Path) -> str:
         AGENT_RELEASE, AGENT_NAMESPACE, kubeconfig_env(kubeconfig), subprocess.run
     )
     if release is None:
-        msg = f"Helm has no {AGENT_RELEASE} release in namespace {AGENT_NAMESPACE}."
+        msg = f"Helm release {AGENT_RELEASE} not found in namespace {AGENT_NAMESPACE}."
         raise click.ClickException(msg)
     return release["chart"].removeprefix(f"{AGENT_RELEASE}-")
 
@@ -425,7 +428,9 @@ def enable_operator_edge(root: Path, edge: dict[str, Any], kubeconfig: Path) -> 
         an edge pool, the ``pool`` the chart's pool fence keeps for the edge.
     :param kubeconfig: The kubeconfig of the Kubernetes cluster.
     """
-    click.echo("Turning the edge on in the operator. The operator restarts once.")
+    click.echo(
+        "Enabling the edge in the operator configuration. The operator will restart once."
+    )
     helm = [
         "helm",
         "upgrade",
@@ -477,7 +482,8 @@ def install_or_upgrade_edge(
     namespace = edge_namespace(served)
     if namespace is None:
         click.echo(
-            "Arena serves no deployments on this cluster's edge, so it needs none."
+            "This cluster does not serve deployments through the Arena edge; "
+            "skipping edge installation."
         )
         return
     operator_needs_edge = namespace != stored_namespace
@@ -485,9 +491,10 @@ def install_or_upgrade_edge(
         chart_version = operator_chart_version(kubeconfig)
         if chart_version != install["chartVersion"]:
             msg = (
-                f"The operator runs chart {chart_version} without this edge, and "
-                f"Arena's install is chart {install['chartVersion']}. Run 'arena "
-                f"clusters reconnect {cluster_id}' to reinstall the operator with it."
+                f"The installed operator runs chart {chart_version} without edge "
+                f"support, while Arena requires chart {install['chartVersion']}. "
+                f"Run 'arena clusters reconnect {cluster_id}' to reinstall the "
+                "operator with the edge enabled."
             )
             raise click.ClickException(msg)
     with packaged(
@@ -520,24 +527,27 @@ def storage_notice(cluster: dict[str, Any]) -> str | None:
     if not cluster["orgStorage"]:
         if state == "pending_cloud":
             return (
-                f"Cluster {cluster['name']!r} will take your organization's storage once its "
+                f"Cluster {cluster['name']!r} will become your organization's storage once its "
                 "operator connects and its first health report confirms its nodes are on your "
-                "marketplace's cloud. Until then new datasets, runs and models go to Arena's "
-                "storage."
+                "marketplace's cloud. Until then, new datasets, runs, and models are stored in "
+                "Arena storage."
             )
         return (
-            f"Cluster {cluster['name']!r} takes your organization's storage once its "
-            "agent connects. Until then new datasets, runs and models go to Arena's storage."
+            f"Cluster {cluster['name']!r} will become your organization's storage "
+            "once its agent connects. Until then, new datasets, runs, and models "
+            "are stored in Arena storage."
         )
-    holds = f"Cluster {cluster['name']!r} holds your organization's storage."
+    holds = f"Cluster {cluster['name']!r} is your organization's storage cluster."
     if state == "configuring":
         return (
-            f"{holds} Your cluster's storage is being set up. "
-            "Uploads start once its agent connects."
+            f"{holds} Storage setup is in progress; uploads will be accepted once "
+            "its agent connects."
         )
     if state == "offline":
-        return f"{holds} It is offline, so uploads are refused until it is back."
-    return f"{holds} New datasets, runs and models go to its bucket."
+        return (
+            f"{holds} The cluster is offline; uploads are rejected until it reconnects."
+        )
+    return f"{holds} New datasets, runs, and models are stored in its bucket."
 
 
 def echo_storage_notice(cluster: dict[str, Any]) -> None:
@@ -598,16 +608,16 @@ def wait_until_connected(
         else:
             degraded_since = None
         if status in ("Disabled", "Deregistering"):
-            msg = f"The cluster is {status} in Arena, so it can't connect."
+            msg = f"The cluster is {status} in Arena and cannot connect."
             raise click.ClickException(msg)
         if status == "Unsupported":
             msg = f"Arena refused the cluster: {cluster['lastError']}"
             raise click.ClickException(printable(msg))
         if now >= deadline:
             msg = (
-                f"The cluster did not connect within {timeout:.0f}s. Check that the "
-                f"operator runs (kubectl get pods --namespace {AGENT_NAMESPACE}) and can "
-                f"reach Arena over HTTPS. Last error: {cluster.get('lastError') or 'none'}."
+                f"The cluster did not connect within {timeout:.0f}s. Verify that the "
+                f"operator pod is running (kubectl get pods --namespace {AGENT_NAMESPACE}) "
+                f"and can reach Arena over HTTPS. Last error: {cluster.get('lastError') or 'none'}."
             )
             raise click.ClickException(printable(msg))
         time.sleep(POLL_SECONDS)
@@ -630,17 +640,17 @@ def offer_suggested_classes(
     suggestions = found["suggestions"]
     if not suggestions:
         click.echo(
-            "Arena suggests no resource classes yet: the operator has not reported "
-            f"its nodes. Run 'arena clusters classes suggested {cluster_id}' later."
+            "No resource classes suggested yet because the operator has not reported "
+            f"cluster nodes. Run 'arena clusters classes suggested {cluster_id}' later."
         )
         return
-    click.echo("Arena suggests these resource classes:")
+    click.echo("Suggested resource classes:")
     for suggestion in suggestions:
         print_text(f"  {suggestion['name']}: {suggestion.get('description') or ''}")
     if not yes and not (
         interactive and click.confirm("Create these classes?", default=True)
     ):
-        click.echo("Created no classes.")
+        click.echo("No resource classes created.")
         return
     for suggestion in suggestions:
         # The create body rejects unknown fields; `shape` is view-only.

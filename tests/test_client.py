@@ -39,14 +39,14 @@ ARENA_ERROR = json.dumps(
 @pytest.mark.parametrize(
     ("status", "body", "error_type", "message"),
     [
-        (404, "", ArenaRouteMissingError, "doesn't support this request yet"),
+        (404, "", ArenaRouteMissingError, "does not support this request yet"),
         (
             404,
             '{"error": "not_found"}',
             ArenaRouteMissingError,
-            "doesn't support this request yet",
+            "does not support this request yet",
         ),
-        (405, "", ArenaRouteMissingError, "doesn't support this request yet"),
+        (405, "", ArenaRouteMissingError, "does not support this request yet"),
         (404, ARENA_ERROR, ArenaNotFoundError, "dataset is not ready yet."),
         (404, '{"message": "No such run."}', ArenaNotFoundError, "No such run."),
         (422, ARENA_ERROR, ArenaValidationError, "dataset is not ready yet."),
@@ -232,7 +232,7 @@ def test_the_stored_key_is_not_sent_to_another_server(
 
     with (
         ArenaClient(base_url=url(other)) as client,
-        pytest.raises(ArenaAuthError, match="not signed in"),
+        pytest.raises(ArenaAuthError, match="Not signed in"),
     ):
         client.request("GET", "users/me")
 
@@ -402,7 +402,7 @@ def test_silent_arena_says_how_long_it_waited(servers: list[HTTPServer]) -> None
 
     assert type(exc_info.value) is ArenaAPIError
     assert str(exc_info.value) == (
-        f"API error: Arena at {base} did not answer within 0.2 s."
+        f"API error: Arena at {base} did not respond within 0.2s."
     )
     assert "Could not reach" not in str(exc_info.value)
 
@@ -434,7 +434,7 @@ def test_read_timeout_formats_whole_seconds_and_reports_min_timeout(
 
     assert type(exc_info.value) is ArenaAPIError
     assert str(exc_info.value) == (
-        f"API error: Arena at https://arena.test did not answer within {expected_seconds} s."
+        f"API error: Arena at https://arena.test did not respond within {expected_seconds}s."
     )
     assert "Could not reach" not in str(exc_info.value)
 
@@ -454,7 +454,7 @@ def test_refused_and_connect_timeout_still_say_could_not_reach() -> None:
 
     assert type(refused_info.value) is ArenaAPIError
     assert f"Could not reach Arena at {dead_base}:" in str(refused_info.value)
-    assert "did not answer within" not in str(refused_info.value)
+    assert "did not respond within" not in str(refused_info.value)
 
     def fail_connect(request: httpx.Request) -> httpx.Response:
         msg = "timed out"
@@ -469,7 +469,7 @@ def test_refused_and_connect_timeout_still_say_could_not_reach() -> None:
     assert "Could not reach Arena at https://arena.test: timed out" in str(
         connect_info.value
     )
-    assert "did not answer within" not in str(connect_info.value)
+    assert "did not respond within" not in str(connect_info.value)
 
 
 @pytest.mark.parametrize(
@@ -499,7 +499,7 @@ def test_other_transport_failures_still_say_could_not_reach(
     assert f"Could not reach Arena at https://arena.test: {detail}" in str(
         exc_info.value
     )
-    assert "did not answer within" not in str(exc_info.value)
+    assert "did not respond within" not in str(exc_info.value)
 
 
 def test_stream_has_no_read_limit() -> None:

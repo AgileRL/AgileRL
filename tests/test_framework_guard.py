@@ -41,7 +41,7 @@ def test_1x_arena_import_names_the_rename(statement: str) -> None:
         exec(statement, {})
 
     message = str(raised.value)
-    assert "agilerl.arena was renamed" in message
+    assert "agilerl.arena has been renamed to agilerl" in message
     assert "agilerl.arena.client -> agilerl.client" in message
     assert "from agilerl import ArenaClient" in message
     assert "agilerl<3" not in message
