@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from agilerl.config import store_key
 from agilerl.manifest_flags import bundled_schema
 from tests.arena_views import (
     AGENT,
@@ -49,6 +50,14 @@ QUOTE_LINES = [
     "  Step time, hours and cost are estimates.",
 ]
 MANIFEST_OK = "ok: manifest is valid."
+# Arena's reply once a run resumes.
+RESUMED = {
+    "run": RUN_VIEW,
+    "attempt": 1,
+    "fromCheckpoint": {"id": CHECKPOINT, "step": 2},
+    "deletedSteps": [3],
+    "changed": True,
+}
 
 
 def gpu_class(shape: str, hardware: str, price: float, **fit: Any) -> dict[str, Any]:
@@ -142,6 +151,7 @@ def test_train_says_what_it_started_and_how_to_follow_it_after_the_quote(
         *QUOTE_LINES,
         "Started run support-cispo on l40sx4 (~$49.98).",
         f"Check status: arena agent runs show support-cispo --agent {AGENT}",
+        f"Open: {arena.open_url(AGENT, 'run', RUN)}",
     ]
     assert "Idempotency key" not in result.stderr
 
@@ -163,6 +173,7 @@ def test_train_with_a_used_key_says_nothing_new_started(
             "no new run was created."
         ),
         f"Check status: arena agent runs show support-cispo --agent {AGENT}",
+        f"Open: {arena.open_url(AGENT, 'run', RUN)}",
     ]
 
 
@@ -175,7 +186,7 @@ def test_train_follows_the_run_without_an_agent_nobody_passed(
 
     assert result.exit_code == 0, result.output
     assert (
-        result.stdout.splitlines()[-1]
+        result.stdout.splitlines()[-2]
         == "Check status: arena agent runs show support-cispo"
     )
 
@@ -204,6 +215,7 @@ def test_a_run_that_does_not_start_prints_the_error_and_its_idempotency_key(
     assert "Error: " in result.stderr
     assert "Idempotency key: retry-7" in result.stderr.splitlines()
     assert "Idempotency key" not in result.stdout
+    assert "Open: " not in result.stdout
 
 
 def test_a_run_that_does_not_start_prints_the_key_the_cli_made(
@@ -512,7 +524,9 @@ def show(arena: FakeArena, **changes: Any) -> dict[str, str]:
     return dict(line.partition(": ")[::2] for line in lines)
 
 
-def test_runs_show_prints_a_run_under_way_with_its_id_last(arena: FakeArena) -> None:
+def test_runs_show_prints_a_run_under_way_with_its_id_and_link_last(
+    arena: FakeArena,
+) -> None:
     assert printed(arena, "agent", "runs", "show", RUN, *ON_AGENT) == [
         "name: support-cispo",
         "status: Running",
@@ -524,6 +538,7 @@ def test_runs_show_prints_a_run_under_way_with_its_id_last(arena: FakeArena) -> 
         "cost: $27.53 of ~$49.98",
         "created: 2026-12-17 07:19",
         f"id: {RUN}",
+        f"open: {arena.open_url(AGENT, 'run', RUN)}",
     ]
 
 
@@ -577,6 +592,7 @@ def test_runs_show_prints_every_line_of_a_run_that_has_them_all(
         "eval: Succeeded: 0.82 (0.79 to 0.85)",
         "created: 2026-12-17 07:19",
         f"id: {RUN}",
+        f"open: {arena.open_url(AGENT, 'run', RUN)}",
     ]
 
 
@@ -1182,13 +1198,7 @@ def test_what_a_resume_deletes_goes_to_stderr_and_the_resume_to_stdout(
         ),
         (
             200,
-            {
-                "run": RUN_VIEW,
-                "attempt": 1,
-                "fromCheckpoint": {"id": CHECKPOINT, "step": 2},
-                "deletedSteps": [3],
-                "changed": True,
-            },
+            RESUMED,
         ),
     ]
     arena.routes[("POST", f"{RUN_ROUTE}/resume")] = lambda _query: replies.pop(0)
@@ -1197,7 +1207,8 @@ def test_what_a_resume_deletes_goes_to_stderr_and_the_resume_to_stdout(
 
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines() == [
-        "Resuming support-cispo from step 2 (attempt 1)."
+        "Resuming support-cispo from step 2 (attempt 1).",
+        f"Open: {arena.open_url(AGENT, 'run', RUN)}",
     ]
     assert "Will delete checkpoint at step 3." in result.stderr
     assert "Estimated run cost: $41.20." in result.stderr
@@ -1214,6 +1225,69 @@ def test_checkpoints_delete_says_what_it_deleted(arena: FakeArena) -> None:
     assert lines == [f"Deleted {CHECKPOINT}."]
 
 
+# The server a link goes to (docs/design/af14-1100-cli-web-links.md, "In the CLI" and "Failure spec")
+
+NOWHERE = "http://127.0.0.1:9"
+
+
+@pytest.mark.parametrize(
+    ("option", "variable", "stored"),
+    [
+        ("{arena}", NOWHERE, NOWHERE),
+        (None, "{arena}", NOWHERE),
+        (None, None, "{arena}"),
+        ("{arena}/", None, None),
+        (None, "{arena}/", None),
+    ],
+    ids=[
+        "--base-url",
+        "ARENA_BASE_URL",
+        "the stored key's",
+        "--base-url with a slash",
+        "ARENA_BASE_URL with a slash",
+    ],
+)
+def test_a_link_goes_to_the_server_the_command_talked_to(
+    arena: FakeArena, option: str | None, variable: str | None, stored: str | None
+) -> None:
+    def address(of: str | None) -> str | None:
+        return of and of.format(arena=arena.url)
+
+    if stored:
+        store_key({"token": "cli-key", "id": "k1"}, address(stored))
+    root = ("--base-url", address(option)) if option else ()
+
+    result = arena.cli(
+        *(*root, "agent", "runs", "show", RUN, *ON_AGENT),
+        api_key=None if variable is None and stored else "cli-key",
+        env={"ARENA_BASE_URL": address(variable)},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (
+        result.stdout.splitlines()[-1] == f"open: {arena.open_url(AGENT, 'run', RUN)}"
+    )
+
+
+def test_a_link_keeps_the_path_of_the_servers_address(arena: FakeArena) -> None:
+    arena.routes[("GET", f"/arena/api/{RUN_ROUTE}")] = RUN_DETAIL
+    address = f"{arena.url}/arena"
+
+    result = arena.cli(
+        "agent", "runs", "show", RUN, *ON_AGENT, env={"ARENA_BASE_URL": address}
+    )
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[-1] == f"open: {address}/open/{AGENT}/run/{RUN}"
+
+
+def test_a_link_takes_no_request_of_its_own(arena: FakeArena) -> None:
+    lines = printed(arena, "agent", "runs", "show", RUN, *ON_AGENT)
+
+    assert lines[-1] == f"open: {arena.open_url(AGENT, 'run', RUN)}"
+    assert arena.paths() == [("GET", RUN_ROUTE)]
+
+
 # --json
 
 
@@ -1227,6 +1301,11 @@ def test_checkpoints_delete_says_what_it_deleted(arena: FakeArena) -> None:
         (("stop", RUN), ("POST", f"{RUN_ROUTE}/stop"), RUN_VIEW),
         (("archive", RUN, "--yes"), ("POST", f"{RUN_ROUTE}/archive"), RUN_VIEW),
         (("rename", RUN, "b"), ("PATCH", RUN_ROUTE), RUN_VIEW),
+        (
+            ("resume", RUN, "--checkpoint", CHECKPOINT, "--yes"),
+            ("POST", f"{RUN_ROUTE}/resume"),
+            RESUMED,
+        ),
     ],
     ids=lambda value: value[0] if isinstance(value, tuple) else "",
 )

@@ -62,6 +62,7 @@ from agilerl.output import (
     print_json,
     print_text,
 )
+from agilerl.web_links import open_url, print_open
 
 ENDED_PHASES = ("Succeeded", "Stopped", "Failed")
 COLOUR = re.compile(r"\x1b\[[0-9;]*m")
@@ -164,6 +165,7 @@ def train(
         quote_and_confirm(client, agent, manifest, yes)
         run = start_run(client, agent, manifest, idempotency_key, replaces=replaces)
     emit_started(run)
+    print_open(client, agent, "run", run["id"])
 
 
 def emit_started(run: dict) -> None:
@@ -511,7 +513,8 @@ def runs_show(settings: Settings, agent: str, run: str) -> None:
     """Show details for RUN: status, training input, progress, cost and refunds, produced model version, after-run eval, and warnings."""
     with arena(settings) as client:
         shown = client.request("GET", run_path(client, agent, run))
-    emit_lines(shown, lambda: run_lines(shown))
+    link = open_url(client, agent, "run", shown["id"])
+    emit_lines(shown, lambda: [*run_lines(shown), ("Open", link)])
     if not json_output_enabled():
         print_warnings(shown)
 
@@ -756,6 +759,7 @@ def runs_resume(
         f"Resuming {reply['run']['name']} from step {reply['fromCheckpoint']['step']} "
         f"(attempt {reply['attempt']}).",
     )
+    print_open(client, agent, "run", reply["run"]["id"])
 
 
 def marked_checkpoint(client: ArenaClient, path: str, checkpoint: str) -> str:

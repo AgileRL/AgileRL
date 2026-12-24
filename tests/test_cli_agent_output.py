@@ -257,7 +257,11 @@ def test_agent_create_says_the_agent_is_current_its_url_and_the_next_command(
 
     lines = printed(arena, "agent", "create", "-f", str(manifest), "--yes")
 
-    assert lines == ["Created support. It is now the current agent.", *after]
+    assert lines == [
+        "Created support. It is now the current agent.",
+        *after,
+        f"Open: {arena.open_url(AGENT)}",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -316,7 +320,23 @@ def test_agent_create_says_commands_still_act_on_arena_agent_while_it_is_set(
     )
 
     assert result.exit_code == 0, result.output
-    assert result.stdout.splitlines() == lines
+    assert result.stdout.splitlines() == [*lines, f"Open: {arena.open_url(AGENT)}"]
+
+
+def test_agent_create_as_json_is_arenas_reply(arena: FakeArena, tmp_path: Path) -> None:
+    created = {
+        **AGENT_VIEW,
+        "firstDeployment": {**DEPLOYMENT_VIEW, "phase": "Pending"},
+        "orgFirstDeployment": False,
+    }
+    arena.routes[("POST", "agents")] = created
+    manifest = tmp_path / "agent.yaml"
+    manifest.write_text("name: support\n", encoding="utf-8")
+
+    result = arena.cli("--json", "agent", "create", "-f", str(manifest), "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == created
 
 
 @pytest.mark.parametrize("output", ["compact", "table", "json"])

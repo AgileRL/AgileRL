@@ -78,6 +78,7 @@ from agilerl.output import (
     json_output_enabled,
     print_text,
 )
+from agilerl.web_links import print_open
 
 CLUSTER_SECTIONS = (
     ("Connect a cluster", ("preflight", "connect", "register", "create")),
@@ -311,6 +312,7 @@ def cluster_register(
             f"Provision the cluster in your cloud account with 'arena clusters create {cluster_id}'.",
             err=json_output_enabled(),
         )
+        print_open(client, "compute")
         return
     click.echo(
         f"Cluster {cluster_id} is registered, but the operator is not installed. "
@@ -319,6 +321,7 @@ def cluster_register(
         "one step, use 'arena clusters connect'.",
         err=json_output_enabled(),
     )
+    print_open(client, "compute")
 
 
 @clusters_group.command("update")
@@ -770,6 +773,7 @@ def cluster_connect(
             print_text(f"Cluster {cluster['name']} is {cluster['status']}.")
             echo_storage_notice(cluster)
             offer_suggested_classes(client, cluster_id, yes, is_interactive())
+            print_open(client, "compute")
 
 
 @clusters_group.command("upgrade")

@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from typing import Any, NoReturn, cast
 
 import click
-from rich.cells import cell_len
+from rich.cells import cell_len, set_cell_size
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -34,6 +34,7 @@ OUTPUT_META_KEY = "agilerl.output"
 OUTPUTS = ("table", "compact", "json")
 # Rich's default of 80 columns would wrap a table written to a file.
 PIPED_TABLE_WIDTH = 100_000
+COLUMN_GAP = 2
 NUMBER = re.compile(r"<?-?\$?[\d,]+(\.\d+)?[KMB]?")
 
 # A list's columns: each heading, and what it shows of a row.
@@ -113,41 +114,45 @@ def column_widths(columns: list[list[str]], available: int) -> list[int]:
     return widths
 
 
-def print_table(rows: list[list[str]], headings: list[str] | None = None) -> None:
+def table_width() -> int:
+    """How wide a table may print.
+
+    :return: The terminal's width, or a fixed one when stdout isn't a terminal.
+    """
+    return console.width if sys.stdout.isatty() else PIPED_TABLE_WIDTH
+
+
+def print_table(rows: list[list[str]], headings: list[str]) -> None:
     """Print aligned columns to stdout, wrapped to the terminal when there is one.
 
     :param rows: Each row's cells.
-    :param headings: The headings, for a list; its columns of numbers go to the right.
+    :param headings: The headings; columns of numbers go to the right.
     """
-    columns = [list(cells) for cells in zip(*rows, strict=True)]
-    if headings and not rows:
-        columns = [[] for _ in headings]
-    gap = 2
-    available = console.width if sys.stdout.isatty() else PIPED_TABLE_WIDTH
+    columns = [list(cells) for cells in zip(*rows, strict=True)] or [
+        [] for _ in headings
+    ]
+    available = table_width()
     widths = column_widths(
-        [[heading, *cells] for heading, cells in zip(headings, columns, strict=True)]
-        if headings
-        else columns,
-        available - gap * (len(columns) - 1),
+        [[heading, *cells] for heading, cells in zip(headings, columns, strict=True)],
+        available - COLUMN_GAP * (len(columns) - 1),
     )
     table = Table(
         box=None,
         pad_edge=False,
-        padding=(0, gap, 0, 0),
-        show_header=headings is not None,
+        padding=(0, COLUMN_GAP, 0, 0),
         header_style="bold",
     )
     for index, (cells, width) in enumerate(zip(columns, widths, strict=True)):
         filled = [text for text in cells if text]
         numeric = bool(filled) and all(NUMBER.fullmatch(text) for text in filled)
         table.add_column(
-            Text(headings[index]) if headings else "",
-            justify="right" if headings and numeric else "left",
+            Text(headings[index]),
+            justify="right" if numeric else "left",
             width=width,
         )
     for row in rows:
         table.add_row(*(Text(text) for text in row))
-    Console(width=max(available, sum(widths) + gap * len(widths))).print(table)
+    Console(width=max(available, sum(widths) + COLUMN_GAP * len(widths))).print(table)
 
 
 def print_rows(headings: list[str], rows: Iterable[Iterable[object]]) -> None:
@@ -174,7 +179,15 @@ def print_lines(lines: Iterable[tuple[str, object]]) -> None:
         for label, value in lines:
             click.echo(f"{cell(label)}: {cell(value)}".rstrip())
         return
-    print_table([[cell(label), cell(value)] for label, value in lines])
+    texts = [(cell(label), cell(value)) for label, value in lines]
+    label_width = max(cell_len(label) for label, _ in texts)
+    value_width = table_width() - label_width - COLUMN_GAP
+    for label, value in texts:
+        # A word wider than the terminal, such as a link, prints whole.
+        width = max(value_width, *(cell_len(word) for word in value.split()), 1)
+        for index, line in enumerate(Text(value).wrap(console, width) or [Text()]):
+            start = set_cell_size("" if index else label, label_width + COLUMN_GAP)
+            click.echo(f"{start}{line.plain}".rstrip())
 
 
 def print_json(reply: object) -> None:

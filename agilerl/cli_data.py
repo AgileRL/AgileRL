@@ -58,6 +58,7 @@ from agilerl.output import (
     print_json,
     print_text,
 )
+from agilerl.web_links import print_open
 
 EXISTING_FILE = click.Path(exists=True, dir_okay=False, path_type=Path)
 
@@ -202,6 +203,7 @@ def env_create(
         created = client.request("POST", agent_path(agent, "environments"), json=body)
     add = suggested("environments", "versions", "add", created["name"], "VERSION")
     emit_change(created, f"Created {created['name']}.\nNext: {add}")
+    print_open(client, agent, "environment", created["id"])
 
 
 @environments_group.command("update")
@@ -261,6 +263,7 @@ def env_share(
         body = {"toAgentId": agent_id(client, to_agent), "name": as_name}
         shared = client.request("POST", path, json=body)
     emit_change(shared, f"Shared {env}.")
+    print_open(client, body["toAgentId"], "environment", shared["id"])
 
 
 @environments_group.command("unshare")
@@ -376,6 +379,7 @@ def env_versions_rebuild_image(
         confirm(f"Rebuild the sandbox image for version {version}?", yes)
         rebuilt = client.request("POST", path, params={"compute": compute})
     emit_change(rebuilt, f"Rebuilding the sandbox image for version {version}.")
+    print_open(client, agent, "environment", rebuilt["environmentId"])
 
 
 @env_versions_group.command("delete")
@@ -414,9 +418,13 @@ def env_versions_archive(
     emit_change(archived, f"Archived {version}.")
 
 
-def emit_new_version(created: dict, said: str, env: str) -> None:
-    """Print the environment version a command made, and the command that shows it.
+def emit_new_version(
+    client: ArenaClient, agent: str, created: dict, said: str, env: str
+) -> None:
+    """Print the environment version a command made, the command that shows it and its environment's link.
 
+    :param client: The client.
+    :param agent: The agent's id.
     :param created: Arena's ``VersionView``.
     :param said: What the command did, before the version's name.
     :param env: The version's environment, as the user named it.
@@ -424,6 +432,7 @@ def emit_new_version(created: dict, said: str, env: str) -> None:
     name = created["versionName"]
     show = suggested("environments", "versions", "show", env, name)
     emit_change(created, f"{said} {name}.\nNext: {show}")
+    print_open(client, agent, "environment", created["environmentId"])
     if created.get("checkRefusal") and not json_output_enabled():
         print_text(created["checkRefusal"], err=True)
 
@@ -511,7 +520,7 @@ def env_versions_add(
         path = environment_path(client, agent, env)
         if files_dir is None:
             created = client.request("POST", f"{path}/versions", json=body)
-            emit_new_version(created, "Added", env)
+            emit_new_version(client, agent, created, "Added", env)
             return
         # The upload route sets sourceKind itself and reads JSON-valued fields as JSON text.
         del body["sourceKind"]
@@ -526,7 +535,7 @@ def env_versions_add(
         created = client.request(
             "POST", f"{path}/versions/upload", data=form, files=files
         )
-    emit_new_version(created, "Added", env)
+    emit_new_version(client, agent, created, "Added", env)
 
 
 @env_versions_group.command("copy")
@@ -555,7 +564,7 @@ def env_versions_copy(
             body["toEnvironmentId"] = environment_id(client, agent, to_environment)
         copy_path = env_version_path(client, agent, env, version, "copy")
         copied = client.request("POST", copy_path, json=body)
-    emit_new_version(copied, "Copied to", to_environment or env)
+    emit_new_version(client, agent, copied, "Copied to", to_environment or env)
 
 
 def file_reference(reference: str) -> tuple[str, ...]:
@@ -907,7 +916,7 @@ def serve_prompt(
         follow = ""
     else:
         follow = None
-    emit_deployment(agent, served, follow)
+    emit_deployment(client, agent, served, follow)
 
 
 harness_config_group = versioned_file_group(

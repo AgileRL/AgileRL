@@ -26,7 +26,16 @@ from agilerl.cli import main
 from agilerl.config import mark_welcomed
 from agilerl.manifest_flags import bundled_schema
 from agilerl.upgrade import offer_upgrade
-from tests.arena_views import AGENT_DETAIL, ESCAPED, RAW, RUN_QUOTE, RUN_VIEW
+from tests.arena_views import (
+    AGENT_DETAIL,
+    ESCAPED,
+    RAW,
+    RUN_DETAIL,
+    RUN_QUOTE,
+    RUN_VIEW,
+    SUITE_RUN,
+    SUITE_RUN_VIEW,
+)
 from tests.test_cli_command_cleanup import (
     AGENT,
     CLUSTER,
@@ -322,6 +331,52 @@ def test_a_table_object_aligns_its_values_two_spaces_after_the_longest_label(
         "Email         michael@agilerl.com",
         "Organization  AgileRL (Admin)",
     ]
+
+
+@pytest.mark.parametrize(
+    ("command", "route", "reply", "kind"),
+    [
+        (
+            ("runs", "show", RUN),
+            f"{ROOT}/training-runs/{RUN}",
+            {**RUN_DETAIL, "phase": "Failed", "failureReason": LONG},
+            "run",
+        ),
+        (
+            ("eval-runs", "show", SUITE_RUN),
+            f"{ROOT}/eval-suite-runs/{SUITE_RUN}",
+            {
+                **SUITE_RUN_VIEW,
+                "model": {**SUITE_RUN_VIEW["model"], "displayName": LONG},
+            },
+            "eval-run",
+        ),
+    ],
+    ids=["runs show", "eval-runs show"],
+)
+def test_the_lines_around_a_link_wider_than_the_terminal_keep_to_its_width(
+    arena: FakeArena,
+    terminal: Terminal,
+    command: tuple[str, ...],
+    route: str,
+    reply: dict[str, object],
+    kind: str,
+) -> None:
+    """CL6 of docs/design/af14-1100-cli-web-links.md."""
+    arena.routes[("GET", route)] = reply
+
+    drawn = terminal("agent", *command, "--agent", AGENT, columns=80)
+
+    # The evals of an eval run are a list of their own, after a blank line.
+    *lines, link = drawn.split("\n\n")[0].splitlines()
+    url = arena.open_url(AGENT, kind, command[-1])
+    column = link.index(url)
+    assert link == "Open".ljust(column) + url
+    assert [line for line in lines if len(line) > 80 or line != line.rstrip()] == []
+    first, *rest = [line for line in lines if "word" in line]
+    assert rest
+    assert [line[:column].strip() for line in rest] == [""] * len(rest)
+    assert " ".join(line[column:] for line in [first, *rest]).endswith(LONG)
 
 
 @pytest.mark.parametrize("space", ["\t", "\n", "\r\n", "\t\n\n\t"])

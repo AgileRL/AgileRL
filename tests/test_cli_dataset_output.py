@@ -67,12 +67,17 @@ ROW = {
 }
 
 
-PENDING = {
+NOT_READY = {"phase": "Pending", "rowCount": None, "heldOutRowCount": None}
+PENDING = {**DATASET_VIEW, **NOT_READY}
+# What Arena answers a copy to OTHER_AGENT, which is a dataset of its own, and a share with it.
+COPIED = {
     **DATASET_VIEW,
-    "phase": "Pending",
-    "rowCount": None,
-    "heldOutRowCount": None,
+    "id": "01JD0000000000000000000002",
+    "agentId": OTHER_AGENT,
+    "ownerAgentId": OTHER_AGENT,
+    "copiedFromDatasetId": DATASET,
 }
+SHARED = {**DATASET_VIEW, "agentId": OTHER_AGENT}
 
 
 def condition(status: str, message: str) -> dict[str, Any]:
@@ -107,8 +112,8 @@ def arena() -> Iterator[FakeArena]:
         ("GET", ONE): DATASET_VIEW,
         ("PATCH", ONE): DATASET_VIEW,
         ("PUT", f"{ONE}/file"): DATASET_VIEW,
-        ("POST", f"{ONE}/copy"): DATASET_VIEW,
-        ("POST", f"{ONE}/share"): DATASET_VIEW,
+        ("POST", f"{ONE}/copy"): COPIED,
+        ("POST", f"{ONE}/share"): SHARED,
         ("POST", f"{ONE}/retry"): DATASET_VIEW,
         ("GET", f"{ONE}/versions"): [DATASET_VERSION_VIEW],
         ("POST", f"{ONE}/versions"): DATASET_VERSION_VIEW,
@@ -453,37 +458,62 @@ def dataset_changes(file: str) -> dict[str, tuple[tuple[str, str], tuple[str, ..
     }
 
 
-@pytest.mark.parametrize("command", ["upload", "import", "update", "copy", "share"])
+# Each command, the agent whose dataset it leaves, and what its link opens; an update has no link.
+CHANGED = pytest.mark.parametrize(
+    ("command", "on", "opens"),
+    [
+        ("upload", AGENT, [DATASET]),
+        ("import", AGENT, [DATASET]),
+        ("update", AGENT, []),
+        ("copy", OTHER_AGENT, [COPIED["id"]]),
+        ("share", OTHER_AGENT, [DATASET]),
+    ],
+)
+
+
+def links(arena: FakeArena, on: str, opens: list[str]) -> list[str]:
+    """The line that links to each dataset ``opens`` of agent ``on``."""
+    return [f"Open: {arena.open_url(on, 'dataset', each)}" for each in opens]
+
+
+@CHANGED
 def test_a_changed_dataset_that_is_ready_prints_without_id_or_next_command(
-    arena: FakeArena, one_row_file: str, command: str
+    arena: FakeArena, one_row_file: str, command: str, on: str, opens: list[str]
 ) -> None:
     _, args = dataset_changes(one_row_file)[command]
 
-    assert datasets(arena, *args) == READY_LINES
+    assert datasets(arena, *args) == [*READY_LINES, *links(arena, on, opens)]
 
 
-@pytest.mark.parametrize(
-    ("command", "on"),
-    [
-        ("upload", AGENT),
-        ("import", AGENT),
-        ("update", AGENT),
-        ("copy", OTHER_AGENT),
-        ("share", OTHER_AGENT),
-    ],
-)
+@CHANGED
 def test_a_changed_dataset_not_ready_yet_names_the_command_that_shows_it(
-    arena: FakeArena, one_row_file: str, command: str, on: str
+    arena: FakeArena, one_row_file: str, command: str, on: str, opens: list[str]
 ) -> None:
     route, args = dataset_changes(one_row_file)[command]
-    arena.routes[route] = PENDING
+    arena.routes[route] = {**arena.routes[route], **NOT_READY}
 
     assert datasets(arena, *args) == [
         "name: faq",
         "kind: sft",
         "status: Pending",
         f"Next: arena agent datasets show faq --agent {on}",
+        *links(arena, on, opens),
     ]
+
+
+@pytest.mark.parametrize(
+    ("command", "opens"), [("copy", COPIED["id"]), ("share", DATASET)]
+)
+def test_a_link_to_another_agent_given_by_name_holds_its_id(
+    arena: FakeArena, command: str, opens: str
+) -> None:
+    arena.routes[("GET", "agents")] = page(
+        {**AGENT_VIEW, "id": OTHER_AGENT, "name": "sales"}
+    )
+
+    lines = datasets(arena, command, DATASET, "--to", "sales")
+
+    assert lines[-1] == f"Open: {arena.open_url(OTHER_AGENT, 'dataset', opens)}"
 
 
 @pytest.mark.parametrize(
@@ -507,7 +537,7 @@ def test_a_changed_dataset_suggests_a_command_without_an_agent_nobody_passed(
     route, args = dataset_changes(one_row_file)[command]
     arena.routes[route] = PENDING
 
-    assert without_agent_option("datasets", *args)[-1] == f"Next: {suggested}"
+    assert f"Next: {suggested}" in without_agent_option("datasets", *args)
 
 
 @pytest.mark.parametrize("phase", ["Failed", "Pending", "Ready"])
@@ -524,6 +554,7 @@ def test_retry_says_what_it_retries_and_not_the_failure_it_retries(
     assert datasets(arena, "retry", DATASET) == [
         "Retrying faq.",
         f"Next: arena agent datasets show faq --agent {AGENT}",
+        *links(arena, AGENT, [DATASET]),
     ]
 
 
@@ -546,7 +577,10 @@ def test_a_suggested_command_has_the_agent_as_typed_and_quoted_for_the_shell(
         arena, "agent", "datasets", "retry", DATASET, "--agent", "support bot"
     )
 
-    assert lines[-1] == "Next: arena agent datasets show faq --agent 'support bot'"
+    assert lines[-2:] == [
+        "Next: arena agent datasets show faq --agent 'support bot'",
+        f"Open: {arena.open_url(AGENT, 'dataset', DATASET)}",
+    ]
 
 
 def test_a_changed_dataset_that_failed_has_no_next_command(
@@ -566,6 +600,7 @@ def test_a_changed_dataset_that_failed_has_no_next_command(
         "kind: sft",
         "status: Failed",
         "problem: Row 3 has no prompt.",
+        f"Open: {arena.open_url(AGENT, 'dataset', DATASET)}",
     ]
 
 

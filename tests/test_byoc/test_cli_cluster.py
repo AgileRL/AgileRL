@@ -1189,6 +1189,7 @@ def test_register_keeps_credentials_out_of_output(
             "cluster": response["cluster"],
             "provision": response["provision"],
         }
+        assert "Open: " not in result.output
 
 
 def test_failed_kubernetes_credential_apply_omits_manifest_details() -> None:
@@ -1335,6 +1336,7 @@ def test_connect_registers_the_kubernetes_cluster_installs_and_creates_classes(
         {},
         suggestion,
     )
+    assert result.stdout.splitlines()[-1] == "Open: http://arena.test/open/compute"
 
 
 def test_connect_asks_arena_for_a_package_on_the_registry_override(
@@ -2893,6 +2895,19 @@ def test_control_characters_in_a_connected_clusters_name_print_as_escapes(
     assert result.exit_code == 0, result.output
     assert ESCAPED in result.stdout
     assert "\x07" not in result.output
+
+
+@pytest.mark.usefixtures("kubernetes", "passing_preflight")
+def test_connect_as_json_prints_no_link(arena: FakeArena, tmp_path: Path) -> None:
+    serve_connect(arena, RECONNECTED)
+    file = write(tmp_path, {"name": "acme-gpu"})
+
+    result = CliRunner().invoke(
+        main, ["--json", "clusters", "connect", "-f", file, "--yes"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Open: " not in result.output
 
 
 @pytest.mark.usefixtures("kubernetes", "passing_preflight")

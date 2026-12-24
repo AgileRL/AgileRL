@@ -58,6 +58,7 @@ from agilerl.output import (
     json_output_enabled,
     print_text,
 )
+from agilerl.web_links import print_open
 
 F = TypeVar("F", bound=Callable[..., Any])
 # What date flags such as --from and --to take; read as UTC.
@@ -467,9 +468,12 @@ def follow_deployment(agent: str, deployment_id: str) -> str:
     return f"Run 'arena agent deployments show {deployment_id} --agent {agent}' to check when it is serving."
 
 
-def emit_deployment(agent: str, reply: dict, follow: str | None = None) -> None:
-    """Print the deployment revision a deploy, rollback or prompt change started and how to follow it; ``--json`` prints the reply.
+def emit_deployment(
+    client: ArenaClient, agent: str, reply: dict, follow: str | None = None
+) -> None:
+    """Print the deployment revision a deploy, rollback or prompt change started, how to follow it and the agent's link; ``--json`` prints the reply.
 
+    :param client: The client.
     :param agent: The agent's id.
     :param reply: The new deployment, or a swap that holds it as ``deployment``.
     :param follow: What to say after it; by default, how to see when it serves.
@@ -482,6 +486,7 @@ def emit_deployment(agent: str, reply: dict, follow: str | None = None) -> None:
         f"Revision {deployment['revision']} is {deployment['phase']} on {deployment['compute']}. {follow}".rstrip(),
         **reply,
     )
+    print_open(client, agent)
 
 
 def choose_target(client: ArenaClient, flag: str | None, workload: str) -> str:

@@ -788,6 +788,7 @@ def test_rebuild_image_posts_the_versions_sandbox_image_and_names_the_version(
     view = {
         **ENV_VERSION_VIEW,
         "id": VERSION,
+        "environmentId": ENVIRONMENT,
         "sandboxImages": [{"compute": "acme-gpu", "state": "building"}],
     }
 
@@ -797,7 +798,10 @@ def test_rebuild_image_posts_the_versions_sandbox_image_and_names_the_version(
     assert [(r.method, r.url.path, dict(r.url.params)) for r in sent] == [
         ("POST", f"{VERSION_PATH}/sandbox-image", {})
     ]
-    assert result.stdout == "Rebuilding the sandbox image for version v1.\n"
+    assert result.stdout == (
+        "Rebuilding the sandbox image for version v1.\n"
+        f"Open: https://arena.test/open/{AGENT}/environment/{ENVIRONMENT}\n"
+    )
 
 
 def test_rebuild_image_compute_names_the_one_compute_to_build(

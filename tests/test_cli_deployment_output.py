@@ -466,9 +466,10 @@ def test_the_price_of_a_change_goes_to_stderr_as_money(
     assert (
         "This GPU deployment is billed at $3.60 per hour." in result.stderr.splitlines()
     )
-    [line] = result.stdout.splitlines()
+    [line, link] = result.stdout.splitlines()
     assert "evision 3" in line
     assert "billed" not in line
+    assert link == f"Open: {arena.open_url(AGENT)}"
 
 
 @pytest.mark.parametrize(
@@ -520,7 +521,8 @@ def test_what_callers_lose_and_arenas_warnings_go_to_stderr(arena: FakeArena) ->
         result.stderr.split()
     )
     assert result.stdout.splitlines() == [
-        f"Revision 3 is Pending on hosted. Run '{FOLLOW}' to check when it is serving."
+        f"Revision 3 is Pending on hosted. Run '{FOLLOW}' to check when it is serving.",
+        f"Open: {arena.open_url(AGENT)}",
     ]
 
 
@@ -558,6 +560,18 @@ def test_stop_says_what_it_stops_and_how_to_serve_again(arena: FakeArena) -> Non
 
 
 # --json
+
+
+@CHANGES
+def test_json_of_a_change_is_arenas_reply(
+    arena: FakeArena, command: tuple[str, ...], route: str
+) -> None:
+    arena.routes[("POST", route)] = DEPLOYED_VIEW
+
+    result = arena.agent(*command, "--yes", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == DEPLOYED_VIEW
 
 
 def test_json_of_a_deployment_update_is_arenas_reply(arena: FakeArena) -> None:

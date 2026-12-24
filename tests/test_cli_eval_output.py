@@ -130,6 +130,7 @@ def test_eval_says_what_it_started_and_how_to_follow_it(arena: FakeArena) -> Non
     assert printed(arena, "agent", *EVAL, "--yes", *ON_AGENT) == [
         f"Started eval run {SUITE_RUN} (~$3.31).",
         f"Check status: arena agent eval-runs show {SUITE_RUN} --agent {AGENT}",
+        f"Open: {arena.open_url(AGENT, 'eval-run', SUITE_RUN)}",
     ]
 
 
@@ -138,7 +139,7 @@ def test_eval_follows_the_run_without_an_agent_nobody_passed(arena: FakeArena) -
 
     assert result.exit_code == 0, result.output
     assert (
-        result.stdout.splitlines()[-1]
+        result.stdout.splitlines()[-2]
         == f"Check status: arena agent eval-runs show {SUITE_RUN}"
     )
 
@@ -157,7 +158,7 @@ def test_evals_notes_go_to_stderr(arena: FakeArena) -> None:
     assert result.exit_code == 0, result.output
     assert offline in result.stderr
     assert "faq is skipped: No dataset is named faq." in result.stderr
-    assert len(result.stdout.splitlines()) == 2
+    assert len(result.stdout.splitlines()) == 3
 
 
 # eval --quote
@@ -364,6 +365,7 @@ def test_an_eval_run_prints_its_lines_then_its_evals(
         "status: Succeeded",
         "created: 2026-12-17 07:19",
         f"id: {SUITE_RUN}",
+        f"open: {arena.open_url(AGENT, 'eval-run', SUITE_RUN)}",
         "Eval\tStatus\tScore\tRows scored\tNote",
         "triage-gold\tSucceeded\t0.82 (0.79 to 0.85)\t248\t",
     ]
@@ -412,7 +414,7 @@ def test_an_eval_run_says_what_each_eval_must_show_and_what_became_of_it(
         ],
     )
 
-    assert lines[5:] == [
+    assert lines[6:] == [
         "Eval\tStatus\tScore\tRows scored\tPass if\tNote",
         "triage-gold\tSucceeded\t0.82 (0.79 to 0.85)\t248\tnot degraded\treused",
         "gsm-play\tFailed\t\t\timproved\tThe judge refused.",

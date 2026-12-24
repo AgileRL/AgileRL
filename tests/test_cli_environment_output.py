@@ -31,6 +31,7 @@ ONE = f"{ENVIRONMENTS}/{ENV}"
 VERSIONS = f"{ONE}/versions"
 VERSION = f"{VERSIONS}/{ENV_VERSION}"
 V2 = {**ENV_VERSION_VIEW, "id": "01JE0000000000000000000003", "versionName": "v2"}
+OTHER_ENV = "01JE0000000000000000000009"
 REFUSAL = "This version failed its check, so runs can't use it."
 CHECK_REFUSAL = "No cluster on Google Cloud can check it."
 ARCHIVED_AT = "2026-12-20T10:00:00Z"
@@ -44,7 +45,8 @@ def arena() -> Iterator[FakeArena]:
         ("POST", ENVIRONMENTS): ENVIRONMENT_VIEW,
         ("GET", ONE): ENVIRONMENT_VIEW,
         ("PATCH", ONE): {**ENVIRONMENT_VIEW, "name": "gsm-2"},
-        ("POST", f"{ONE}/share"): ENVIRONMENT_VIEW,
+        # Arena answers a share with the environment as the other agent sees it.
+        ("POST", f"{ONE}/share"): {**ENVIRONMENT_VIEW, "agentId": OTHER_AGENT},
         ("PUT", f"{ONE}/current-version"): ENVIRONMENT_VIEW,
         ("GET", VERSIONS): page(ENV_VERSION_VIEW),
         ("POST", VERSIONS): V2,
@@ -208,6 +210,7 @@ def test_environments_create_prints_the_command_that_adds_a_version(
     assert environments(arena, "create", "gsm") == [
         "Created gsm.",
         f"Next: arena agent environments versions add gsm VERSION --agent {AGENT}",
+        f"Open: {arena.open_url(AGENT, 'environment', ENV)}",
     ]
 
 
@@ -230,27 +233,47 @@ def test_a_suggested_command_leaves_out_an_agent_nobody_passed(
 ) -> None:
     lines = without_agent_option("environments", *args)
 
-    assert lines[-1] == f"Next: arena agent environments {suggested}"
+    assert lines[-2] == f"Next: arena agent environments {suggested}"
 
 
 @pytest.mark.parametrize(
     ("args", "said"),
     [
         (("update", "gsm", "--name", "gsm-2"), "Updated gsm-2."),
-        (("share", "gsm", "--to", OTHER_AGENT), "Shared gsm."),
         (("set-current", "gsm", "v1"), "v1 is now the current version of gsm."),
-        (
-            ("versions", "rebuild-image", "gsm", "v1", "--yes"),
-            "Rebuilding the sandbox image for version v1.",
-        ),
         (("versions", "archive", "gsm", "v1", "--yes"), "Archived v1."),
     ],
-    ids=["update", "share", "set-current", "rebuild-image", "archive"],
+    ids=["update", "set-current", "archive"],
 )
 def test_a_change_prints_one_line(
     arena: FakeArena, args: tuple[str, ...], said: str
 ) -> None:
     assert environments(arena, *args) == [said]
+
+
+@pytest.mark.parametrize("to", [OTHER_AGENT, "sales"], ids=["id", "name"])
+def test_sharing_an_environment_links_to_it_on_the_other_agent(
+    arena: FakeArena, to: str
+) -> None:
+    arena.routes[("GET", "agents")] = page(
+        {**AGENT_VIEW, "id": OTHER_AGENT, "name": "sales"}
+    )
+
+    assert environments(arena, "share", "gsm", "--to", to) == [
+        "Shared gsm.",
+        f"Open: {arena.open_url(OTHER_AGENT, 'environment', ENV)}",
+    ]
+
+
+def test_rebuilding_an_image_says_so_and_links_to_the_environment(
+    arena: FakeArena,
+) -> None:
+    lines = environments(arena, "versions", "rebuild-image", "gsm", "v1", "--yes")
+
+    assert lines == [
+        "Rebuilding the sandbox image for version v1.",
+        f"Open: {arena.open_url(AGENT, 'environment', ENV)}",
+    ]
 
 
 def test_a_change_prints_control_characters_as_escapes(arena: FakeArena) -> None:
@@ -480,7 +503,21 @@ def test_a_new_version_prints_the_command_that_shows_it(
     assert lines == [
         said,
         f"Next: arena agent environments versions show gsm v2 --agent {AGENT}",
+        f"Open: {arena.open_url(AGENT, 'environment', ENV)}",
     ]
+
+
+def test_a_version_copied_to_another_environment_links_to_that_environment(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("POST", f"{VERSION}/copy")] = {**V2, "environmentId": OTHER_ENV}
+
+    lines = environments(
+        *(arena, "versions", "copy", "gsm", "v1", "--name", "v2"),
+        *("--to-environment", OTHER_ENV),
+    )
+
+    assert lines[-1] == f"Open: {arena.open_url(AGENT, 'environment', OTHER_ENV)}"
 
 
 NEW_VERSION = pytest.mark.parametrize(
@@ -597,6 +634,10 @@ def test_a_failed_request_prints_arenas_error_and_nothing_on_stdout(
         (
             ("versions", "copy", ENV, ENV_VERSION, "--name", "v2"),
             ("POST", f"{VERSION}/copy"),
+        ),
+        (
+            ("versions", "rebuild-image", ENV, ENV_VERSION, "--yes"),
+            ("POST", f"{VERSION}/sandbox-image"),
         ),
     ],
     ids=lambda value: " ".join(value[:2]) if value[0].islower() else "",

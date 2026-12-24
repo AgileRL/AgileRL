@@ -189,6 +189,10 @@ class FakeArena(ThreadingHTTPServer):
     def url(self) -> str:
         return f"http://127.0.0.1:{self.server_address[1]}"
 
+    def open_url(self, *what: str) -> str:
+        """The web app address that opens ``what``: an agent's id, then a kind and its id."""
+        return "/".join([self.url, "open", *what])
+
     def env(self, api_key: str | None = "cli-key") -> dict[str, str | None]:
         """The environment that points the CLI here; ``api_key=None`` leaves the stored key to sign in."""
         return {

@@ -81,13 +81,21 @@ def test_model_versions_show_prints_a_version_with_its_id_last(
     ]
 
 
+def test_adding_a_version_says_so_and_links_to_it(arena: FakeArena) -> None:
+    lines = printed(
+        *(arena, "agent", "model-versions", "add", "--checkpoint", CHECKPOINT),
+        *ON_AGENT,
+    )
+
+    assert lines == [
+        f"Added support-cispo, best ({MODEL_VERSION}).",
+        f"Open: {arena.open_url(AGENT, 'model-version', MODEL_VERSION)}",
+    ]
+
+
 @pytest.mark.parametrize(
     ("args", "said"),
     [
-        (
-            ("add", "--checkpoint", CHECKPOINT),
-            f"Added support-cispo, best ({MODEL_VERSION}).",
-        ),
         (("label", MODEL_VERSION, "v3"), f"Labelled {MODEL_VERSION} as v3."),
         (
             ("label", MODEL_VERSION, "--clear"),
@@ -98,7 +106,7 @@ def test_model_versions_show_prints_a_version_with_its_id_last(
             f"Removed {MODEL_VERSION} from the registry.",
         ),
     ],
-    ids=["add", "label", "clear", "remove"],
+    ids=["label", "clear", "remove"],
 )
 def test_a_change_to_a_version_prints_one_line(
     arena: FakeArena, args: tuple[str, ...], said: str

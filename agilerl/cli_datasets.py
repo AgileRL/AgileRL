@@ -69,6 +69,7 @@ from agilerl.output import (
     print_sent,
     print_text,
 )
+from agilerl.web_links import print_open
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +241,7 @@ def datasets_upload(
                 raise stop.__cause__ from None
             raise
     emit_changed_dataset(dataset)
+    print_open(client, agent, "dataset", dataset["id"])
 
 
 class UploadUnresolvedError(ArenaAPIError):
@@ -801,6 +803,7 @@ def datasets_import(
     with arena(settings) as client:
         imported = client.request("POST", agent_path(agent, "datasets"), json=body)
     emit_changed_dataset(imported)
+    print_open(client, agent, "dataset", imported["id"])
 
 
 @datasets_group.command("archive")
@@ -962,6 +965,7 @@ def datasets_copy(
             "POST", path, json=body, min_timeout=COPY_TIMEOUT_SECONDS
         )
     emit_changed_dataset(copied, to_agent)
+    print_open(client, body["toAgentId"], "dataset", copied["id"])
 
 
 @datasets_group.command("retry")
@@ -974,6 +978,7 @@ def datasets_retry(settings: Settings, agent: str, dataset: str) -> None:
         retried = client.request("POST", dataset_path(client, agent, dataset, "retry"))
     show = suggested("datasets", "show", retried["name"])
     emit_change(retried, f"Retrying {retried['name']}.\nNext: {show}")
+    print_open(client, agent, "dataset", retried["id"])
 
 
 @datasets_group.command("usage")
@@ -1058,6 +1063,7 @@ def datasets_share(
         body = {"toAgentId": agent_id(client, to_agent), "name": as_name}
         shared = client.request("POST", path, json=body)
     emit_changed_dataset(shared, to_agent)
+    print_open(client, body["toAgentId"], "dataset", shared["id"])
 
 
 @datasets_group.command("unshare")

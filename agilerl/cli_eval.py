@@ -39,6 +39,7 @@ from agilerl.cli_eval_views import (
     suite_lines,
     with_pass_if,
 )
+from agilerl.client import ArenaClient
 from agilerl.exceptions import ArenaConfigError
 from agilerl.formatting import money
 from agilerl.output import (
@@ -52,6 +53,7 @@ from agilerl.output import (
     print_text,
 )
 from agilerl.sdk import EvalSuiteRuns
+from agilerl.web_links import open_url, print_open
 
 eval_group = versioned_file_group("evals", "eval", archive_whole=True)
 eval_suite_group = versioned_file_group("eval-suites", "eval suite", archive_whole=True)
@@ -203,6 +205,7 @@ def eval_start(
         created,
         f"Started eval run {created['id']} (~{total}).\nCheck status: {follow}",
     )
+    print_open(client, agent, "eval-run", created["id"])
 
 
 def refuse_unpriced(quote: dict[str, Any], lines: list[dict[str, Any]]) -> None:
@@ -275,12 +278,17 @@ def emit_with_evals(
         emit_rows(reply, evals, with_pass_if(columns, evals))
 
 
-def emit_eval_run(run: dict) -> None:
-    """Print an eval run and its evals.
+def emit_eval_run(client: ArenaClient, agent: str, run: dict) -> None:
+    """Print an eval run, its link and its evals.
 
+    :param client: The client.
+    :param agent: The agent's id.
     :param run: Arena's ``EvalSuiteRunView``.
     """
-    emit_with_evals(run, eval_run_lines, EVAL_COLUMNS)
+    link = open_url(client, agent, "eval-run", run["id"])
+    emit_with_evals(
+        run, lambda run: [*eval_run_lines(run), ("Open", link)], EVAL_COLUMNS
+    )
 
 
 @click.group("eval-runs")
@@ -355,7 +363,7 @@ def eval_runs_latest(settings: Settings, agent: str, model_version: str | None) 
         path = agent_path(agent, "eval-suite-runs", "latest")
         latest = client.request("GET", path, params=params)
         if latest is not None:
-            emit_eval_run(latest)
+            emit_eval_run(client, agent, latest)
             return
         if json_output_enabled():
             print_json(latest)
@@ -398,7 +406,7 @@ def eval_runs_show(
     with arena(settings) as client:
         run = client.request("GET", agent_path(agent, "eval-suite-runs", eval_run_id))
         if eval_name is None:
-            emit_eval_run(run)
+            emit_eval_run(client, agent, run)
             return
         named = [line for line in run["evals"] if line["name"] == eval_name]
         if not named:

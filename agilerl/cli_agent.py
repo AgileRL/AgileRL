@@ -130,6 +130,7 @@ from agilerl.output import (
     print_sent,
     print_text,
 )
+from agilerl.web_links import print_open
 
 AGENT_KEY_PREFIX = "arena_agt_"
 
@@ -239,6 +240,7 @@ def agent_create(
         other = created["name"] if acting else None
         lines.append(f"Next: {suggested('keys', 'create', agent=other)}")
     emit_change(created, "\n".join(lines))
+    print_open(client, created["id"])
 
 
 def creation_version_id(client: ArenaClient, version: str) -> str:
@@ -910,7 +912,7 @@ def deploy(
                 client, path, body, f"Deploy {model_version or base_model} on {agent}"
             )
         reply = post_confirming_price(client, path, body, yes)
-    emit_deployment(agent, reply)
+    emit_deployment(client, agent, reply)
 
 
 def billed(quote: dict) -> str:
@@ -975,6 +977,7 @@ def start(settings: Settings, agent: str, yes: bool) -> None:
         f"Starting revision {starting['revision']}. {follow_deployment(agent, starting['id'])}",
         **starting,
     )
+    print_open(client, agent)
 
 
 @agent_group.group("deployments")
@@ -1139,9 +1142,8 @@ def rollback(settings: Settings, agent: str, yes: bool) -> None:
     """Roll back to the previous deployment revision, restoring its model and system prompt."""
     confirm(f"Roll back agent {agent}?", yes)
     with arena(settings) as client:
-        emit_deployment(
-            agent, post_confirming_price(client, agent_path(agent, "rollback"), {}, yes)
-        )
+        path = agent_path(agent, "rollback")
+        emit_deployment(client, agent, post_confirming_price(client, path, {}, yes))
 
 
 @agent_group.group("traces")
@@ -1263,6 +1265,7 @@ def model_versions_add(settings: Settings, agent: str, checkpoint_id: str) -> No
         path = agent_path(agent, "checkpoints", checkpoint_id, "registry")
         added = client.request("POST", path)
     emit_change(added, f"Added {added['displayName']} ({added['id']}).")
+    print_open(client, agent, "model-version", added["id"])
 
 
 @model_versions_group.command("show")

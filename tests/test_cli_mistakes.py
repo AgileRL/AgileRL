@@ -85,7 +85,11 @@ def test_an_environment_version_with_two_sources_is_one_line_without_a_traceback
 def test_an_image_version_without_a_port_leaves_the_port_to_arena(
     arena: FakeArena,
 ) -> None:
-    arena.routes[("POST", ENV_VERSIONS)] = {"id": ENV_VERSION, "versionName": "v1"}
+    arena.routes[("POST", ENV_VERSIONS)] = {
+        "id": ENV_VERSION,
+        "environmentId": ENV,
+        "versionName": "v1",
+    }
 
     result = arena.agent(
         *("environments", "versions", "add", ENV, "v1"),

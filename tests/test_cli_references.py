@@ -178,6 +178,7 @@ def test_deploy_says_the_revision_its_phase_and_how_to_follow_it(
     assert result.stdout == (
         "Revision 3 is Pending on hosted. "
         f"Run 'arena agent deployments show {DEPLOYMENT} --agent {AGENT}' to check when it is serving.\n"
+        f"Open: {arena.open_url(AGENT)}\n"
     )
 
 
@@ -199,7 +200,9 @@ def test_a_prompt_change_that_starts_nothing_does_not_say_to_wait_for_it(
     result = arena.agent("prompts", "serve", "support:v2", "--yes")
 
     assert result.exit_code == 0, result.output
-    assert result.stdout == f"Revision 3 is {phase} on hosted.{follow}\n"
+    assert result.stdout == (
+        f"Revision 3 is {phase} on hosted.{follow}\nOpen: {arena.open_url(AGENT)}\n"
+    )
 
 
 @pytest.mark.parametrize(

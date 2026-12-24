@@ -71,7 +71,7 @@ class FakeArena:
             "logs": "step 1",
             "truncated": False,
             "file": "train.parquet",
-            "run": {"name": "sft-1"},
+            "run": {"id": RUN, "name": "sft-1"},
             "attempt": 2,
             "fromCheckpoint": {"id": CHECKPOINT, "step": 2},
         }

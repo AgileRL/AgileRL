@@ -274,13 +274,22 @@ def test_classes_suggested_says_when_the_operator_must_be_upgraded_first(
 # Commands that change something print one line.
 
 
-def test_register_says_what_it_registered_then_the_next_command(
-    arena: FakeArena, tmp_path: Path
+@pytest.mark.parametrize(
+    ("body", "command"),
+    [({}, "reconnect"), ({"provider": "nebius"}, "create")],
+    ids=["your own", "one Arena creates"],
+)
+def test_register_says_what_it_registered_then_the_next_command_and_the_link(
+    arena: FakeArena, tmp_path: Path, body: dict[str, str], command: str
 ) -> None:
-    lines = printed(arena, "register", "-f", write(tmp_path, {"name": "acme-gpu"}))
+    arena.routes[("POST", "clusters")] = registered(body.get("provider"))
+    file = write(tmp_path, {"name": "acme-gpu", **body})
+
+    lines = printed(arena, "register", "-f", file)
 
     assert lines[0] == "Registered acme-gpu."
-    assert f"arena clusters reconnect {CLUSTER}" in " ".join(lines[1:])
+    assert f"arena clusters {command} {CLUSTER}" in " ".join(lines[1:-1])
+    assert lines[-1] == f"Open: {arena.open_url('compute')}"
     assert "tok-1" not in " ".join(lines)
 
 
