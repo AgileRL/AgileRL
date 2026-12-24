@@ -30,6 +30,10 @@ TFSTATE_BACKEND_PROFILE = "arena-tfstate"
 # the region key.
 JOB_REGION_ACCEPTER = "aws_vpc_peering_connection_accepter.job_region"
 JOB_REGION_NAT_TABLE = "aws_route_table.job_region_nat"
+# Checks of a new state access key, two seconds apart, before giving up on it, and
+# how many in a row AWS must accept.
+ACCESS_KEY_CHECKS = 45
+ACCESS_KEY_ACCEPTED_IN_A_ROW = 5
 AwsRun = Callable[..., subprocess.CompletedProcess[str]]
 ConfirmFn = Callable[[str], bool]
 
@@ -318,7 +322,7 @@ def provision_tfstate_user(
             f"{user_name!r}; a folder that saved one makes a new key on its next run."
         )
     credentials = _create_access_key(user_name, run=run)
-    _wait_for_access_key(credentials, run=run)
+    _wait_for_access_key(credentials, spec.aws_cloud().region, run=run)
     return credentials
 
 
@@ -492,17 +496,28 @@ def _create_access_key(user_name: str, run: AwsRun) -> TerraformStateCredentials
     return TerraformStateCredentials(access_key_id, secret_access_key)
 
 
-def _wait_for_access_key(credentials: TerraformStateCredentials, run: AwsRun) -> None:
-    # IAM rejects a new access key for several seconds after it is created.
-    for _ in range(30):
+def _wait_for_access_key(
+    credentials: TerraformStateCredentials, region: str, run: AwsRun
+) -> None:
+    # A new access key reaches a region's servers one by one, so one that was
+    # just accepted can still be refused by the next request.
+    accepted = 0
+    refusal = ""
+    for _ in range(ACCESS_KEY_CHECKS):
         result = run_aws(
-            ["sts", "get-caller-identity"], run=run, env=credentials.environ()
+            ["sts", "get-caller-identity", "--region", region],
+            run=run,
+            env=credentials.environ(),
         )
         if result.returncode == 0:
-            return
+            accepted += 1
+            if accepted == ACCESS_KEY_ACCEPTED_IN_A_ROW:
+                return
+        else:
+            accepted = 0
+            refusal = (result.stderr or result.stdout or "").strip()
         time.sleep(2)
-    detail = (result.stderr or result.stdout or "").strip()
-    msg = f"New Terraform state access key was not accepted by AWS. {detail}".strip()
+    msg = f"New Terraform state access key was not accepted by AWS. {refusal}".strip()
     raise click.ClickException(msg)
 
 
