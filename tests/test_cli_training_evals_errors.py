@@ -287,6 +287,18 @@ RAW_QUOTE_EVAL = {
             {**DEPLOYED_VIEW, "compute": RAW},
             id="deploy",
         ),
+        pytest.param(
+            (*TRAIN, "--quote"),
+            ("POST", f"{RUNS}/quote"),
+            {**RUN_QUOTE, "harness": RAW},
+            id="a training quote's harness",
+        ),
+        pytest.param(
+            (*TRAIN, "--quote"),
+            ("POST", f"{RUNS}/quote"),
+            {**RUN_QUOTE, "harness": "codex@0.98.0", "harnessConfig": RAW},
+            id="a training quote's harness config",
+        ),
     ],
 )
 def test_control_characters_in_a_reply_print_as_escapes(
@@ -362,6 +374,42 @@ def test_control_characters_in_a_reply_print_as_escapes(
             ("POST", DEPLOYMENTS),
             {**DEPLOYED_VIEW, "warnings": [RAW]},
             id="a deploy's warning",
+        ),
+        pytest.param(
+            (*EVAL, "--quote"),
+            ("POST", f"{SUITE_RUNS}/quote"),
+            {**EVAL_QUOTE, "harness": RAW},
+            id="an eval quote's harness, --quote",
+        ),
+        pytest.param(
+            (*EVAL, "--quote"),
+            ("POST", f"{SUITE_RUNS}/quote"),
+            {**EVAL_QUOTE, "harness": "codex@0.98.0", "harnessConfig": RAW},
+            id="an eval quote's harness config, --quote",
+        ),
+        pytest.param(
+            (*EVAL, "--quote"),
+            ("POST", f"{SUITE_RUNS}/quote"),
+            {**EVAL_QUOTE, "warnings": [RAW]},
+            id="an eval quote's warning, --quote",
+        ),
+        pytest.param(
+            (*EVAL, "--yes"),
+            ("POST", f"{SUITE_RUNS}/quote"),
+            {**EVAL_QUOTE, "harness": RAW},
+            id="an eval quote's harness, --yes",
+        ),
+        pytest.param(
+            (*EVAL, "--yes"),
+            ("POST", f"{SUITE_RUNS}/quote"),
+            {**EVAL_QUOTE, "harness": "codex@0.98.0", "harnessConfig": RAW},
+            id="an eval quote's harness config, --yes",
+        ),
+        pytest.param(
+            (*EVAL, "--yes"),
+            ("POST", f"{SUITE_RUNS}/quote"),
+            {**EVAL_QUOTE, "warnings": [RAW]},
+            id="an eval quote's warning, --yes",
         ),
     ],
 )

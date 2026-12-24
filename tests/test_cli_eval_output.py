@@ -29,7 +29,7 @@ from tests.arena_views import (
     SUITE_RUN_VIEW,
 )
 from tests.test_cli_account_output import printed
-from tests.test_cli_command_cleanup import ROOT, FakeArena, page, serve
+from tests.test_cli_command_cleanup import ROOT, FakeArena, page, refused, serve
 
 ON_AGENT = ("--agent", AGENT)
 SUITE_RUNS = f"{ROOT}/eval-suite-runs"
@@ -792,3 +792,134 @@ def test_json_of_an_eval_is_its_run_with_the_report(arena: FakeArena) -> None:
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == EVAL_RUN_VIEW
     assert result.stderr == ""
+
+
+# The quote's harness and warnings (docs/design/af14-1050b-harness-output.md, promises 2, 3 and 5)
+
+PLAYED = {"harness": "codex@0.98.0", "harnessConfig": "codex:v2"}
+HARNESS_LINE = "Harness: codex@0.98.0, config codex:v2"
+ARCHIVED = (
+    "harness_config codex:v2 is archived; the run would still use it. Name a version "
+    "that isn't archived, or leave the version off for the current one."
+)
+OTHER_WARNING = "The harness is slow to start."
+# With --quote, and with neither --quote nor --yes, where it asks to start.
+QUOTED_OR_ASKED = pytest.mark.parametrize(
+    "flags", [("--quote",), ()], ids=["--quote", "asks to start"]
+)
+
+
+def notes(arena: FakeArena, *flags: str, **changes: Any) -> list[str]:
+    """The lines ``eval`` prints on stderr once its quote has ``changes``."""
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = {**EVAL_QUOTE, **changes}
+    return arena.agent(*EVAL, *flags).stderr.splitlines()
+
+
+@QUOTED_OR_ASKED
+def test_eval_names_the_quotes_harness_and_its_config_on_stderr(
+    arena: FakeArena, flags: tuple[str, ...]
+) -> None:
+    lines = notes(arena, *flags, **PLAYED)
+
+    assert [line for line in lines if "arness" in line] == [HARNESS_LINE]
+
+
+@QUOTED_OR_ASKED
+def test_eval_names_a_harness_with_no_config_alone(
+    arena: FakeArena, flags: tuple[str, ...]
+) -> None:
+    lines = notes(arena, *flags, harness="codex@0.98.0")
+
+    assert [line for line in lines if "arness" in line] == ["Harness: codex@0.98.0"]
+
+
+@QUOTED_OR_ASKED
+def test_eval_says_nothing_of_a_harness_or_a_warning_when_arena_sends_none(
+    arena: FakeArena, flags: tuple[str, ...]
+) -> None:
+    lines = notes(arena, *flags)
+
+    assert [line for line in lines if "arness" in line or "Warning" in line] == []
+
+
+@QUOTED_OR_ASKED
+def test_eval_prints_each_of_the_quotes_warnings_on_stderr(
+    arena: FakeArena, flags: tuple[str, ...]
+) -> None:
+    lines = notes(arena, *flags, warnings=[ARCHIVED, OTHER_WARNING])
+
+    assert [line for line in lines if line.startswith("Warning: ")] == [
+        f"Warning: {ARCHIVED}",
+        f"Warning: {OTHER_WARNING}",
+    ]
+
+
+def test_eval_names_the_harness_and_warns_before_it_asks_to_start(
+    arena: FakeArena,
+) -> None:
+    lines = notes(arena, **PLAYED, warnings=[ARCHIVED])
+
+    # The question is the one line with the quote's total.
+    [question] = [n for n, line in enumerate(lines) if "$3.31" in line]
+    assert {HARNESS_LINE, f"Warning: {ARCHIVED}"} <= set(lines[:question])
+
+
+def test_eval_quotes_table_is_the_same_with_a_harness_and_a_warning(
+    arena: FakeArena,
+) -> None:
+    before = printed(arena, "agent", *EVAL, "--quote", *ON_AGENT)
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = {
+        **EVAL_QUOTE,
+        **PLAYED,
+        "warnings": [ARCHIVED],
+    }
+
+    assert printed(arena, "agent", *EVAL, "--quote", *ON_AGENT) == before
+
+
+def test_eval_quote_as_json_is_arenas_reply_alone_with_a_harness_and_warnings(
+    arena: FakeArena,
+) -> None:
+    reply = {**EVAL_QUOTE, **PLAYED, "warnings": [ARCHIVED]}
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = reply
+
+    result = arena.agent(*EVAL, "--quote", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == reply
+    assert result.stderr == ""
+
+
+def test_eval_as_json_names_the_harness_and_warns_on_stderr(arena: FakeArena) -> None:
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = {
+        **EVAL_QUOTE,
+        **PLAYED,
+        "warnings": [ARCHIVED],
+    }
+
+    result = arena.agent(*EVAL, "--yes", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert {HARNESS_LINE, f"Warning: {ARCHIVED}"} <= set(result.stderr.splitlines())
+    assert json.loads(result.stdout) == {**SUITE_RUN_VIEW, "state": "running"}
+
+
+def test_eval_as_json_names_the_harness_and_warns_before_it_starts(
+    arena: FakeArena,
+) -> None:
+    """A refused start still has both lines, ahead of Arena's refusal."""
+    arena.routes |= {
+        ("POST", f"{SUITE_RUNS}/quote"): {
+            **EVAL_QUOTE,
+            **PLAYED,
+            "warnings": [ARCHIVED],
+        },
+        ("POST", SUITE_RUNS): refused,
+    }
+
+    result = arena.agent(*EVAL, "--yes", json_output=True)
+
+    assert result.exit_code == 1, result.output
+    before, refusal, _ = result.stderr.partition("Not allowed here.")
+    assert refusal
+    assert {HARNESS_LINE, f"Warning: {ARCHIVED}"} <= set(before.splitlines())

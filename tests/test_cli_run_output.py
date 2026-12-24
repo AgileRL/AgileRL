@@ -1200,3 +1200,80 @@ def test_train_quote_as_json_is_arenas_replies_with_every_class(
         "quote": RUN_QUOTE,
         "fit": computes,
     }
+
+
+# The quote's harness (docs/design/af14-1050b-harness-output.md, promise 1)
+
+PLAYED = {"harness": "codex@0.98.0", "harnessConfig": "codex:v2"}
+HARNESS_LINE = "  harness codex@0.98.0, config codex:v2"
+QUOTE_LINES_WITH_HARNESS = [*QUOTE_LINES[:2], HARNESS_LINE, *QUOTE_LINES[2:]]
+
+
+def quote_lines(arena: FakeArena, manifest: str, **changes: Any) -> list[str]:
+    """What ``train --quote`` prints from its ``Quote:`` line on, once the quote has ``changes``."""
+    arena.routes[("POST", f"{RUNS}/quote")] = {**RUN_QUOTE, **changes}
+    lines = printed(arena, "agent", "train", "-f", manifest, "--quote", *ON_AGENT)
+    [start] = [n for n, line in enumerate(lines) if line.startswith("Quote: ")]
+    return lines[start:]
+
+
+def test_train_quote_names_the_harness_and_its_config_after_the_context(
+    arena: FakeArena, manifest: str
+) -> None:
+    assert quote_lines(arena, manifest, **PLAYED) == QUOTE_LINES_WITH_HARNESS
+
+
+def test_train_quote_names_the_harness_after_the_price_when_there_is_no_context(
+    arena: FakeArena, manifest: str
+) -> None:
+    lines = quote_lines(arena, manifest, contextLength=None, **PLAYED)
+
+    assert lines == [QUOTE_LINES[0], HARNESS_LINE, *QUOTE_LINES[2:]]
+
+
+def test_train_quote_names_a_harness_with_no_config_alone(
+    arena: FakeArena, manifest: str
+) -> None:
+    lines = quote_lines(arena, manifest, harness="codex@0.98.0")
+
+    assert lines == [*QUOTE_LINES[:2], "  harness codex@0.98.0", *QUOTE_LINES[2:]]
+
+
+def test_train_quote_has_no_harness_line_when_no_harness_plays(
+    arena: FakeArena, manifest: str
+) -> None:
+    assert quote_lines(arena, manifest) == QUOTE_LINES
+
+
+def test_train_names_the_harness_in_the_quote_it_prints_before_it_starts(
+    arena: FakeArena, manifest: str
+) -> None:
+    arena.routes[("POST", f"{RUNS}/quote")] = {**RUN_QUOTE, **PLAYED}
+
+    lines = printed(arena, "agent", "train", "-f", manifest, "--yes", *ON_AGENT)
+
+    assert lines[: len(QUOTE_LINES_WITH_HARNESS)] == QUOTE_LINES_WITH_HARNESS
+
+
+def test_train_as_json_names_the_harness_on_stderr_with_the_rest_of_the_quote(
+    arena: FakeArena, manifest: str
+) -> None:
+    arena.routes[("POST", f"{RUNS}/quote")] = {**RUN_QUOTE, **PLAYED}
+
+    result = arena.agent("train", "-f", manifest, "--yes", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr.splitlines() == QUOTE_LINES_WITH_HARNESS
+    assert json.loads(result.stdout) == {**RUN_DETAIL, "orgFirstTrainingRun": False}
+
+
+def test_train_quote_as_json_keeps_arenas_harness_fields(
+    arena: FakeArena, manifest: str
+) -> None:
+    reply = {**RUN_QUOTE, **PLAYED}
+    arena.routes[("POST", f"{RUNS}/quote")] = reply
+
+    result = arena.agent("train", "-f", manifest, "--quote", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["quote"] == reply

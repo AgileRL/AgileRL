@@ -333,7 +333,7 @@ def test_tabs_and_line_breaks_in_a_compact_cell_are_one_space(
     result = arena.cli("harnesses", "list")
 
     assert result.exit_code == 0, result.output
-    assert result.stdout == "Name\tDescription\naider\tEdits code\n"
+    assert result.stdout == "Name\tVersion\tDescription\naider\t\tEdits code\n"
 
 
 def test_tabs_and_line_breaks_in_a_compact_objects_value_are_one_space(
@@ -354,7 +354,10 @@ def test_a_long_compact_value_is_not_wrapped_on_a_terminal(
 
     drawn = terminal("--output", "compact", "harnesses", "list", columns=60)
 
-    assert drawn.splitlines() == ["Name\tDescription", f"aider\t{LONG}"]
+    assert drawn.splitlines() == [
+        "Name\tVersion\tDescription",
+        f"aider\t\t{LONG}",
+    ]
 
 
 def test_a_long_refusal_and_its_field_error_are_a_compact_line_each(
@@ -468,7 +471,7 @@ def test_a_long_table_value_wraps_to_the_terminal(
 
     lines = plain(terminal("harnesses", "list", columns=60))
 
-    assert lines[0] == "Name   Description"
+    assert lines[0] == "Name   Version  Description"
     assert max(len(line) for line in lines) <= 60
     assert " ".join(" ".join(lines[1:]).split()) == f"aider {LONG}"
 
@@ -630,3 +633,68 @@ def test_the_upgrade_notice_on_a_terminal_prints_control_characters_as_escapes()
 
     assert ESCAPED in text
     assert RAW not in text
+
+
+# harnesses list's version (docs/design/af14-1050b-harness-output.md)
+
+CODEX = {"name": "codex", "description": "OpenAI's coding agent."}
+
+
+def test_harnesses_list_prints_the_newest_version_alone(
+    arena: FakeArena,
+) -> None:
+    """Promise 4. Arena sends the oldest first, and 0.98.0 is older than 0.101.0."""
+    arena.routes[("GET", "harnesses")] = [
+        {**CODEX, "versions": ["0.98.0", "0.101.0", "0.177.4"]}
+    ]
+
+    result = arena.cli("harnesses", "list")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        "Name\tVersion\tDescription",
+        "codex\t0.177.4\tOpenAI's coding agent.",
+    ]
+
+
+@pytest.mark.parametrize(
+    "sent", [{}, {"versions": []}], ids=["no versions", "an empty list"]
+)
+def test_harnesses_list_leaves_the_version_empty_when_arena_sends_none(
+    arena: FakeArena, sent: dict[str, list[str]]
+) -> None:
+    """Promise 4 and the failure spec: an older Arena sends no ``versions``."""
+    arena.routes[("GET", "harnesses")] = [{**CODEX, **sent}]
+
+    result = arena.cli("harnesses", "list")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [
+        "Name\tVersion\tDescription",
+        "codex\t\tOpenAI's coding agent.",
+    ]
+
+
+@pytest.mark.parametrize("output", ["compact", "table"])
+def test_control_characters_in_a_harness_version_print_as_escapes(
+    arena: FakeArena, output: str
+) -> None:
+    arena.routes[("GET", "harnesses")] = [{**CODEX, "versions": [RAW]}]
+
+    result = arena.cli("--output", output, "harnesses", "list")
+
+    assert result.exit_code == 0, result.output
+    assert ESCAPED in result.stdout
+    assert "\x07" not in result.stdout
+
+
+def test_harnesses_list_as_json_keeps_every_version_in_arenas_order(
+    arena: FakeArena,
+) -> None:
+    reply = [{**CODEX, "versions": ["0.98.0", "0.101.0"]}]
+    arena.routes[("GET", "harnesses")] = reply
+
+    result = arena.cli("harnesses", "list", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == reply

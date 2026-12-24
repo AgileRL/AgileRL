@@ -985,3 +985,22 @@ def model_version_id(client: ArenaClient, agent: str, version: str) -> str:
         alias_key="displayName",
         list_command="arena agent model-versions list",
     )["id"]
+
+
+def print_warnings(reply: dict) -> None:
+    """Print each warning a quote or a run carries, on stderr.
+
+    :param reply: Arena's reply.
+    """
+    for warning in reply.get("warnings", []):
+        print_text(f"Warning: {warning}", err=True)
+
+
+def quoted_harness(quote: dict) -> str | None:
+    """The harness a quoted run's episodes go through, and its config.
+
+    :param quote: A training or eval quote.
+    :return: Such as ``codex@0.98.0, config codex:v2``; ``None`` when no harness plays.
+    """
+    harness, config = quote.get("harness"), quote.get("harnessConfig")
+    return f"{harness}, config {config}" if harness and config else harness

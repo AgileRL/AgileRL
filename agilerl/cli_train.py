@@ -29,6 +29,8 @@ from agilerl.cli_common import (
     manifest_file_option,
     page_options,
     paged_id,
+    print_warnings,
+    quoted_harness,
     read_manifest,
     suggested,
     window_options,
@@ -325,15 +327,6 @@ def dollars(amount: float | str) -> str:
     return f"~${Decimal(str(amount)):.2f}"
 
 
-def print_warnings(reply: dict) -> None:
-    """Print each warning a quote or a run carries, on stderr.
-
-    :param reply: ``POST …/training-runs/quote``'s reply, or a run.
-    """
-    for warning in reply.get("warnings", []):
-        print_text(f"Warning: {warning}", err=True)
-
-
 def print_quote(quote: dict) -> None:
     """Print where a run trains, on what, for how long and what it costs.
 
@@ -348,6 +341,8 @@ def print_quote(quote: dict) -> None:
     )
     if quote.get("contextLength") is not None:
         say(f"  context {quote['contextLength']:,} tokens")
+    if harness := quoted_harness(quote):
+        say(f"  harness {harness}")
     if quote.get("steps") is not None:
         step_seconds = quote.get("stepSeconds")
         timing = "" if step_seconds is None else f", about {step_seconds:.1f} s/step"

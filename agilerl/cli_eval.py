@@ -20,6 +20,8 @@ from agilerl.cli_common import (
     emit_page_rows,
     model_version_id,
     page_options,
+    print_warnings,
+    quoted_harness,
     suggested,
     window_options,
     yes_option,
@@ -166,7 +168,7 @@ def eval_start(
                 print_json(quote)
                 return
             emit_rows(quote, quote_rows(quote), QUOTE_COLUMNS)
-            print_reasons(reasons)
+            print_quote_notes(quote, reasons)
             return
         priced = all(line["hourlyUsd"] is not None for line in lines) and all(
             eval_line["estimateUsd"] is not None for eval_line in quote["evals"]
@@ -179,7 +181,7 @@ def eval_start(
                 "an eval's rows aren't counted yet, or its GPUs have no price."
             )
             raise click.ClickException(message)
-        print_reasons(reasons)
+        print_quote_notes(quote, reasons)
         for eval_line in quote["evals"]:
             if skip := eval_line["skipped"]:
                 said = f"{eval_line['name']} is skipped: {skip['message']}"
@@ -199,11 +201,15 @@ def eval_start(
     )
 
 
-def print_reasons(reasons: list[str]) -> None:
-    """Print what Arena says of the machines a quote prices, on stderr.
+def print_quote_notes(quote: dict, reasons: list[str]) -> None:
+    """Print a quote's harness, its warnings and what Arena says of the machines it prices, on stderr.
 
+    :param quote: Arena's ``EvalSuiteRunQuote``.
     :param reasons: Arena's words, one for each machine it says something of.
     """
+    if harness := quoted_harness(quote):
+        print_text(f"Harness: {harness}", err=True)
+    print_warnings(quote)
     for reason in reasons:
         print_text(reason, err=True)
 

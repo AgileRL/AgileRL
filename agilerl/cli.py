@@ -729,6 +729,8 @@ def harnesses_list(settings: Settings) -> None:
         harnesses,
         {
             "Name": lambda harness: harness["name"],
+            # Arena sends the versions oldest first.
+            "Version": lambda harness: (harness.get("versions") or [""])[-1],
             "Description": lambda harness: harness["description"],
         },
     )
