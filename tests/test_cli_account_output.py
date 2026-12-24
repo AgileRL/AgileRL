@@ -278,6 +278,7 @@ def test_credits_of_an_invoiced_organization_say_the_balance_is_not_used(
         ("aws", "AWS Marketplace"),
         ("gcp", "Google Cloud Marketplace"),
         ("snowflake", "Snowflake Marketplace"),
+        ("azure", "Azure Marketplace"),
     ],
 )
 def test_credits_name_the_marketplace_that_bills(

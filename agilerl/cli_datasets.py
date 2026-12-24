@@ -686,14 +686,14 @@ def usable_url(url: str, base_url: str) -> httpx.URL:
 
 
 def put_part(client: ArenaClient, delivery: str, url: str, body: bytes) -> str:
-    """PUT one part where the upload's parts go and return its ``ETag``.
+    """PUT one part where the upload's parts go and return its receipt.
 
     :param client: The client.
     :param delivery: ``presigned``: ``url`` goes straight to the store and
         takes no credentials. ``api``: ``url`` is a path on Arena's API.
     :param url: The part's URL.
     :param body: The part's bytes.
-    :return: The part's ``ETag``.
+    :return: The part's ``ETag``, or its URL's ``blockid`` when the store gives none.
     :raises ArenaAPIError: If the part didn't upload.
     """
     part = usable_url(url, client.base_url if delivery == "api" else "")
@@ -707,7 +707,8 @@ def put_part(client: ArenaClient, delivery: str, url: str, body: bytes) -> str:
         )
     else:
         response = put_to_store(client, url, body)
-    etag = response.headers.get("ETag")
+    # Azure's Put Block answers with no ETag: the block ID in the part's URL is its receipt.
+    etag = response.headers.get("ETag") or part.params.get("blockid")
     if not etag:
         msg = "The store took a part but gave no ETag."
         raise ArenaAPIError(msg, status_code=response.status_code)

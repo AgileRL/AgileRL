@@ -27,6 +27,7 @@ BILLING = {
     "aws": "AWS Marketplace",
     "gcp": "Google Cloud Marketplace",
     "snowflake": "Snowflake Marketplace",
+    "azure": "Azure Marketplace",
 }
 # A model's uses in the order they are listed, as they are shown.
 USES = {
