@@ -625,6 +625,20 @@ def test_runs_show_says_why_a_run_failed_or_waits(
     assert show(arena, **changes)["status"] == f"{changes['phase']}: {status}"
 
 
+def test_runs_show_a_queued_resume_does_not_repeat_the_old_failure(
+    arena: FakeArena,
+) -> None:
+    status = show(
+        arena,
+        phase="Failed",
+        failureReason="The trainer ran out of memory.",
+        waitingReason="ResumeQueued",
+        waitingMessage="Resume queued. It starts once the machines are released.",
+    )["status"]
+
+    assert status == "Queued to resume: It starts once the machines are released."
+
+
 STARTING = "Starting run. Cluster setup may take a few minutes."
 
 
@@ -858,6 +872,12 @@ def test_runs_show_names_an_unlabelled_model_version_by_its_id(
     ("phase", "message", "shown"),
     [
         ("Running", None, "Running"),
+        (
+            "Running",
+            "runs in suite run 01JABCDEFGHJKMNPQRSTVWXYZ0's job",
+            f"Running (eval run {EVAL_RUN})",
+        ),
+        ("Running", "Waiting for machines.", "Running: Waiting for machines."),
         ("Pending", "Waiting for machines.", "Pending: Waiting for machines."),
         ("Failed", "The judge refused.", "Failed: The judge refused."),
         ("Skipped", "The agent has no suite.", "Skipped: The agent has no suite."),

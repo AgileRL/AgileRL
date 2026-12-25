@@ -651,15 +651,18 @@ def template(settings: Settings, training_type: str) -> None:
     if training_type not in kinds:
         msg = f"Invalid training type {training_type!r}. Choose one of: {', '.join(kinds)}."
         raise click.BadParameter(msg, param_hint="TRAINING_TYPE")
+    # What a kind that plays no episodes leaves out.
+    no_episodes = ("environment", "harness", "harness_config")
     # Per kind: the fields of which it sets one, those it sets, those it doesn't take.
     template_fields = {
-        "supervised": ((), ("dataset",), ("environment", "rubric", "teacher")),
-        "preference": ((), ("dataset",), ("environment", "rubric", "teacher")),
+        "supervised": ((), ("dataset",), (*no_episodes, "rubric", "teacher")),
+        "preference": ((), ("dataset",), (*no_episodes, "rubric", "teacher")),
         "reinforcement": (("dataset", "environment"), ("rubric",), ("teacher",)),
-        "distillation": ((), ("dataset", "teacher"), ("environment",)),
+        "distillation": ((), ("dataset", "teacher"), no_episodes),
     }
     # A kind Arena added after this release lists every field as optional.
     one_of, must, not_taken = template_fields.get(training_type, ((), (), ()))
+    either = " Set this or environment, not both." if "environment" in not_taken else ""
     options = {option.field: option for option in field_options(schema)}
     optional = [
         field
@@ -672,7 +675,11 @@ def template(settings: Settings, training_type: str) -> None:
         ("Set", must),
         ("Optional", optional),
     ):
-        said = [f"# {f}:   # {options[f].help}" for f in fields if f in options]
+        said = [
+            f"# {f}:   # {options[f].help.replace(either, '')}"
+            for f in fields
+            if f in options
+        ]
         if said:
             lines.extend([f"# {heading}:", *said])
     click.echo("\n".join(lines))

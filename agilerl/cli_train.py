@@ -738,9 +738,9 @@ def print_resume(unconfirmed: dict) -> None:
         "checkpoint), or last (its last checkpoint). Resuming from an earlier "
         "checkpoint is rejected once a later checkpoint is a model version (Arena "
         "creates model versions for every run's best and last checkpoints). To train "
-        "from an earlier checkpoint, start a new run instead: keep it in Models from "
-        "the run's Checkpoints tab, then pass its model version to "
-        "`arena agent train --start-model`."
+        "from an earlier checkpoint, start a new run instead: keep it in Models with "
+        "`arena agent model-versions add --checkpoint` or from the run's Checkpoints "
+        "tab, then pass its model version to `arena agent train --start-model`."
     ),
 )
 @yes_option

@@ -257,6 +257,13 @@ def print_quote_notes(quote: dict, reasons: list[str]) -> None:
     """
     if harness := quoted_harness(quote):
         print_text(f"Harness: {harness}", err=True)
+    if any(line.get("judge") for line in quote["evals"]):
+        note = (
+            "Judge prices assume the judge scores every row. A rubric of plain Python "
+            "that takes no judge doesn't call it to score, so that part isn't billed. "
+            "Comparing two versions, and simulating a user or a tool, still do."
+        )
+        print_text(note, err=True)
     print_warnings(quote)
     for reason in reasons:
         print_text(reason, err=True)

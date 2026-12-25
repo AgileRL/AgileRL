@@ -152,6 +152,11 @@ def run_status(run: dict) -> str:
     """
     # A run that starts or finishes as it should has its phase as the reason.
     reason = None if run["waitingReason"] == run["phase"] else run["waitingReason"]
+    # The run still has its ended phase until the resume starts.
+    if reason == "ResumeQueued":
+        return (
+            f"Queued to resume: {run['waitingMessage'].removeprefix('Resume queued. ')}"
+        )
     # The ``waitingReason`` values whose ``waitingMessage`` Arena already writes for people.
     named_waits = (
         "InsufficientCredits",
@@ -243,6 +248,12 @@ def after_run_eval_text(evaluation: dict | None) -> str:
     if evaluation is None:
         return ""
     score = interval((evaluation["result"] or {}).get("score"))
+    # A running eval's message names Arena's job, not the eval run to look up.
+    job = "runs in suite run "
+    if evaluation["phase"] == "Running" and (evaluation["message"] or "").startswith(
+        job
+    ):
+        return f"Running (eval run {evaluation['evalRunId']})"
     return with_reason(evaluation["phase"], score or evaluation["message"])
 
 

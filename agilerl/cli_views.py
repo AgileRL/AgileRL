@@ -59,7 +59,10 @@ def credits_lines(billing: dict) -> Lines:
         auto = f"off ({reason})" if reason else "off"
     return [
         ("Balance", money(billing["balanceUsd"]) + unused),
-        ("Billing", BILLING[mode] + (f" (billed to {billed_to})" if billed_to else "")),
+        (
+            "Billing",
+            BILLING[mode] + (f"; invoices to {billed_to}" if billed_to else ""),
+        ),
         ("Auto top-up", auto),
         ("State", credit_state(billing)),
     ]

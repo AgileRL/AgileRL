@@ -267,7 +267,7 @@ def test_credits_of_an_invoiced_organization_say_the_balance_is_not_used(
 
     assert lines == [
         "balance: $100.00 (not used: organization is invoiced)",
-        "billing: invoice (billed to AgileRL <nick@agilerl.com>)",
+        "billing: invoice; invoices to AgileRL <nick@agilerl.com>",
         "auto top-up: off",
     ]
 

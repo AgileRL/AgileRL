@@ -53,6 +53,13 @@ def test_the_agent_option_takes_a_name_or_a_slug(arena: FakeArena, ref: str) -> 
     assert arena.calls[-1][1] == f"{ROOT}/training-runs"
 
 
+def test_the_archive_question_names_the_agent(arena: FakeArena) -> None:
+    result = arena.cli("agent", "archive", "--agent", "md-support")
+
+    assert "Archive agent md-support?" in result.output
+    assert arena.writes() == []
+
+
 def test_agent_show_takes_the_agent_as_an_argument(arena: FakeArena) -> None:
     result = arena.cli("agent", "show", "md-support")
 
@@ -183,26 +190,37 @@ def test_deploy_says_the_revision_its_phase_and_how_to_follow_it(
 
 
 @pytest.mark.parametrize(
-    ("phase", "suspended_by", "follow"),
+    ("phase", "suspended_by", "said"),
     [
-        ("Serving", None, ""),
-        ("Idle", None, ""),
-        ("Stopped", "user", f" Run 'arena agent start --agent {AGENT}' to serve it."),
-        ("Serving", "user", f" Run 'arena agent start --agent {AGENT}' to serve it."),
+        ("Serving", None, "No change: revision 3 already serves support:v2."),
+        ("Idle", None, "No change: revision 3 already serves support:v2."),
+        (
+            "Suspended",
+            None,
+            "No change: revision 3 is Suspended and already has support:v2.",
+        ),
+        (
+            "Stopped",
+            "user",
+            f"Revision 3 is Stopped on hosted. Run 'arena agent start --agent {AGENT}' to serve it.",
+        ),
+        (
+            "Serving",
+            "user",
+            f"Revision 3 is Serving on hosted. Run 'arena agent start --agent {AGENT}' to serve it.",
+        ),
     ],
-    ids=["serving", "idle", "stopped", "stopping"],
+    ids=["serving", "idle", "suspended", "stopped", "stopping"],
 )
 def test_a_prompt_change_that_starts_nothing_does_not_say_to_wait_for_it(
-    arena: FakeArena, phase: str, suspended_by: str | None, follow: str
+    arena: FakeArena, phase: str, suspended_by: str | None, said: str
 ) -> None:
     arena.routes[("POST", f"{CURRENT}/prompt")] = deployment(phase, True, suspended_by)
 
     result = arena.agent("prompts", "serve", "support:v2", "--yes")
 
     assert result.exit_code == 0, result.output
-    assert result.stdout == (
-        f"Revision 3 is {phase} on hosted.{follow}\nOpen: {arena.open_url(AGENT)}\n"
-    )
+    assert result.stdout == f"{said}\nOpen: {arena.open_url(AGENT)}\n"
 
 
 @pytest.mark.parametrize(

@@ -381,8 +381,8 @@ def shorter_context_line(check: dict | None) -> str | None:
     candidate = check["candidate"]["contextTokens"]
     current = check["current"]["contextTokens"]
     return (
-        f"This version has a {candidate:,}-token context limit (currently {current:,} tokens); "
-        f"requests exceeding {candidate:,} tokens will be rejected. "
+        f"Requests over {candidate:,} tokens will be refused "
+        f"(the live model takes {current:,}). "
         "To allow longer requests, deploy with --max-context-length and either "
         "--resource-class or --gpu-type (up to the base model's context limit). "
         "Otherwise, Arena may reuse the live engine, which rejects context overrides."
@@ -459,14 +459,14 @@ def post_confirming_price(
     return reply
 
 
-def follow_deployment(agent: str, deployment_id: str) -> str:
+def follow_deployment(deployment_id: str) -> str:
     """How to see when a deployment serves.
 
-    :param agent: The agent's id.
     :param deployment_id: The deployment's id.
     :return: The sentence that names the command.
     """
-    return f"Run 'arena agent deployments show {deployment_id} --agent {agent}' to check when it is serving."
+    command = suggested("deployments", "show", deployment_id)
+    return f"Run '{command}' to check when it is serving."
 
 
 def emit_deployment(
@@ -482,9 +482,9 @@ def emit_deployment(
     # A first deploy is the deployment itself; a swap holds it.
     deployment = reply.get("deployment", reply)
     if follow is None:
-        follow = follow_deployment(agent, deployment["id"])
+        follow = follow_deployment(deployment["id"])
     emit_done(
-        f"Revision {deployment['revision']} is {deployment['phase']} on {deployment['compute']}. {follow}".rstrip(),
+        f"Revision {deployment['revision']} is {deployment['phase']} on {deployment['compute']}. {follow}",
         **reply,
     )
     print_open(client, agent)
@@ -797,6 +797,10 @@ def print_chosen(noun: str, ref: str, found: str) -> None:
         error_console.print(f"{noun}: {shown}")
 
 
+# ``ctx.meta`` key that holds the agent as the user knows it.
+AGENT_REF_META_KEY = "agilerl.agent_ref"
+
+
 def chosen_agent(flag: str | None) -> str:
     """The id of the agent a command acts on, printed on stderr so the user sees which.
 
@@ -812,7 +816,16 @@ def chosen_agent(flag: str | None) -> str:
     if agent == ref == saved_agent():
         ref = saved_agent_name() or ref
     print_chosen("agent", ref, agent)
+    click.get_current_context().meta[AGENT_REF_META_KEY] = ref
     return agent
+
+
+def agent_shown() -> str:
+    """The agent this command acts on as the user knows it, for a question about it.
+
+    :return: What ``chosen_agent`` called it: a name, or the id when that is all it has.
+    """
+    return click.get_current_context().meta[AGENT_REF_META_KEY]
 
 
 def agent_command(func: F) -> F:
@@ -945,7 +958,7 @@ def unshare(
     else:
         loser = agent_id(client, from_agent)
     confirm(
-        f"Stop sharing {name} with {from_agent or agent}? That agent will lose access.",
+        f"Stop sharing {name} with {from_agent or agent_shown()}? That agent will lose access.",
         yes,
     )
     client.request("DELETE", agent_path(loser, kind, item_id, "link"))

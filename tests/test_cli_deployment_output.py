@@ -517,7 +517,7 @@ def test_what_callers_lose_and_arenas_warnings_go_to_stderr(arena: FakeArena) ->
 
     assert result.exit_code == 0, result.output
     assert "No finished eval found." in result.stderr
-    assert "requests exceeding 2,048 tokens will be rejected." in " ".join(
+    assert "Requests over 2,048 tokens will be refused" in " ".join(
         result.stderr.split()
     )
     assert result.stdout.splitlines() == [

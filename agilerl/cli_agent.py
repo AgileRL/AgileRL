@@ -54,6 +54,7 @@ from agilerl.cli_common import (
     agent_option,
     agent_path,
     agent_row,
+    agent_shown,
     arena,
     check_one_model,
     chosen_agent,
@@ -485,8 +486,14 @@ def agent_rename(settings: Settings, agent: str, name: str, slug: str | None) ->
 @agent_command
 @click.pass_obj
 def agent_archive(settings: Settings, agent: str, yes: bool) -> None:
-    """Archive the agent. Stops serving and hides the agent."""
-    confirm(f"Archive agent {agent}?", yes)
+    """Archive the agent. Stops serving, hides it and deletes its runs and data. Cannot be undone."""
+    confirm(
+        f"Archive agent {agent_shown()}? It stops serving, its agent keys are revoked "
+        "and it is hidden. Its training runs, checkpoints, evals, datasets and "
+        "environments are deleted for good, except those another agent uses. "
+        "Recorded traces are kept.",
+        yes,
+    )
     with arena(settings) as client:
         archived = client.request("POST", agent_path(agent, "archive"))
     emit_change(archived, f"Archived {archived['name']}.")
@@ -915,9 +922,8 @@ def deploy(
             emit_done(f"Estimated deployment cost: {billed(quote)}.", **quote)
             return
         if not yes:
-            body = confirm_deploy(
-                client, path, body, f"Deploy {model_version or base_model} on {agent}"
-            )
+            deploy = f"Deploy {model_version or base_model} on {agent_shown()}"
+            body = confirm_deploy(client, path, body, deploy)
         reply = post_confirming_price(client, path, body, yes)
     emit_deployment(client, agent, reply)
 
@@ -960,13 +966,13 @@ def confirm_deploy(client: ArenaClient, path: str, body: dict, deploy: str) -> d
 @click.pass_obj
 def stop(settings: Settings, agent: str, yes: bool) -> None:
     """Stop serving the agent. Run 'arena agent start' to resume serving."""
-    confirm(f"Stop serving agent {agent}?", yes)
+    confirm(f"Stop serving agent {agent_shown()}?", yes)
     with arena(settings) as client:
         stopping = client.request(
             "POST", agent_path(agent, "deployments", "current", "stop")
         )
     emit_done(
-        f"Stopping revision {stopping['revision']}. Run 'arena agent start --agent {agent}' to resume serving.",
+        f"Stopping revision {stopping['revision']}. Run '{suggested('start')}' to resume serving.",
         **stopping,
     )
 
@@ -981,7 +987,7 @@ def start(settings: Settings, agent: str, yes: bool) -> None:
     with arena(settings) as client:
         starting = post_confirming_price(client, path, {}, yes)
     emit_done(
-        f"Starting revision {starting['revision']}. {follow_deployment(agent, starting['id'])}",
+        f"Starting revision {starting['revision']}. {follow_deployment(starting['id'])}",
         **starting,
     )
     print_open(client, agent)
@@ -1147,7 +1153,7 @@ def managed_usage(settings: Settings, agent: str, window: str | None) -> None:
 @click.pass_obj
 def rollback(settings: Settings, agent: str, yes: bool) -> None:
     """Roll back to the previous deployment revision, restoring its model and system prompt."""
-    confirm(f"Roll back agent {agent}?", yes)
+    confirm(f"Roll back agent {agent_shown()}?", yes)
     with arena(settings) as client:
         path = agent_path(agent, "rollback")
         emit_deployment(client, agent, post_confirming_price(client, path, {}, yes))

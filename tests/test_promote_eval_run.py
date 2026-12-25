@@ -200,8 +200,7 @@ def test_cli_deploy_to_a_shorter_context_prints_both_contexts_and_how_to_serve_l
     assert result.exit_code == 0, result.output
     # Rich wraps a long line at the runner's 80 columns.
     assert (
-        "This version has a 2,048-token context limit (currently 262,144 tokens); "
-        "requests exceeding 2,048 tokens will be rejected. "
+        "Requests over 2,048 tokens will be refused (the live model takes 262,144). "
         "To allow longer requests, deploy with --max-context-length and either "
         "--resource-class or --gpu-type (up to the base model's context limit). "
         "Otherwise, Arena may reuse the live engine, which rejects context overrides."
@@ -221,7 +220,7 @@ def test_cli_deploy_to_a_context_no_shorter_prints_no_context_line(
     result = run_deploy(server.url)
 
     assert result.exit_code == 0, result.output
-    assert "will be rejected" not in " ".join(result.output.split())
+    assert "will be refused" not in " ".join(result.output.split())
 
 
 def test_cli_deploy_json_prints_the_context_line_on_stderr(server) -> None:
@@ -246,7 +245,7 @@ def test_cli_deploy_json_prints_the_context_line_on_stderr(server) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert "requests exceeding 2,048 tokens will be rejected." in " ".join(
+    assert "Requests over 2,048 tokens will be refused" in " ".join(
         result.stderr.split()
     )
     assert json.loads(result.stdout)["featureCheck"]["warnings"] == ["context"]

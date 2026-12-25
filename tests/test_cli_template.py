@@ -140,13 +140,18 @@ def test_a_template_lists_what_its_kind_must_set(
     assert fields_under(result.output, heading) == fields
 
 
+# The kinds that play no episodes, and what that leaves out.
+NO_EPISODES = ("supervised", "preference", "distillation")
+EPISODE_FIELDS = ["environment", "harness", "harness_config"]
+
+
 @pytest.mark.parametrize(
     ("kind", "left_out"),
     [
-        ("supervised", ["environment", "rubric", "teacher"]),
-        ("preference", ["environment", "rubric", "teacher"]),
+        ("supervised", [*EPISODE_FIELDS, "rubric", "teacher"]),
+        ("preference", [*EPISODE_FIELDS, "rubric", "teacher"]),
         ("reinforcement", ["teacher"]),
-        ("distillation", ["environment"]),
+        ("distillation", EPISODE_FIELDS),
     ],
 )
 def test_a_template_leaves_out_what_its_kind_does_not_take(
@@ -156,6 +161,15 @@ def test_a_template_leaves_out_what_its_kind_does_not_take(
 
     listed = [line.split(":", 1)[0] for line in result.output.splitlines()]
     assert [field for field in left_out if f"# {field}" in listed] == []
+
+
+@pytest.mark.parametrize("kind", NO_EPISODES)
+def test_a_template_without_environment_does_not_offer_it_instead_of_the_dataset(
+    arena_url: str, kind: str
+) -> None:
+    result = template(arena_url, kind)
+
+    assert "Set this or environment" not in result.output
 
 
 @pytest.mark.parametrize("kind", KINDS)

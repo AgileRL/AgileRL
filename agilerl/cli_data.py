@@ -927,14 +927,23 @@ def serve_prompt(
     path = agent_path(agent, "deployments", "current", "prompt")
     with arena(settings) as client:
         served = post_confirming_price(client, path, {"prompt": reference}, yes)
-    # A prompt change starts nothing on the live deployment, or on one the user stopped.
-    if served["suspendedBy"] == "user":
-        follow = f"Run 'arena agent start --agent {agent}' to serve it."
-    elif served["live"]:
-        follow = ""
-    else:
-        follow = None
-    emit_deployment(client, agent, served, follow)
+        stopped = served["suspendedBy"] == "user"
+        # Arena answers with the live deployment when it already serves the prompt.
+        if served["live"] and not stopped:
+            said = reference or "no system prompt"
+            phase = served["phase"]
+            # The live deployment may also be starting, failed or out of credits.
+            has = (
+                f"already serves {said}"
+                if phase in ("Serving", "Idle")
+                else f"is {phase} and already has {said}"
+            )
+            emit_done(f"No change: revision {served['revision']} {has}.", **served)
+            print_open(client, agent)
+        else:
+            # A prompt change starts nothing on a deployment the user stopped.
+            follow = f"Run '{suggested('start')}' to serve it." if stopped else None
+            emit_deployment(client, agent, served, follow)
 
 
 harness_config_group = versioned_file_group(

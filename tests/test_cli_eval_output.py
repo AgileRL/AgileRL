@@ -202,6 +202,12 @@ def test_eval_quote_names_no_judge_when_nothing_is_judged(arena: FakeArena) -> N
     assert row == "triage-gold\t248\tsupport:v4\t\t$1.92\t"
 
 
+def test_eval_quote_with_a_judge_says_what_its_price_assumes(arena: FakeArena) -> None:
+    lines = notes(arena, "--quote")
+
+    assert any("Judge prices assume the judge scores every row." in n for n in lines)
+
+
 def test_eval_quote_of_an_older_arena_leaves_the_prompt_and_judge_blank(
     arena: FakeArena,
 ) -> None:

@@ -584,7 +584,7 @@ class TrainingRuns:
         idempotency_key: str | None = None,
         replaces: str | None = None,
     ) -> TrainingRun:
-        """Start a run of *manifest*; the organization's balance must cover its quote.
+        """Start a run of *manifest*; a Pay as you go balance must cover its quote.
 
         :param agent_id: The agent's id.
         :param manifest: The training manifest.
@@ -1286,7 +1286,7 @@ class EvalSuiteRuns:
     ) -> dict[str, Any]:
         """Start a run of *suite* on a model version, as the Evals page's Run does, or on a catalog model.
 
-        New evals are billed at their :meth:`quote` lines; the organization's
+        New evals are billed at their :meth:`quote` lines; a Pay as you go
         balance must cover the total.
 
         :param agent_id: The agent's id.
