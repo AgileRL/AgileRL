@@ -34,15 +34,41 @@ def eval_run_lines(run: dict) -> Lines:
     :param run: Arena's ``EvalSuiteRunView``.
     :return: The lines.
     """
-    against = run["compareWith"]
     return [
         ("Model", run["model"]["displayName"]),
         ("Suite", run["suite"]["reference"]),
         ("Status", status(run["state"])),
-        ("Compared with", against and against["model"]["displayName"]),
+        ("Compared with", compared_with(run)),
         ("Created", moment(run["createdAt"])),
         ("ID", run["id"]),
     ]
+
+
+def sent_prompt(prompt: str | None) -> str:
+    """The system prompt one side is sent, in words.
+
+    :param prompt: ``NAME:vN``, or ``None`` for none.
+    :return: Such as ``system prompt support:v1``, or ``no system prompt``.
+    """
+    return f"system prompt {prompt}" if prompt else "no system prompt"
+
+
+def compared_with(run: dict) -> str | None:
+    """The model a run is compared with, and the system prompt that side is sent.
+
+    :param run: Arena's ``EvalSuiteRunView``.
+    :return: Such as ``v2, system prompt support:v1``, or ``None`` when it compares with none.
+    """
+    against = run["compareWith"]
+    if not against:
+        return None
+    model = against["model"]["displayName"]
+    # A compared run that can't be read has no prompt to name; older APIs send no takesPrompt.
+    if against["suiteRunId"] is None or not any(
+        line.get("takesPrompt") for line in run["evals"]
+    ):
+        return model
+    return f"{model}, {sent_prompt(against['prompt'])}"
 
 
 def pass_if(line: dict) -> str | None:
@@ -82,6 +108,7 @@ EVAL_COLUMNS: Columns = {
     "Status": lambda line: "Skipped" if line["skipped"] else status(line["phase"]),
     "Score": lambda line: interval((line["result"] or {}).get("score")),
     "Rows scored": lambda line: count((line["result"] or {}).get("conversations")),
+    "System prompt": lambda line: prompt_text(line),
     "Pass if": pass_if,
     "Note": eval_note,
 }

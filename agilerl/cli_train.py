@@ -348,6 +348,22 @@ def quote_line(quote: dict) -> str:
     )
 
 
+def setting_lines(quote: dict) -> list[str]:
+    """What a quote says the run trains with.
+
+    :param quote: ``POST …/training-runs/quote``'s reply.
+    :return: The context, harness and system prompt, each when the quote has one.
+    """
+    lines = []
+    if quote.get("contextLength") is not None:
+        lines.append(f"context {quote['contextLength']:,} tokens")
+    if harness := quoted_harness(quote):
+        lines.append(f"harness {harness}")
+    if prompt := quote.get("prompt"):
+        lines.append(f"system prompt {prompt}")
+    return lines
+
+
 def print_quote(quote: dict) -> None:
     """Print where a run trains, on what, for how long and what it costs.
 
@@ -356,10 +372,8 @@ def print_quote(quote: dict) -> None:
     # Under --json the quote goes to stderr, so it is still seen before the question.
     say = functools.partial(print_text, err=json_output_enabled())
     say(quote_line(quote))
-    if quote.get("contextLength") is not None:
-        say(f"  context {quote['contextLength']:,} tokens")
-    if harness := quoted_harness(quote):
-        say(f"  harness {harness}")
+    for line in setting_lines(quote):
+        say(f"  {line}")
     if quote.get("steps") is not None:
         step_seconds = quote.get("stepSeconds")
         timing = "" if step_seconds is None else f", about {step_seconds:.1f} s/step"

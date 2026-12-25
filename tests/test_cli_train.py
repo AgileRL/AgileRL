@@ -706,6 +706,7 @@ class TrainArena:
     validation: dict[str, Any] = field(
         default_factory=lambda: {"ok": True, "errors": []}
     )
+    quote: dict[str, Any] = field(default_factory=lambda: QUOTE)
 
 
 @pytest.fixture
@@ -733,7 +734,7 @@ def train_arena() -> Iterator[TrainArena]:
             length = int(self.headers["Content-Length"])
             body = json.loads(self.rfile.read(length))
             if path == f"agents/{AGENT}/training-runs/quote":
-                self.reply(QUOTE)
+                self.reply(fake.quote)
             elif path == f"agents/{AGENT}/training-runs/validate":
                 self.reply(fake.validation)
             elif path.endswith("/fit"):
@@ -968,6 +969,31 @@ def test_train_quote_starts_no_run(
 
     assert result.exit_code == 0, result.output
     assert train_arena.started == []
+
+
+# AF7.34 promise 7: the run's system prompt.
+
+
+@pytest.mark.parametrize("mode", ["--quote", "--yes"], ids=["quote", "start"])
+def test_train_prints_the_system_prompt_the_run_would_train_with(
+    train_arena: TrainArena, tmp_path: Path, mode: str
+) -> None:
+    train_arena.quote = {**QUOTE, "prompt": "gsm8k-answer-tags:v1"}
+
+    result = train_with(train_arena, tmp_path, mode)
+
+    assert result.exit_code == 0, result.output
+    assert "  system prompt gsm8k-answer-tags:v1" in result.output.splitlines()
+
+
+@pytest.mark.parametrize("mode", ["--quote", "--yes"], ids=["quote", "start"])
+def test_train_prints_no_system_prompt_line_when_the_quote_names_none(
+    train_arena: TrainArena, tmp_path: Path, mode: str
+) -> None:
+    result = train_with(train_arena, tmp_path, mode)
+
+    assert result.exit_code == 0, result.output
+    assert "system prompt" not in result.output
 
 
 def test_train_quote_json_exits_1_on_an_invalid_manifest(

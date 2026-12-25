@@ -37,6 +37,7 @@ from agilerl.cli_eval_views import (
     eval_lines,
     eval_run_lines,
     quote_rows,
+    sent_prompt,
     suite_lines,
     with_pass_if,
 )
@@ -78,7 +79,7 @@ def prompt_line(line: dict[str, Any]) -> str | None:
     """What a quoted eval sends the model as its system prompt, as one line; ``None`` when Arena names no kind this CLI knows."""
     prompt = line.get("prompt")
     sent = {
-        "promptAndAnswer": f"system prompt {prompt}" if prompt else "no system prompt",
+        "promptAndAnswer": sent_prompt(prompt),
         "environment": "system prompt not used (environment)",
         "traces": "rows sent as recorded (traces)",
     }.get(line.get("sourceKind"))

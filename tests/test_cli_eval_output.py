@@ -355,11 +355,24 @@ def shown(arena: FakeArena, *command: str, **changes: Any) -> list[str]:
     return [line for line in lines if line]
 
 
+def without_prompts(lines: list[str]) -> list[str]:
+    """``lines`` with the evals table's ``System prompt`` column, if any, taken out."""
+    top = next(i for i, line in enumerate(lines) if line.startswith("Eval\t"))
+    header = lines[top].split("\t")
+    if "System prompt" not in header:
+        return lines
+    column = header.index("System prompt")
+    table = [line.split("\t") for line in lines[top:]]
+    return lines[:top] + [
+        "\t".join(cells[:column] + cells[column + 1 :]) for cells in table
+    ]
+
+
 @pytest.mark.parametrize("command", [("show", SUITE_RUN), ("latest",)])
 def test_an_eval_run_prints_its_lines_then_its_evals(
     arena: FakeArena, command: tuple[str, ...]
 ) -> None:
-    assert shown(arena, *command) == [
+    assert without_prompts(shown(arena, *command)) == [
         "model: support-cispo, best",
         "suite: release:v1",
         "status: Succeeded",
@@ -414,12 +427,112 @@ def test_an_eval_run_says_what_each_eval_must_show_and_what_became_of_it(
         ],
     )
 
-    assert lines[6:] == [
+    assert without_prompts(lines)[6:] == [
         "Eval\tStatus\tScore\tRows scored\tPass if\tNote",
         "triage-gold\tSucceeded\t0.82 (0.79 to 0.85)\t248\tnot degraded\treused",
         "gsm-play\tFailed\t\t\timproved\tThe judge refused.",
         "faq\tSkipped\t\t\t\tNo dataset is named faq.",
     ]
+
+
+# AF7.34 promises 10 and 11: the system prompts an eval run shows.
+
+
+def test_an_eval_run_lists_each_evals_system_prompt(arena: FakeArena) -> None:
+    lines = shown(
+        arena,
+        *("show", SUITE_RUN),
+        evals=[
+            SUITE_EVAL,
+            {**SUITE_EVAL, "name": "faq", "prompt": None},
+            {**SUITE_EVAL, "name": "gsm-play", "prompt": None, "takesPrompt": False},
+        ],
+    )
+
+    header, *rows = [line.split("\t") for line in lines if "\t" in line]
+    assert "System prompt" in header
+    column = header.index("System prompt")
+    assert [(row[0], row[column]) for row in rows] == [
+        ("triage-gold", "support:v4"),
+        ("faq", "none"),
+        ("gsm-play", ""),
+    ]
+
+
+def compared(
+    arena: FakeArena,
+    prompt: str | None,
+    suite_run: str | None = SUITE_RUN,
+    takes_prompt: bool = True,
+) -> list[str]:
+    """The ``compared with`` lines of a run whose compared side was sent ``prompt``."""
+    lines = shown(
+        arena,
+        *("show", SUITE_RUN),
+        compareWith={
+            "model": LIVE_MODEL,
+            "suiteRunId": suite_run,
+            "managedBase": False,
+            "prompt": prompt,
+        },
+        evals=[
+            {
+                **SUITE_EVAL,
+                "prompt": "support:v4" if takes_prompt else None,
+                "takesPrompt": takes_prompt,
+            }
+        ],
+    )
+    return [line for line in lines if line.startswith("compared with")]
+
+
+@pytest.mark.parametrize(
+    ("prompt", "line"),
+    [
+        ("default:v1", "compared with: v2, system prompt default:v1"),
+        (None, "compared with: v2, no system prompt"),
+    ],
+    ids=["a prompt", "no prompt"],
+)
+def test_an_eval_run_names_the_system_prompt_of_the_side_it_compares_with(
+    arena: FakeArena, prompt: str | None, line: str
+) -> None:
+    assert compared(arena, prompt) == [line]
+
+
+def test_one_eval_taking_a_prompt_is_enough_to_name_the_compared_sides(
+    arena: FakeArena,
+) -> None:
+    lines = shown(
+        arena,
+        *("show", SUITE_RUN),
+        compareWith={
+            "model": LIVE_MODEL,
+            "suiteRunId": SUITE_RUN,
+            "managedBase": False,
+            "prompt": "default:v1",
+        },
+        evals=[
+            {**SUITE_EVAL, "name": "gsm-play", "prompt": None, "takesPrompt": False},
+            SUITE_EVAL,
+        ],
+    )
+
+    assert [line for line in lines if line.startswith("compared with")] == [
+        "compared with: v2, system prompt default:v1"
+    ]
+
+
+def test_an_eval_run_taking_no_prompt_names_none_for_the_side_it_compares_with(
+    arena: FakeArena,
+) -> None:
+    assert compared(arena, None, takes_prompt=False) == ["compared with: v2"]
+
+
+def test_an_eval_run_names_no_prompt_for_a_compared_run_that_cannot_be_read(
+    arena: FakeArena,
+) -> None:
+    assert compared(arena, None, suite_run=None) == ["compared with: v2"]
 
 
 # eval-runs show --eval
