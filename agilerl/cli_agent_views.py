@@ -263,6 +263,10 @@ TRACE_COLUMNS: Columns = {
     "Last turn": lambda session: moment(session["last_turn_at"]),
     "Turns": lambda session: count(session["turns"]),
     "State": lambda session: status(session["state"]),
+    # An older arena-service on a customer cluster sends none.
+    "First message": lambda session: " ".join(
+        (session.get("first_message") or "").split()
+    )[:80],
 }
 
 

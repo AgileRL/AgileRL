@@ -13,12 +13,23 @@ import httpx
 import pytest
 
 from tests.arena_views import AGENT, SESSION_VIEW
-from tests.test_cli_command_cleanup import CLUSTER, ROOT, FakeArena, page, serve
+from tests.test_cli_command_cleanup import (
+    CHANGED,
+    CLUSTER,
+    ROOT,
+    FakeArena,
+    Stream,
+    page,
+    serve,
+)
 from tests.test_sdk import arena_recording
 
 SESSION = SESSION_VIEW["id"]
 TRACE = f"{ROOT}/traces/{SESSION}"
 PAGE = page(SESSION_VIEW, next_cursor="c2")
+HEADER = "ID\tLast turn\tTurns\tState\tFirst message"
+# The row's columns before its first message.
+ROW = f"{SESSION}\t2026-12-22 09:25\t1,200\tClosed"
 
 
 @pytest.fixture
@@ -35,23 +46,77 @@ def test_traces_list_pages_the_agents_sessions(arena: FakeArena) -> None:
     assert arena.gets(f"{ROOT}/traces") == [{"pageSize": "5", "cursor": "c1"}]
 
 
-def test_traces_list_prints_each_sessions_last_turn_turns_and_state(
+def listed_lines(arena: FakeArena, session: dict[str, Any]) -> list[str]:
+    """The lines ``traces list`` prints of a page holding ``session``."""
+    arena.routes[("GET", f"{ROOT}/traces")] = page(session)
+    result = arena.agent("traces", "list")
+    assert result.exit_code == 0, result.output
+    return result.stdout.splitlines()
+
+
+def test_traces_list_prints_each_sessions_last_turn_turns_state_and_first_message(
     arena: FakeArena,
 ) -> None:
     result = arena.agent("traces", "list")
 
     assert result.exit_code == 0, result.output
-    assert result.stdout.splitlines() == [
-        "ID\tLast turn\tTurns\tState",
-        f"{SESSION}\t2026-12-22 09:25\t1,200\tClosed",
-    ]
+    assert result.stdout.splitlines() == [HEADER, f"{ROW}\tWhere is A12?"]
+
+
+def test_traces_list_prints_a_first_message_on_one_line(arena: FakeArena) -> None:
+    session = {**SESSION_VIEW, "first_message": "Where is\r\n\n  A12?\tAnd B7?"}
+
+    assert listed_lines(arena, session) == [HEADER, f"{ROW}\tWhere is A12? And B7?"]
+
+
+def test_traces_list_cuts_a_first_message_to_80_characters_on_one_line(
+    arena: FakeArena,
+) -> None:
+    # Longer than 80 before its whitespace runs collapse and after.
+    session = {**SESSION_VIEW, "first_message": "ab \n\t" * 40}
+
+    assert listed_lines(arena, session) == [HEADER, f"{ROW}\t{'ab ' * 26}ab"]
+
+
+@pytest.mark.parametrize(
+    "session",
+    [
+        {**SESSION_VIEW, "first_message": None},
+        {k: v for k, v in SESSION_VIEW.items() if k != "first_message"},
+    ],
+    ids=["null", "no such field"],
+)
+def test_traces_list_leaves_a_missing_first_message_blank(
+    arena: FakeArena, session: dict[str, Any]
+) -> None:
+    lines = listed_lines(arena, session)
+
+    # A blank last cell may or may not keep its tab.
+    assert [line.rstrip("\t") for line in lines] == [HEADER, ROW]
+
+
+def test_traces_list_follow_prints_the_first_message_column_each_time(
+    arena: FakeArena,
+) -> None:
+    # One change, then the stream closes: the page is printed twice.
+    arena.routes[("GET", f"{ROOT}/traces/stream")] = Stream([CHANGED], f"{ROOT}/traces")
+
+    result = arena.agent("traces", "list", "--follow")
+
+    lines = result.stdout.splitlines()
+    assert lines.count(HEADER) == 2, result.output
+    assert lines.count(f"{ROW}\tWhere is A12?") == 2, result.output
 
 
 def test_traces_list_prints_the_whole_page_as_json(arena: FakeArena) -> None:
+    session = {**SESSION_VIEW, "first_message": "Where is\n\n  A12?\t" + "x" * 100}
+    reply = page(session, next_cursor="c2")
+    arena.routes[("GET", f"{ROOT}/traces")] = reply
+
     result = arena.agent("traces", "list", json_output=True)
 
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == PAGE
+    assert json.loads(result.stdout) == reply
 
 
 def test_traces_list_says_on_stderr_when_the_cluster_that_holds_them_is_offline(

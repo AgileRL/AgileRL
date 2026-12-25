@@ -229,6 +229,7 @@ SESSION_VIEW: dict[str, Any] = {
     "started_at": "2026-12-22T09:20:00Z",
     "last_turn_at": UPDATED_AT,
     "turns": 1200,
+    "first_message": "Where is A12?",
 }
 RUN = "01JR0000000000000000000001"
 CHECKPOINT = "01JC0000000000000000000002"
