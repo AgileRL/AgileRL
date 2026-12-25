@@ -1,7 +1,7 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
-"""What ``agent eval``, ``eval-runs`` and ``eval-suites resolve`` print (docs/design/af14-760-cli-output.md, "MR 3 in detail", Evals)."""
+"""What ``agent eval``, ``eval-runs`` and ``eval-suites resolve`` print (docs/design/af14-760-cli-output.md, "MR 3 in detail", Evals; docs/design/af7-33-eval-run-answers.md, promise 12)."""
 
 from __future__ import annotations
 
@@ -834,6 +834,56 @@ def test_an_evals_warning_goes_to_stderr(arena: FakeArena) -> None:
     assert result.exit_code == 0, result.output
     assert warning in " ".join(result.stderr.split())
     assert "noisy" not in result.stdout
+
+
+def check_table(arena: FakeArena, *checks: dict[str, Any]) -> list[str]:
+    """What ``show --eval`` prints after its lines for an eval with ``checks``."""
+    summary = {**EVAL_REPORT["summary"], "checks": list(checks)}
+    lines = show_eval(arena, report={**EVAL_REPORT, "summary": summary})
+    return [line for line in lines[lines.index(f"id: {EVAL_RUN}") + 1 :] if line]
+
+
+def check_rate(name: str, passed: int, failed: int, **fields: Any) -> dict[str, Any]:
+    """An EvalCheckRate of a check that applied to every row."""
+    return {
+        "name": name,
+        "question": f"Is it {name}?",
+        "passed": passed,
+        "failed": failed,
+        "notApplicable": 0,
+        **fields,
+    }
+
+
+def test_an_eval_prints_each_checks_pass_rate_in_the_rubrics_order(
+    arena: FakeArena,
+) -> None:
+    polite = check_rate(
+        "polite",
+        8,
+        1,
+        notApplicable=1,
+        notAnswered=2,
+        rate={"point": "0.8889", "lower": "0.5712", "upper": "0.9801"},
+    )
+    cites_source = check_rate(
+        "cites_source",
+        4,
+        6,
+        rate={"point": "0.4000", "lower": "0.1682", "upper": "0.6873"},
+    )
+
+    assert check_table(arena, polite, cites_source) == [
+        "Check\tPass rate\tPassed\tFailed\tDidn't apply\tNot answered",
+        "polite\t0.89 (0.57 to 0.98)\t8\t1\t1\t2",
+        "cites_source\t0.40 (0.17 to 0.69)\t4\t6\t0\t0",
+    ]
+
+
+def test_a_check_that_applied_to_no_row_has_no_pass_rate(arena: FakeArena) -> None:
+    never = check_rate("polite", 0, 0, notApplicable=10)
+
+    assert check_table(arena, never)[1:] == ["polite\t\t0\t0\t10\t0"]
 
 
 # eval-runs stop

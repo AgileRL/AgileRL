@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import click
@@ -21,6 +22,7 @@ from agilerl.cli_common import (
     emit_page_rows,
     model_version_id,
     page_options,
+    print_next_cursor,
     print_warnings,
     quoted_harness,
     suggested,
@@ -30,10 +32,13 @@ from agilerl.cli_common import (
 )
 from agilerl.cli_data import versioned_file_group
 from agilerl.cli_eval_views import (
+    CHECK_COLUMNS,
     EVAL_COLUMNS,
     EVAL_RUN_COLUMNS,
     QUOTE_COLUMNS,
     RESOLVED_EVAL_COLUMNS,
+    answer_columns,
+    answer_lines,
     eval_lines,
     eval_run_lines,
     quote_rows,
@@ -415,20 +420,113 @@ def eval_runs_show(
         if eval_name is None:
             emit_eval_run(client, agent, run)
             return
-        named = [line for line in run["evals"] if line["name"] == eval_name]
-        if not named:
-            names = ", ".join(line["name"] for line in run["evals"]) or "none"
-            msg = f"Eval run {eval_run_id} has no eval {eval_name!r}. Available evals: {names}."
-            raise ArenaConfigError(msg)
-        if named[0]["evalRunId"] is None:
-            msg = f"Eval {eval_name!r} in eval run {eval_run_id} has no result: it was skipped or has not started."
-            raise ArenaConfigError(msg)
-        path = agent_path(agent, "eval-runs", named[0]["evalRunId"])
+        line = named_eval(run, eval_name)
+        path = agent_path(agent, "eval-runs", line["evalRunId"])
         shown = client.request("GET", path)
-    emit_lines(shown, lambda: eval_lines(shown, named[0]))
+    emit_lines(shown, lambda: eval_lines(shown, line))
+    if json_output_enabled():
+        return
+    checks = shown["report"] and shown["report"]["summary"].get("checks")
+    if checks:
+        click.echo()
+        emit_rows(shown, checks, CHECK_COLUMNS)
     warning = (shown["result"] or {}).get("warning")
-    if warning and not json_output_enabled():
+    if warning:
         print_text(warning, err=True)
+
+
+@eval_runs_group.command("answers")
+@click.argument("eval_run_id")
+@click.option(
+    "--eval",
+    "eval_name",
+    required=True,
+    help="The eval in the run whose rows to show (by name).",
+)
+@click.option(
+    "--failed-check",
+    metavar="CHECK",
+    default=None,
+    help="Only rows that failed this check of the rubric.",
+)
+@click.option(
+    "--max-score",
+    type=click.FloatRange(0, 1),
+    default=None,
+    help="Only rows with this score or a lower one. Leaves out rows with no score.",
+)
+@click.option(
+    "--conversations", is_flag=True, help="Include each row's whole conversation."
+)
+@page_options
+@agent_command
+@click.pass_obj
+def eval_runs_answers(
+    settings: Settings,
+    agent: str,
+    eval_run_id: str,
+    eval_name: str,
+    failed_check: str | None,
+    max_score: float | None,
+    conversations: bool,
+    cursor: str | None,
+    page_size: int | None,
+) -> None:
+    """Show every row an eval scored, lowest score first, with the checks it failed. Rows with no score come last, with their error."""
+    with arena(settings) as client:
+        run = client.request("GET", agent_path(agent, "eval-suite-runs", eval_run_id))
+        eval_run = named_eval(run, eval_name)["evalRunId"]
+        page = client.request(
+            "GET",
+            agent_path(agent, "eval-runs", eval_run, "answers"),
+            params={
+                "failedCheck": failed_check,
+                "maxScore": max_score,
+                "conversations": "true" if conversations else None,
+                "cursor": cursor,
+                "pageSize": page_size,
+            },
+        )
+    emit_answers(page)
+
+
+def named_eval(run: dict, name: str) -> dict:
+    """The eval called *name* in a suite run, which must have started.
+
+    :param run: Arena's ``EvalSuiteRunView``.
+    :param name: The eval's name.
+    :return: Its ``SuiteRunEvalView``.
+    :raises ArenaConfigError: When the run has no such eval, or it has no eval run.
+    """
+    line = next((line for line in run["evals"] if line["name"] == name), None)
+    if line is None:
+        names = ", ".join(line["name"] for line in run["evals"]) or "none"
+        msg = f"Eval run {run['id']} has no eval {name!r}. Available evals: {names}."
+        raise ArenaConfigError(msg)
+    if line["evalRunId"] is None:
+        msg = f"Eval {name!r} in eval run {run['id']} has no result: it was skipped or has not started."
+        raise ArenaConfigError(msg)
+    return line
+
+
+def emit_answers(page: dict) -> None:
+    """Print a page of an eval's rows, and say when their conversations are left out.
+
+    :param page: Arena's ``EvalAnswers``.
+    """
+    answers = page["items"]
+    if json_output_enabled() or not page["conversations"] or not answers:
+        emit_rows(page, answers, answer_columns(answers))
+    else:
+        for index, answer in enumerate(answers):
+            if index:
+                click.echo()
+            emit_lines(answer, partial(answer_lines, answer))
+    if answers and not page["conversations"]:
+        message = "Conversations are left out. Add --conversations to include them."
+        print_text(message, err=True)
+    if not json_output_enabled():
+        print_next_cursor(page)
 
 
 @eval_runs_group.command("stop")

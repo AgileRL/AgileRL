@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from agilerl.cli_agent_views import message_body, message_text
 from agilerl.cli_run_views import harness_text, with_reason
 from agilerl.formatting import (
     count,
@@ -15,7 +16,7 @@ from agilerl.formatting import (
     status,
     window,
 )
-from agilerl.output import Columns, Lines
+from agilerl.output import Columns, Lines, one_line
 
 PASS_IF = {"not-degraded": "not degraded"}
 
@@ -135,6 +136,111 @@ def eval_lines(view: dict, line: dict) -> Lines:
         ("Harness", harness_text(view)),
         ("Created", moment(view["createdAt"])),
         ("ID", view["id"]),
+    ]
+
+
+CHECK_COLUMNS: Columns = {
+    "Check": lambda check: check["name"],
+    "Pass rate": lambda check: interval(check.get("rate")),
+    "Passed": lambda check: count(check["passed"]),
+    "Failed": lambda check: count(check["failed"]),
+    "Didn't apply": lambda check: count(check["notApplicable"]),
+    "Not answered": lambda check: count(check.get("notAnswered", 0)),
+}
+
+CELL_CHARACTERS = 80
+OMITTED = {"not_stored": "not stored", "too_large": "too large"}
+
+
+def short(text: str) -> str:
+    """*text* on one line, cut to fit a table cell.
+
+    :param text: The text.
+    :return: At most 80 characters, ending in ``…`` when cut.
+    """
+    text = one_line(text)
+    if len(text) <= CELL_CHARACTERS:
+        return text
+    return text[: CELL_CHARACTERS - 1] + "…"
+
+
+def answer_score(answer: dict) -> str:
+    """A row's score, or empty when it has none.
+
+    :param answer: Arena's ``EvalAnswer``.
+    :return: ``0.25``, or empty.
+    """
+    return "" if answer["score"] is None else f"{answer['score']:.2f}"
+
+
+def failed_checks(answer: dict) -> str:
+    """The names of the checks a row failed.
+
+    :param answer: Arena's ``EvalAnswer``.
+    :return: ``cites_source, polite``, or empty.
+    """
+    checks = answer["checks"] or {}
+    return ", ".join(
+        name for name, verdict in checks.items() if verdict["result"] == "fail"
+    )
+
+
+def answer_reason(answer: dict) -> str:
+    """The judge's reason for a row's score, or the error that left it without one.
+
+    :param answer: Arena's ``EvalAnswer``.
+    :return: The words, or empty.
+    """
+    return f"Error: {answer['error']}" if answer["error"] else answer["reason"] or ""
+
+
+def reply_text(answer: dict) -> str:
+    """The model's reply to a row.
+
+    :param answer: Arena's ``EvalAnswer``.
+    :return: Its text, or empty without a reply.
+    """
+    return message_body(answer["answer"] or {})
+
+
+ANSWER_COLUMNS: Columns = {
+    "Score": answer_score,
+    "Failed checks": failed_checks,
+    "Reason": lambda answer: short(answer_reason(answer)),
+    "Reply": lambda answer: short(reply_text(answer)),
+    "End": lambda answer: answer["endReason"],
+    "Row": lambda answer: answer["rowKey"],
+}
+
+
+def answer_columns(answers: list[dict]) -> Columns:
+    """``ANSWER_COLUMNS`` without "End" when no row has an end reason.
+
+    :param answers: Arena's ``EvalAnswer`` rows.
+    :return: The columns to print.
+    """
+    if any(answer["endReason"] for answer in answers):
+        return ANSWER_COLUMNS
+    return {name: show for name, show in ANSWER_COLUMNS.items() if name != "End"}
+
+
+def answer_lines(answer: dict) -> Lines:
+    """What ``arena agent eval-runs answers --conversations`` shows of a row.
+
+    :param answer: Arena's ``EvalAnswer``, its conversation asked for.
+    :return: The lines.
+    """
+    omitted = answer.get("conversationOmitted")
+    conversation = "\n".join(map(message_text, answer["trajectory"] or []))
+    return [
+        ("Error", answer["error"]),
+        ("Score", answer_score(answer)),
+        ("Failed checks", failed_checks(answer)),
+        ("Reason", answer["reason"]),
+        ("Reply", reply_text(answer)),
+        ("End", answer["endReason"]),
+        ("Row", answer["rowKey"]),
+        ("Conversation", OMITTED.get(omitted, omitted) if omitted else conversation),
     ]
 
 

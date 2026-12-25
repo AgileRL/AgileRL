@@ -278,10 +278,18 @@ def message_text(message: object) -> str:
     """
     if not isinstance(message, dict):
         return f"unknown: {message}" if isinstance(message, str) else "[unknown]"
+    return f"{message.get('role') or 'unknown'}: {message_body(message)}".rstrip()
+
+
+def message_body(message: dict) -> str:
+    """A chat message's text, then a line for each tool call.
+
+    :param message: An OpenAI chat message.
+    :return: Its text, without its role.
+    """
     parts = map(part_text, listed(message.get("content")))
     calls = map(call_text, listed(message.get("tool_calls")))
-    text = "\n".join(filter(None, [*parts, *calls]))
-    return f"{message.get('role') or 'unknown'}: {text}".rstrip()
+    return "\n".join(filter(None, [*parts, *calls]))
 
 
 def listed(value: object) -> list:

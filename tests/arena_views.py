@@ -403,6 +403,34 @@ EVAL_RUN_VIEW: dict[str, Any] = {
     "message": None,
     "result": EVAL_RESULT,
 }
+# An EvalAnswer of a row that failed both of its checks, its conversation not asked for.
+EVAL_ANSWER: dict[str, Any] = {
+    "rowKey": "9f2c4e",
+    "score": 0.0,
+    "reason": "Gives no source and blames the customer.",
+    "error": None,
+    "checks": {
+        "cites_source": {"result": "fail", "reason": "Names no source."},
+        "polite": {"result": "fail", "reason": "Blames them.", "samplesAgree": True},
+    },
+    "answer": {"role": "assistant", "content": "You should have read the policy."},
+    "trajectory": None,
+    "tools": None,
+    "endReason": None,
+    "turns": None,
+}
+# An EvalAnswers of that row alone.
+EVAL_ANSWERS: dict[str, Any] = {
+    "items": [EVAL_ANSWER],
+    "nextCursor": None,
+    "hasMore": False,
+    "total": 1,
+    "checks": [
+        {"name": "cites_source", "question": "Does it name a source?"},
+        {"name": "polite", "question": "Is it polite?"},
+    ],
+    "conversations": False,
+}
 # A SuiteRunModel.
 SCORED_MODEL: dict[str, Any] = {
     "id": MODEL_VERSION,
