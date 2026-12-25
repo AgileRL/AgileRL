@@ -402,20 +402,24 @@ def test_eval_suite_run_quote_and_create_send_the_base_model() -> None:
 
 @pytest.mark.parametrize("method", ["quote", "create"])
 @pytest.mark.parametrize(
-    "models",
-    [{"model_version_id": VERSION, "base_model": "Qwen/Qwen3.5-4B"}, {}],
-    ids=["both", "neither"],
+    ("models", "message"),
+    [
+        ({}, r"^Specify model_version_id or base_model\.$"),
+        (
+            {"model_version_id": VERSION, "base_model": "Qwen/Qwen3.5-4B"},
+            r"^Specify model_version_id or base_model, not both\.$",
+        ),
+    ],
+    ids=["neither", "both"],
 )
 def test_eval_suite_run_without_exactly_one_of_version_and_base_model_sends_nothing(
-    models: dict[str, str], method: str
+    models: dict[str, str], message: str, method: str
 ) -> None:
     """AF7.25."""
     sent: list[httpx.Request] = []
     send = getattr(arena_recording(sent).eval_suite_runs, method)
 
-    with pytest.raises(
-        ValueError, match=r"^Give model_version_id or base_model, not both\.$"
-    ):
+    with pytest.raises(ValueError, match=message):
         send(AGENT, suite="gsm8k", **models)
 
     assert sent == []

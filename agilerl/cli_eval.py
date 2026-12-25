@@ -16,6 +16,7 @@ from agilerl.cli_common import (
     agent_command,
     agent_path,
     arena,
+    check_one_model,
     confirm,
     emit_page_rows,
     model_version_id,
@@ -169,9 +170,7 @@ def eval_start(
     present, omitting source.from starts at the beginning, and source.last
     (e.g. 7d, 12h) defines a rolling window ending now.
     """
-    if (model_version is None) == (base_model is None):
-        msg = "Specify either --version or --base-model, not both."
-        raise click.UsageError(msg)
+    check_one_model(model_version, base_model)
     with arena(settings) as client:
         version = model_version and model_version_id(client, agent, model_version)
         suite_runs = EvalSuiteRuns(client)
@@ -191,7 +190,7 @@ def eval_start(
         print_eval_notes(quote["evals"])
         total = money(quote["totalUsd"])
         saved = (
-            f" The score is saved under this agent's model version {base_model}."
+            f" The score is saved under this agent's base version of {base_model}."
             if base_model
             else ""
         )

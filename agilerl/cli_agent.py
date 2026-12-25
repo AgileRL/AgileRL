@@ -55,6 +55,7 @@ from agilerl.cli_common import (
     agent_path,
     agent_row,
     arena,
+    check_one_model,
     chosen_agent,
     confirm,
     confirmed,
@@ -787,11 +788,7 @@ def served_model(
     :return: ``modelVersionId`` or ``baseModel``.
     :raises click.UsageError: Both or neither are given.
     """
-    if (model_version is None) == (base_model is None):
-        msg = "Specify --version or --base-model" + (
-            "." if model_version is None else ", not both."
-        )
-        raise click.UsageError(msg)
+    check_one_model(model_version, base_model)
     if base_model is not None:
         return {"baseModel": base_model}
     return {"modelVersionId": model_version_id(client, agent, model_version)}

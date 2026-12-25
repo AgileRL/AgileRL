@@ -984,6 +984,20 @@ def manifest_file_option(func: F) -> F:
     )(func)
 
 
+def check_one_model(model_version: str | None, base_model: str | None) -> None:
+    """Refuse ``--version`` and ``--base-model`` when both or neither are given.
+
+    :param model_version: ``--version``.
+    :param base_model: ``--base-model``.
+    :raises click.UsageError: Both or neither are given.
+    """
+    if (model_version is None) == (base_model is None):
+        msg = "Specify --version or --base-model" + (
+            "." if model_version is None else ", not both."
+        )
+        raise click.UsageError(msg)
+
+
 def model_version_id(client: ArenaClient, agent: str, version: str) -> str:
     """The id of one of the agent's model versions, from its id, label or the name lists show.
 

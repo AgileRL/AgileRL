@@ -33,11 +33,27 @@ def test_deploy_sends_a_catalog_model_by_hub_id() -> None:
     assert json.loads(sent[0].content) == {"baseModel": "Qwen/Qwen3.6-35B-A3B"}
 
 
-def test_deploy_names_exactly_one_model() -> None:
-    with pytest.raises(ValueError, match="not both"):
-        arena_recording([]).deployments.deploy(
-            "a1", "v1", base_model="Qwen/Qwen3.6-35B-A3B"
-        )
+@pytest.mark.parametrize(
+    ("models", "message"),
+    [
+        ({}, r"^Specify model_version_id or base_model\.$"),
+        (
+            {"model_version_id": "v1", "base_model": "Qwen/Qwen3.6-35B-A3B"},
+            r"^Specify model_version_id or base_model, not both\.$",
+        ),
+    ],
+    ids=["neither", "both"],
+)
+def test_deploy_without_exactly_one_model_sends_nothing(
+    models: dict[str, str], message: str
+) -> None:
+    """docs/design/af7-25-eval-base-model.md, "Types and routes"."""
+    sent: list[httpx.Request] = []
+
+    with pytest.raises(ValueError, match=message):
+        arena_recording(sent).deployments.deploy("a1", **models)
+
+    assert sent == []
 
 
 def test_deploy_and_rollback_send_the_confirmed_price() -> None:

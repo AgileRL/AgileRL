@@ -781,9 +781,7 @@ class Deployments:
         :return: The new deployment revision, with ``warnings`` when it has any.
         :raises ValueError: Both or neither are given.
         """
-        if (model_version_id is None) == (base_model is None):
-            msg = "Specify either model_version_id or base_model, not both."
-            raise ValueError(msg)
+        check_one_model(model_version_id, base_model)
         body = given(
             modelVersionId=model_version_id,
             baseModel=base_model,
@@ -1330,6 +1328,20 @@ class EvalSuiteRuns:
         )
 
 
+def check_one_model(model_version_id: str | None, base_model: str | None) -> None:
+    """Refuse a model version and a catalog model when both or neither are given.
+
+    :param model_version_id: The model version's id.
+    :param base_model: The catalog model's Hub id.
+    :raises ValueError: Both or neither are given.
+    """
+    if (model_version_id is None) == (base_model is None):
+        msg = "Specify model_version_id or base_model" + (
+            "." if model_version_id is None else ", not both."
+        )
+        raise ValueError(msg)
+
+
 def suite_run_body(
     model_version_id: str | None,
     suite: str | None,
@@ -1355,9 +1367,7 @@ def suite_run_body(
     :return: The body.
     :raises ValueError: Both or neither of ``model_version_id`` and ``base_model`` are given.
     """
-    if (model_version_id is None) == (base_model is None):
-        msg = "Give model_version_id or base_model, not both."
-        raise ValueError(msg)
+    check_one_model(model_version_id, base_model)
     body = given(
         model=model_version_id,
         baseModel=base_model,

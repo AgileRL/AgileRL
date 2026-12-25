@@ -1164,18 +1164,24 @@ def test_eval_quote_with_a_base_model_only_quotes(fake_arena: FakeArena) -> None
 
 
 @pytest.mark.parametrize(
-    "models",
-    [("--version", MODEL, "--base-model", BASE_MODEL), ()],
-    ids=["both", "neither"],
+    ("models", "message"),
+    [
+        ((), "Specify --version or --base-model."),
+        (
+            ("--version", MODEL, "--base-model", BASE_MODEL),
+            "Specify --version or --base-model, not both.",
+        ),
+    ],
+    ids=["neither", "both"],
 )
 def test_eval_without_exactly_one_of_version_and_base_model_sends_nothing(
-    fake_arena: FakeArena, models: tuple[str, ...]
+    fake_arena: FakeArena, models: tuple[str, ...], message: str
 ) -> None:
     """``--version`` is not required, but one of the two is."""
     result = run(fake_arena, "eval", *models, "--suite", "gsm8k", "--yes")
 
-    assert result.exit_code != 0
-    assert "Specify either --version or --base-model, not both." in unwrapped(result)
+    assert result.exit_code == 2, result.output
+    assert unwrapped(result).endswith(f" Error: {message}")
     assert fake_arena.requests == []
 
 
@@ -1187,7 +1193,7 @@ def test_eval_with_a_base_model_asks_and_says_where_the_score_is_saved(
 
     assert (
         f"Run gsm8k on {BASE_MODEL}: ~$4.65. New evals are billed. The score is saved "
-        f"under this agent's model version {BASE_MODEL}. Start this run?"
+        f"under this agent's base version of {BASE_MODEL}. Start this run?"
     ) in unwrapped(result)
 
 
