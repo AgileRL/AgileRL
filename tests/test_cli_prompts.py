@@ -444,6 +444,17 @@ def test_harness_config_show_v0_prints_the_harness_builtin_config(
     ] == []
 
 
+def test_harness_config_show_v0_o_saves_the_harness_builtin_config(
+    fake_arena: FakeArena, tmp_path: Path
+) -> None:
+    saved = tmp_path / "codex.yaml"
+
+    result = run(fake_arena, "harness-configs", "show", "codex:v0", "-o", str(saved))
+
+    assert result.exit_code == 0, result.output
+    assert saved.read_bytes() == CODEX_V0.encode()
+
+
 EVALS = f"/api/agents/{AGENT}/evals"
 SUITES = f"/api/agents/{AGENT}/eval-suites"
 

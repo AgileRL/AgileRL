@@ -881,10 +881,20 @@ def versioned_file_group(
 
     @group.command("show", help=show_help)
     @click.argument("reference")
+    # Not ``--output``, the root option for the format: ``show NAME --output json`` stays an error.
+    @click.option(
+        "-o",
+        "--output-file",
+        type=click.Path(dir_okay=False, writable=True, path_type=Path),
+        default=None,
+        help="File to write; default: stdout.",
+    )
     @JSON_OPTION
     @agent_command
     @click.pass_obj
-    def show(settings: Settings, agent: str, reference: str) -> None:
+    def show(
+        settings: Settings, agent: str, reference: str, output_file: Path | None
+    ) -> None:
         parts = file_reference(reference)
         with arena(settings) as client:
             if builtin_route is not None and parts[1:] == ("versions", "0"):
@@ -892,6 +902,8 @@ def versioned_file_group(
                 version = {"body": client.request("GET", builtin_route(parts[0]))}
             else:
                 version = client.request("GET", agent_path(agent, route, *parts))
+        if output_file is not None:
+            output_file.write_bytes(version["body"].encode())
         if json_output_enabled():
             print_json(version)
             return
@@ -902,7 +914,10 @@ def versioned_file_group(
             if check.get("state") == "failed":
                 why = check_failure(check.get("details"))
                 print_text(f"Check failed {why}".rstrip(), err=True)
-        click.echo(version["body"])
+        if output_file is None:
+            click.echo(version["body"])
+        else:
+            print_text(f"Wrote {output_file}.")
 
     add_contract_commands(group, route, noun, archive_whole)
     return group

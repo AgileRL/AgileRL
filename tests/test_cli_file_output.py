@@ -331,6 +331,51 @@ def test_show_prints_its_heading_on_stderr_and_the_file_alone_on_stdout(
     assert result.stdout == body + "\n"
 
 
+@EACH_KIND
+def test_show_o_saves_the_body_byte_for_byte_and_keeps_the_notes_on_stderr(
+    arena: FakeArena, kind: str, tmp_path: Path
+) -> None:
+    body = "# [bold]Terse[/bold]\n\n\tNo\ttabs lost, déjà vu.\n"
+    arena.routes[("GET", f"{ROOT}/{kind}/support")] = {**FILE_DETAIL, "body": body}
+    saved = tmp_path / "saved"
+
+    result = arena.agent(kind, "show", "support", "-o", str(saved))
+
+    assert result.exit_code == 0, result.output
+    assert saved.read_bytes() == body.encode()
+    assert result.stdout == f"Wrote {saved}.\n"
+    assert "support:v2 (current)" in result.stderr.splitlines()
+
+
+def test_show_o_under_json_saves_the_body_and_prints_the_version(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    arena.routes[("GET", f"{ROOT}/rubrics/support")] = FILE_DETAIL
+    saved = tmp_path / "rubric.py"
+
+    result = arena.agent(
+        "rubrics", "show", "support", "-o", str(saved), json_output=True
+    )
+
+    assert saved.read_text(encoding="utf-8") == "You are terse.\n"
+    assert json.loads(result.stdout) == FILE_DETAIL
+
+
+def test_show_o_still_says_on_stderr_where_a_check_failed(
+    arena: FakeArena, tmp_path: Path
+) -> None:
+    arena.routes[("GET", f"{ROOT}/rubrics/support")] = {
+        **FILE_DETAIL,
+        "check": {"state": "failed", "verdict": "failed", "details": FAILED_CHECK},
+    }
+
+    result = arena.agent(
+        "rubrics", "show", "support", "-o", str(tmp_path / "rubric.py")
+    )
+
+    assert "Check failed at step: KeyError: 'action'" in result.stderr.splitlines()
+
+
 def test_rubrics_show_says_on_stderr_where_its_check_failed(arena: FakeArena) -> None:
     arena.routes[("GET", f"{ROOT}/rubrics/support")] = {
         **FILE_DETAIL,
