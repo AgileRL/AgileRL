@@ -204,6 +204,90 @@ def test_a_saved_rubric_names_what_it_scores_with(
     ]
 
 
+def answer_a_save(
+    arena: FakeArena,
+    path: str,
+    state: str,
+    training_refusal: str | None,
+    check_refusal: str | None = None,
+) -> None:
+    """Arena's ``SavedRubricVersionView`` for a save through ``path``."""
+    verdict = state if state in ("passed", "failed") else None
+    arena.routes[("POST", f"{ROOT}/{path}")] = {
+        **FILE_DETAIL,
+        "check": {"state": state, "verdict": verdict, "details": None},
+        "trainingRefusal": training_refusal,
+        "checkRefusal": check_refusal,
+    }
+
+
+SAVES = pytest.mark.parametrize(
+    ("verb", "path"), [("create", "rubrics"), ("push", "rubrics/support/versions")]
+)
+
+
+@SAVES
+@pytest.mark.parametrize("state", ["notChecked", "checking"])
+def test_a_saved_rubric_awaiting_its_check_says_how_to_watch_it(
+    arena: FakeArena, body_file: str, verb: str, path: str, state: str
+) -> None:
+    answer_a_save(arena, path, state, REFUSAL)
+
+    assert on_agent(arena, "rubrics", verb, "support", "-f", body_file) == [
+        "Saved support:v2 (current).",
+        f"Next: arena agent rubrics versions support --agent {AGENT}",
+    ]
+
+
+@SAVES
+def test_the_command_that_watches_a_check_leaves_out_an_agent_nobody_passed(
+    arena: FakeArena, body_file: str, verb: str, path: str
+) -> None:
+    answer_a_save(arena, path, "checking", REFUSAL)
+    command = ("agent", "rubrics", verb, "support", "-f", body_file)
+
+    result = arena.cli(*command, env={"ARENA_AGENT": AGENT})
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[-1] == (
+        "Next: arena agent rubrics versions support"
+    )
+
+
+@SAVES
+@pytest.mark.parametrize(
+    ("state", "training_refusal", "check_refusal"),
+    [
+        ("notChecked", None, None),
+        ("checking", None, None),
+        ("failed", REFUSAL, None),
+        ("passed", REFUSAL, None),
+        ("notChecked", REFUSAL, CHECK_REFUSAL),
+    ],
+    ids=[
+        "no refusal, not checked",
+        "no refusal, checking",
+        "failed check",
+        "passed check",
+        "check refused",
+    ],
+)
+def test_a_saved_rubric_with_no_check_to_wait_for_suggests_no_command(
+    arena: FakeArena,
+    body_file: str,
+    verb: str,
+    path: str,
+    state: str,
+    training_refusal: str | None,
+    check_refusal: str | None,
+) -> None:
+    answer_a_save(arena, path, state, training_refusal, check_refusal)
+
+    lines = on_agent(arena, "rubrics", verb, "support", "-f", body_file)
+
+    assert not [line for line in lines if line.startswith("Next:")]
+
+
 @EACH_KIND
 @pytest.mark.parametrize(
     ("args", "said"),

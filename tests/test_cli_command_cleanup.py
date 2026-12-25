@@ -32,6 +32,7 @@ from tests.arena_views import (
     DATASET_VIEW,
     DEPLOYED_VIEW,
     ENV_VERSION_VIEW,
+    ENVIRONMENT_VIEW,
     EVAL_QUOTE,
     REVISION_VIEW,
     SESSION_VIEW,
@@ -729,6 +730,8 @@ def test_env_versions_list_sends_include_archived_and_include_failed(
     arena: FakeArena,
 ) -> None:
     """Promise 36."""
+    arena.routes[("GET", f"{ROOT}/environments/{ENV}")] = ENVIRONMENT_VIEW
+
     result = arena.agent(
         "environments",
         "versions",

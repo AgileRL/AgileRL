@@ -670,10 +670,11 @@ def test_an_environments_versions_say_why_training_refuses_one_as_the_api_does(
         if request.url.path == f"/api/agents/{AGENT}/environments":
             items = [{"id": environment, "name": "maze"}]
             return httpx.Response(200, json={"items": items, "hasMore": False})
-        assert (
-            request.url.path
-            == f"/api/agents/{AGENT}/environments/{environment}/versions"
-        )
+        one = f"/api/agents/{AGENT}/environments/{environment}"
+        if request.url.path == one:
+            view = {**ENVIRONMENT_VIEW, "id": environment, "name": "maze"}
+            return httpx.Response(200, json=view)
+        assert request.url.path == f"{one}/versions"
         return httpx.Response(200, json={"items": versions, "hasMore": False})
 
     def client(**_: object) -> ArenaClient:

@@ -16,6 +16,7 @@ from click.testing import CliRunner, Result
 from agilerl.cli import main
 from agilerl.cli_common import Settings
 from agilerl.cli_common import arena as arena_client
+from tests.arena_views import ENVIRONMENT_VIEW
 from tests.test_cli_command_cleanup import (
     AGENT,
     ENV,
@@ -108,6 +109,8 @@ def test_an_image_version_without_a_port_leaves_the_port_to_arena(
 def test_environment_versions_list_shows_failed_versions_unless_hidden(
     arena: FakeArena, flags: tuple[str, ...], sent: bool
 ) -> None:
+    arena.routes[("GET", f"{ROOT}/environments/{ENV}")] = ENVIRONMENT_VIEW
+
     result = arena.agent("environments", "versions", "list", ENV, *flags)
 
     assert result.exit_code == 0, result.output

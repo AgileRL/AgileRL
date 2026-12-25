@@ -290,16 +290,22 @@ def refusal(version: dict) -> str:
     return version.get("checkRefusal") or version.get("trainingRefusal") or ""
 
 
-ENVIRONMENT_VERSION_COLUMNS: Columns = {
-    "Version": lambda version: version["versionName"],
-    "Source": lambda version: version["sourceKind"],
-    "Status": lambda version: status(version["phase"]),
-    "Check": lambda version: status(version["checkState"]),
-    "Created": lambda version: moment(version["createdAt"]),
-    "Note": lambda version: version_note(
-        version, version["checkState"], version["sourceCheck"]
-    ),
-}
+def environment_version_columns(current: str | None) -> Columns:
+    """The columns of a list of an environment's versions.
+
+    :param current: The environment's ``currentVersionId``.
+    :return: The columns.
+    """
+    return {
+        "Version": lambda version: version["versionName"],
+        "Current": lambda version: yes(version["id"] == current),
+        "Source": lambda version: version["sourceKind"],
+        "Check": lambda version: status(version["checkState"]),
+        "Created": lambda version: moment(version["createdAt"]),
+        "Note": lambda version: version_note(
+            version, version["checkState"], version["sourceCheck"]
+        ),
+    }
 
 
 def version_origin(version: dict) -> str:
@@ -348,7 +354,6 @@ def environment_version_lines(version: dict) -> Lines:
         ("Version", version["versionName"]),
         ("Source", version["sourceKind"]),
         ("From", version_origin(version)),
-        ("Status", status(version["phase"])),
         ("Check", check_text(version)),
         ("Training", version["trainingRefusal"]),
         ("Entrypoint", version["entrypoint"]),

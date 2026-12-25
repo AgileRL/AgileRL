@@ -916,6 +916,114 @@ def test_connect_leaves_out_a_context_window_nobody_says(
     assert context_setting(arena_home, harness) is None
 
 
+# arena agent connect: the warning when no context window is set (docs/design/af14-1190-cli-leftovers.md promise 1)
+
+NO_WINDOW = "Arena gave no context window"
+
+
+def no_window_warning(harness: str) -> str:
+    return (
+        f"Warning: {NO_WINDOW} for {MANAGED_MODEL}, so none is set and {harness} "
+        "uses its default. Run connect again to set it."
+    )
+
+
+def agent_models(max_model_len: object) -> dict[str, Any]:
+    """The agent's ``/v1/models``."""
+    return {"object": "list", "data": [{"id": "agent", "max_model_len": max_model_len}]}
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_connect_warns_on_stderr_that_the_harness_gets_no_context_window(
+    cli: Cli, harness: str
+) -> None:
+    result = connect_write(cli, harness)
+
+    assert no_window_warning(harness) in result.stderr.splitlines()
+    assert NO_WINDOW not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("status", "listed", "tokens"),
+    [
+        (403, MANAGED_MODEL, 262144),
+        (500, MANAGED_MODEL, 262144),
+        (200, "Qwen/Qwen3.8-27B", 262144),
+        (200, MANAGED_MODEL, None),
+        (200, MANAGED_MODEL, "32768"),
+        (200, MANAGED_MODEL, 32768.5),
+        (200, MANAGED_MODEL, 0),
+        (200, MANAGED_MODEL, -32768),
+        (200, MANAGED_MODEL, True),
+    ],
+    ids=[
+        "refused",
+        "server error",
+        "not listed",
+        "null",
+        "text",
+        "fraction",
+        "zero",
+        "negative",
+        "boolean",
+    ],
+)
+def test_connect_warns_when_managed_models_gives_no_context_window(
+    cli: Cli, arena: Arena, status: int, listed: str, tokens: object
+) -> None:
+    arena.managed_models_status = status
+    arena.managed_models = [managed_model(listed, tokens)]
+
+    result = connect_write(cli, "pi")
+
+    assert no_window_warning("pi") in result.stderr.splitlines()
+
+
+@pytest.mark.parametrize("length", [None, "32768", 32768.5, 0, -32768, True])
+def test_connect_warns_when_the_agents_context_window_is_not_a_whole_number_above_zero(
+    cli: Cli, arena: Arena, length: object
+) -> None:
+    arena.models_body = agent_models(length)
+
+    result = connect_write(cli, "pi")
+
+    assert no_window_warning("pi") in result.stderr.splitlines()
+
+
+def test_connect_with_no_key_warns_when_it_sets_no_context_window(cli: Cli) -> None:
+    result = cli("connect", "claude-code", "--shell", "sh")
+
+    assert result.exit_code == 0, result.output
+    assert no_window_warning("claude-code") in result.stderr.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("tokens", "length"),
+    [(262144, None), (None, 32768)],
+    ids=["from managed-models", "from the agent"],
+)
+def test_connect_does_not_warn_when_it_sets_a_context_window(
+    cli: Cli, arena: Arena, tokens: int | None, length: int | None
+) -> None:
+    arena.managed_models = [managed_model(MANAGED_MODEL, tokens)]
+    arena.models_body = agent_models(length)
+
+    result = connect_write(cli, "pi")
+
+    assert NO_WINDOW not in result.output
+
+
+@pytest.mark.parametrize("serving_mode", ["dedicated", "byoc"])
+def test_connect_does_not_warn_of_a_context_window_off_a_managed_model(
+    cli: Cli, arena: Arena, serving_mode: str
+) -> None:
+    arena.serving_mode = serving_mode
+
+    result = connect_write(cli, "pi")
+
+    assert NO_WINDOW not in result.output
+
+
 # arena agent connect: promise 6, the key stays in the env file
 
 
@@ -1245,6 +1353,8 @@ def test_connect_write_still_writes_when_the_harness_is_not_installed(
 def test_connect_gives_no_fit_warning_on_managed_serving(
     cli: Cli, arena: Arena, harness: str
 ) -> None:
+    # A known window, so a managed model gets no warning that it has none.
+    arena.models_body = agent_models(262144)
     arena.serving_mode = "dedicated"
     hosted_gpu = cli("connect", harness, "--key", AGENT_KEY, "--shell", "sh")
     arena.serving_mode = "managed"

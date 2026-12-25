@@ -291,7 +291,6 @@ def test_versions_list_notes_why_a_version_is_not_used(arena: FakeArena) -> None
     failed = {
         **V2,
         "sourceKind": "pip",
-        "phase": "Failed",
         "checkState": "failed",
         "sourceCheck": FAILED_CHECK,
         "trainingRefusal": REFUSAL,
@@ -299,18 +298,49 @@ def test_versions_list_notes_why_a_version_is_not_used(arena: FakeArena) -> None
     archived = {
         **failed,
         "versionName": "v3",
-        "phase": "Ready",
         "checkState": "waiting_for_upgrade",
         "archivedAt": ARCHIVED_AT,
     }
     arena.routes[("GET", VERSIONS)] = page(ENV_VERSION_VIEW, failed, archived)
 
     assert environments(arena, "versions", "list", ENV) == [
-        "Version\tSource\tStatus\tCheck\tCreated\tNote",
-        "v1\timage\tReady\tPassed\t2026-12-17 07:19\t",
-        "v2\tpip\tFailed\tFailed\t2026-12-17 07:19\tcheck failed at step",
-        "v3\tpip\tReady\tWaiting for upgrade\t2026-12-17 07:19\tarchived",
+        "Version\tCurrent\tSource\tCheck\tCreated\tNote",
+        "v1\tyes\timage\tPassed\t2026-12-17 07:19\t",
+        "v2\t\tpip\tFailed\t2026-12-17 07:19\tcheck failed at step",
+        "v3\t\tpip\tWaiting for upgrade\t2026-12-17 07:19\tarchived",
     ]
+
+
+@pytest.mark.parametrize(
+    ("current", "marks"),
+    [(V2["id"], ["", "yes"]), (None, ["", ""])],
+    ids=["the current version", "no current version"],
+)
+def test_versions_list_marks_only_the_environments_current_version(
+    arena: FakeArena, current: str | None, marks: list[str]
+) -> None:
+    arena.routes[("GET", ONE)] = {**ENVIRONMENT_VIEW, "currentVersionId": current}
+    arena.routes[("GET", VERSIONS)] = page(ENV_VERSION_VIEW, V2)
+
+    header, *rows = environments(arena, "versions", "list", ENV)
+
+    assert header.split("\t")[:2] == ["Version", "Current"]
+    assert [row.split("\t")[:2] for row in rows] == [
+        ["v1", marks[0]],
+        ["v2", marks[1]],
+    ]
+
+
+def test_versions_list_fails_when_the_environment_cannot_be_read(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("GET", ONE)] = refused
+
+    result = arena.agent("environments", "versions", "list", ENV)
+
+    assert result.exit_code == 1, result.output
+    assert "Not allowed here." in result.stderr
+    assert result.stdout == ""
 
 
 @pytest.mark.parametrize(
@@ -396,7 +426,6 @@ def test_versions_show_prints_the_version_its_images_and_id_last(
         "version: v1",
         "source: pip",
         "from: acme-env==1.2",
-        "status: Ready",
         "check: Not checked",
         f"training: {REFUSAL}",
         "entrypoint: acme:Env",
@@ -479,7 +508,6 @@ def test_versions_show_says_where_the_version_is_from(
         "version: v1",
         f"source: {source['sourceKind']}",
         f"from: {origin}",
-        "status: Ready",
         "check: Passed",
         "turns: 5",
         "created: 2026-12-17 07:19",

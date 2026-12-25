@@ -663,7 +663,7 @@ def agent_connect(
         for name, text in setup.files.items():
             click.echo(f"\n# {folder / name}")
             click.echo(text.rstrip("\n"))
-    for note in connect_notes(harness, view, key):
+    for note in connect_notes(harness, view, key, context):
         error_console.print(note, markup=False)
 
 
@@ -681,17 +681,20 @@ def managed_context(client: ArenaClient, view: dict) -> int | None:
         offers = client.request("GET", "managed-models")
         raw = next((o["contextTokens"] for o in offers if o["hubId"] == model), None)
     except (ArenaError, KeyError, TypeError, AttributeError):
-        # Context window is optional; ignore lookup or payload failures during connect.
+        # The window is optional: connect goes on, and connect_notes says when none is set.
         return None
     return valid_context(raw)
 
 
-def connect_notes(harness: str, view: dict, key: str | None) -> list[str]:
+def connect_notes(
+    harness: str, view: dict, key: str | None, context: int | None
+) -> list[str]:
     """What connect tells the user on stderr after its output.
 
     :param harness: A name in :data:`HARNESSES`.
     :param view: ``GET agents/{id}``.
     :param key: The agent key given or made, or ``None``.
+    :param context: The context window given to the harness, or ``None``.
     :return: The notes, in order.
     """
     notes = []
@@ -700,12 +703,19 @@ def connect_notes(harness: str, view: dict, key: str | None) -> list[str]:
             f"No agent key provided; key validation was skipped. Set {AGENT_KEY_ENV} "
             "to an agent key ('arena agent keys create') before sourcing the environment lines."
         )
+    deployment = view.get("deployment") or {}
+    model = deployment.get("managedModel")
+    if context is None and model is not None:
+        notes.append(
+            f"Warning: Arena gave no context window for {model}, so none is set and "
+            f"{harness} uses its default. Run connect again to set it."
+        )
     variable = HARNESSES[harness].home_variable
     if variable:
         notes.append(
             f"While {variable} is set, {harness} does not access your existing history or settings."
         )
-    if (view.get("deployment") or {}).get("servingMode") == "byoc":
+    if deployment.get("servingMode") == "byoc":
         notes.append(f"Warning: {OWN_CLUSTER}")
     if shutil.which(HARNESSES[harness].command) is None:
         notes.append(

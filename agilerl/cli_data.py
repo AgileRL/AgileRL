@@ -33,12 +33,12 @@ from agilerl.cli_common import (
     yes_option,
 )
 from agilerl.cli_data_views import (
-    ENVIRONMENT_VERSION_COLUMNS,
     FILE_VERSION_COLUMNS,
     JUDGE_COLUMNS,
     check_failure,
     environment_columns,
     environment_lines,
+    environment_version_columns,
     environment_version_lines,
     file_columns,
     file_heading,
@@ -333,12 +333,15 @@ def env_versions_list(
         "includeFailed": "true" if include_failed else None,
     }
     with arena(settings) as client:
-        page = client.request(
-            "GET",
-            f"{environment_path(client, agent, env)}/versions",
-            params=params,
+        path = environment_path(client, agent, env)
+        page = client.request("GET", f"{path}/versions", params=params)
+        # Only the table marks the current version.
+        current = (
+            None
+            if json_output_enabled()
+            else client.request("GET", path)["currentVersionId"]
         )
-    emit_page_rows(page, ENVIRONMENT_VERSION_COLUMNS)
+    emit_page_rows(page, environment_version_columns(current))
 
 
 @env_versions_group.command("show")
@@ -657,9 +660,24 @@ def save(settings: Settings, path: str, body: dict[str, object]) -> None:
         saved = client.request("POST", path, json=body)
     entrypoint = saved["metadata"].get("entrypoint")
     scorer = f", scoring with {entrypoint}" if entrypoint else ""
-    emit_change(saved, f"Saved {file_heading(saved)}{scorer}.")
+    said = f"Saved {file_heading(saved)}{scorer}."
+    if awaits_check(saved):
+        watch = suggested("rubrics", "versions", saved["name"])
+        said += f"\nNext: {watch}"
+    emit_change(saved, said)
     if refusal(saved):
         print_text(refusal(saved), err=True)
+
+
+def awaits_check(saved: dict) -> bool:
+    """Say whether runs refuse a saved version only until its check has run.
+
+    :param saved: Arena's view of the version; only rubrics have refusals.
+    :return: ``True`` when a check still to run can lift the refusal.
+    """
+    if not saved.get("trainingRefusal") or saved.get("checkRefusal"):
+        return False
+    return saved["check"]["state"] in ("notChecked", "checking")
 
 
 def add_contract_commands(
