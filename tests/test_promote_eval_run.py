@@ -115,7 +115,9 @@ def server() -> Iterator[Server]:
         },
     )
     http = HTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=http.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=http.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     yield Server(
         f"http://127.0.0.1:{http.server_address[1]}", posted, refusals, accepted, quotes
     )

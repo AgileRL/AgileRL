@@ -349,7 +349,9 @@ def arena_server() -> Iterator[tuple[str, list[tuple[str, Any]]]]:
     sent: list[tuple[str, Any]] = []
     handler = type("Handler", (RenameRecorder,), {"sent": sent})
     server = HTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     yield f"http://127.0.0.1:{server.server_address[1]}", sent
     server.shutdown()
 
@@ -414,7 +416,9 @@ class RunServer(BaseHTTPRequestHandler):
 @pytest.fixture
 def run_server() -> Iterator[str]:
     server = HTTPServer(("127.0.0.1", 0), RunServer)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     yield f"http://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
 
@@ -578,7 +582,9 @@ def arena() -> Iterator[FakeArena]:
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     fake.url = f"http://127.0.0.1:{server.server_port}"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     yield fake
     server.shutdown()
@@ -750,7 +756,9 @@ def train_arena() -> Iterator[TrainArena]:
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     fake.url = f"http://127.0.0.1:{server.server_port}"
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     yield fake
     server.shutdown()

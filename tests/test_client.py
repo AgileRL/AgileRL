@@ -223,7 +223,9 @@ def serve(redirect: str | None = None) -> tuple[HTTPServer, list[str | None]]:
     seen: list[str | None] = []
     handler = type("Handler", (Recorder,), {"seen": seen, "redirect": redirect})
     server = HTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     return server, seen
 
 
@@ -297,7 +299,9 @@ def test_request_headers_go_out_again_on_a_rate_limited_retry(
     keys: list[str | None] = []
     handler = type("Handler", (RateLimitedOnce,), {"keys": keys})
     server = HTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     servers.append(server)
 
     with ArenaClient(api_key="cli-key", base_url=url(server)) as client:
