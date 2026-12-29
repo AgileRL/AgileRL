@@ -196,8 +196,8 @@ class AzureWorld(Subscription):
         self.usage.setdefault(region, []).append(
             {
                 "name": {"value": family.upper(), "localizedValue": "unrelated"},
-                "limit": limit,
-                "currentValue": limit,
+                "limit": str(limit),
+                "currentValue": "0",
             }
         )
 

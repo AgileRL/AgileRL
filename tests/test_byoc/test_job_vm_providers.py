@@ -798,6 +798,16 @@ def test_azure_quota_joins_only_offered_gpu_families_in_defaults_order(
     assert not az.writes
 
 
+@pytest.mark.parametrize("limit", ["many", "1.5", "", None, True])
+def test_azure_quota_refuses_a_limit_that_is_not_a_whole_number(
+    subscription: AzureWorld, limit: object
+) -> None:
+    subscription.quota("uksouth")
+    subscription.usage["uksouth"][0]["limit"] = limit
+    with pytest.raises(click.ClickException, match=r"uksouth.*invalid quota data"):
+        get_provider("azure").gpu_quota_regions(azure_spec())
+
+
 def test_azure_create_adds_only_networks_and_permissions_outside_home() -> None:
     plan = azure_plan(regions=MOST_REGIONS)
     for kind in (

@@ -55,16 +55,17 @@ def _has_quota(subscription: str, region: str) -> bool:
     for row in usage:
         name = row.get("name")
         limit = row.get("limit")
+        # The Azure CLI prints limits as text, such as "65".
         if (
             not isinstance(name, dict)
             or not isinstance(name.get("value"), str)
             or not name["value"].strip()
-            or not isinstance(limit, int)
-            or isinstance(limit, bool)
+            or not isinstance(limit, str)
+            or not limit.removeprefix("-").isdecimal()
         ):
             msg = "az vm list-usage returned invalid quota data."
             raise click.ClickException(msg)
-        if limit > 0:
+        if int(limit) > 0:
             positive.add(name["value"].lower())
     return not families.isdisjoint(positive)
 
