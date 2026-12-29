@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from .azure_cli import Subscription
 from .nebius_world import World, process_class
 
 
@@ -69,3 +70,32 @@ def skip_waits(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(time, "sleep", sleep)
     for name, clock in clocks.items():
         monkeypatch.setattr(time, name, lambda clock=clock: clock() + world.waited)
+
+
+@pytest.fixture
+def subscription(world: World, monkeypatch: pytest.MonkeyPatch) -> Subscription:
+    """Use the isolated PATH, HTTP transport and clock from the cluster fixture."""
+    programs = world.root / "bin"
+    for tool in ("az", "kubelogin"):
+        (programs / tool).touch(mode=0o755)
+    azure = Subscription(programs)
+
+    class Process(process_class(world)):
+        def __init__(self, args: list[str], **options: object) -> None:
+            if Path(args[0]).name == "az" and not (programs / "az").exists():
+                raise FileNotFoundError(args[0])
+            super().__init__(args, **options)
+
+        def communicate(
+            self, input: str | bytes | None = None, timeout: float | None = None
+        ) -> tuple[object, object]:
+            text = input.decode() if isinstance(input, bytes) else input or ""
+            self.returncode, out, err = azure.answer(self.args, text, timeout)
+            return self.shown("stdout", out), self.shown("stderr", err)
+
+        def kill(self) -> None:
+            azure.killed = True
+            self.returncode = -9
+
+    monkeypatch.setattr(subprocess, "Popen", Process)
+    return azure

@@ -184,6 +184,7 @@ class TerraformRunner:
         self.extra_env = dict(extra_env or {})
         self.module_version = module_version
         self.catalog = catalog
+        self._azure_dirs: set[Path] = set()
 
     def prepare(
         self,
@@ -217,11 +218,20 @@ class TerraformRunner:
             + "\n",
             encoding="utf-8",
         )
+        self._record_provider(work_dir, spec)
         return work_dir
+
+    def _record_provider(self, work_dir: Path, spec: ClusterSpec) -> None:
+        directory = absolute_path(work_dir)
+        if spec.provider == "azure":
+            self._azure_dirs.add(directory)
+        else:
+            self._azure_dirs.discard(directory)
 
     def initialize(self, work_dir: Path, spec: ClusterSpec) -> None:
         """Initialize Terraform providers and the S3 state backend."""
         get_provider(spec.provider).write_backend(work_dir, spec)
+        self._record_provider(work_dir, spec)
         args = ["init", "-input=false"]
         local_state = work_dir / "terraform.tfstate"
         if local_state.is_file() and local_terraform_state_has_resources(local_state):
@@ -428,13 +438,16 @@ class TerraformRunner:
         *args: str,
         capture_output: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, **self.extra_env}
+        if absolute_path(work_dir) in self._azure_dirs:
+            env = {k: v for k, v in env.items() if not k.startswith("ARM_")}
         return self.run(
             [self.terraform, *args],
             cwd=work_dir,
             check=False,
             capture_output=capture_output,
             text=True,
-            env={**os.environ, **self.extra_env},
+            env=env,
         )
 
     @staticmethod

@@ -674,10 +674,10 @@ def test_azure_requires_six_nonblank_strings(key: str, fault: str) -> None:
         ("azure.regions", []),
         ("azure.regions", ["westus"]),
         ("azure.regions", ["eastus2", "eastus2"]),
+        ("azure.regions", ["eastus2", " eastus2 "]),
         ("azure.regions", ["eastus2", "  "]),
         ("azure.regions", ["eastus2", 1]),
         ("azure.regions", "eastus2"),
-        ("azure.regions", ["eastus2", *[f"future{i}" for i in range(53)]]),
         ("azure.workers", [{"name": "pool"}]),
         ("azure.system.machine_type", " "),
         ("azure.system.min_node_count", 0),
@@ -777,3 +777,19 @@ def test_another_azure_cluster_uses_its_own_names_and_account() -> None:
         "storage_account_name": "arenaz12xy345data",
         "storage_bucket_name": "other-z12xy345-data",
     }
+
+
+def test_azure_regions_trim_before_host_check_and_terraform() -> None:
+    raw = copy.deepcopy(AZURE_SPEC)
+    raw["azure"]["regions"] = [" westus ", " eastus2 "]
+    assert ClusterSpec.from_dict(raw).terraform_values()["regions"] == [
+        "westus",
+        "eastus2",
+    ]
+
+
+def test_azure_reads_stored_regions_above_the_creation_limit() -> None:
+    raw = copy.deepcopy(AZURE_SPEC)
+    regions = ["eastus2", *[f"future{i}" for i in range(53)]]
+    raw["azure"]["regions"] = regions
+    assert ClusterSpec.from_dict(raw).terraform_values()["regions"] == regions

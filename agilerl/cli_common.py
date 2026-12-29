@@ -92,15 +92,22 @@ class SectionedGroup(click.Group):
         :param ctx: Click's context.
         :param formatter: Where help is written.
         """
-        others = tuple(
+        others = [
             name
             for name, command in self.commands.items()
             if name not in self.listed and not command.hidden
-        )
-        sections = (*self.sections, ("Other", others)) if others else self.sections
-        widest = max(len(name) for _, names in sections for name in names)
+        ]
+        sections = [
+            (title, [name for name in names if not self.commands[name].hidden])
+            for title, names in self.sections
+        ]
+        if others:
+            sections.append(("Other", others))
+        widest = max((len(name) for _, names in sections for name in names), default=0)
         limit = formatter.width - 6 - widest
         for title, names in sections:
+            if not names:
+                continue
             rows = [
                 (
                     name,

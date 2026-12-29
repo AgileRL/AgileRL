@@ -99,14 +99,15 @@ class AzureSpec(Record):
 
     def __post_init__(self) -> None:
         """Validate the host, job regions and optional Azure Files share."""
+        regions = [region.strip() for region in self.regions]
         if (
-            not 1 <= len(self.regions) <= 53
-            or any(not region.strip() for region in self.regions)
-            or self.region not in self.regions
-            or len(set(self.regions)) != len(self.regions)
+            self.region not in regions
+            or "" in regions
+            or len(set(regions)) != len(regions)
         ):
-            msg = "regions must include the host and contain 1 to 53 distinct nonblank names."
+            msg = "regions must include the host and contain distinct nonblank names."
             raise ValueError(msg)
+        object.__setattr__(self, "regions", regions)
         if self.edge_source_ranges is not None:
             try:
                 ranges = edge_ranges(self.edge_source_ranges)

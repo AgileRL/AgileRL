@@ -1502,6 +1502,13 @@ def test_azure_networks_take_their_places_in_network_cidr() -> None:
     assert network["service_cidr"] == "10.141.0.0/20"
 
 
+def test_azure_module_region_limit_matches_shared_default() -> None:
+    limit = CLUSTER_DEFAULTS.providers["azure"].max_job_regions
+    regions = [HOME, *[f"region{i}" for i in range(limit - 1)]]
+    assert azure_plan(regions=regions).refusals("regions") == []
+    assert azure_plan(regions=[*regions, "extra"]).refusals("regions")
+
+
 @pytest.mark.parametrize("regions", [[HOME], MOST_REGIONS], ids=["one", "53"])
 def test_azure_module_accepts_1_to_53_regions(regions: list[str]) -> None:
     assert azure_plan(regions=regions).refusals("regions") == []

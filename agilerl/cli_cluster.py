@@ -41,6 +41,7 @@ from agilerl.byoc.preflight import (
     require_passed,
     run_preflight,
 )
+from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
 from agilerl.byoc.provisioning.providers.aws.provisioner import (
     PROVISIONER_POLICY,
     PROVISIONER_PROFILE,
@@ -48,6 +49,8 @@ from agilerl.byoc.provisioning.providers.aws.provisioner import (
     bootstrap_provisioner,
 )
 from agilerl.byoc.provisioning.providers.aws.spec import AWS_ACCOUNT_ID_PATTERN
+from agilerl.byoc.provisioning.providers.azure import provisioner as azure_provisioner
+from agilerl.byoc.provisioning.providers.azure.spec import azure_id
 from agilerl.cli_common import (
     CLUSTER_REF_META_KEY,
     F,
@@ -90,7 +93,13 @@ CLUSTER_SECTIONS = (
     ("Enable, disable, and remove", ("disable", "enable", "remove")),
     (
         "Provisioned cloud clusters",
-        ("outputs", "reservations", "destroy", "bootstrap-aws-provisioner"),
+        (
+            "outputs",
+            "reservations",
+            "destroy",
+            "bootstrap-aws-provisioner",
+            "bootstrap-azure-provisioner",
+        ),
     ),
 )
 DEFAULT_WAIT_SECONDS = 900.0
@@ -934,6 +943,37 @@ def cluster_bootstrap_aws(account_id: str, region: str, yes: bool) -> None:
     click.echo(scope, err=True)
     confirm("Set up the shared AWS provisioner?", yes)
     bootstrap_provisioner(account_id, region)
+
+
+def _azure_id(value: str, flag: str) -> str:
+    try:
+        return azure_id(value.strip().lower())
+    except ValueError as exc:
+        msg = "Use a hyphenated UUID."
+        raise click.BadParameter(msg, param_hint=flag) from exc
+
+
+@clusters_group.command(
+    "bootstrap-azure-provisioner",
+    hidden=not CLUSTER_DEFAULTS.providers["azure"].offered,
+)
+@click.option("--subscription-id", required=True, help="Azure subscription to set up.")
+@click.option("--tenant-id", required=True, help="Entra tenant of the subscription.")
+@yes_option
+def cluster_bootstrap_azure(subscription_id: str, tenant_id: str, yes: bool) -> None:
+    """Register Azure resource providers and set up the cluster installer role."""
+    subscription_id = _azure_id(subscription_id, "--subscription-id")
+    tenant_id = _azure_id(tenant_id, "--tenant-id")
+    click.echo(
+        f"In Azure subscription {subscription_id} (tenant {tenant_id}), this will "
+        f"register missing providers ({', '.join(azure_provisioner.PROVIDERS)}) "
+        f"and create or update the {azure_provisioner.role_name(subscription_id)} role. "
+        "This role can grant roles across the subscription. Assign it only to "
+        "trusted installers in a dedicated subscription.",
+        err=True,
+    )
+    confirm("Set up the Azure installer role?", yes)
+    azure_provisioner.bootstrap_provisioner(subscription_id, tenant_id)
 
 
 @clusters_group.command("create")

@@ -11,11 +11,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
+import runpy
 import subprocess
+import sys
 import tarfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import contextmanager, redirect_stdout
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +28,7 @@ import httpx
 import pytest
 import yaml
 from click.testing import CliRunner, Result
+from httpx import Client
 
 from agilerl import cli_cluster
 from agilerl.byoc import cloud
@@ -31,6 +36,7 @@ from agilerl.byoc.kube_target import KubeTarget
 from agilerl.byoc.operator import REGISTRY_LOGIN_TIMEOUT_SECONDS
 from agilerl.byoc.preflight import CheckStatus, PreflightCheck
 from agilerl.byoc.provisioning import provisioner
+from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
 from agilerl.byoc.provisioning.kubectl import apply_manifests
 from agilerl.byoc.provisioning.module_catalog import ModulePin, write_module_pin
 from agilerl.byoc.provisioning.providers.aws import provider as aws_provider
@@ -47,11 +53,12 @@ from agilerl.cli import main
 from agilerl.exceptions import ArenaConflictError
 from tests.arena_views import AGENT, DATASET, DATASET_VIEW, ESCAPED, RAW
 
+from .azure_cli import NAMESPACES, ROLE, SUB, TENANT, Subscription
 from .nebius_world import World
 from .test_aws_cilium_agents import NEW, OLD
 from .test_aws_cilium_upgrade import FakeHelmCluster
 from .test_module_catalog import catalogue
-from .test_provisioned_cluster_spec import AWS_SPEC, GCP_SPEC, NEBIUS_SPEC
+from .test_provisioned_cluster_spec import AWS_SPEC, AZURE_SPEC, GCP_SPEC, NEBIUS_SPEC
 
 CLUSTER = "01JF8Z5R2M3N4P5Q6R7S8T9V0W"
 UID = "6f1c2d3e-0000-4000-8000-000000000001"
@@ -3091,3 +3098,246 @@ def test_a_long_note_is_one_compact_line(
     )
 
     assert note in getattr(result, stream).splitlines()
+
+
+BOOTSTRAP_AZURE = "bootstrap-azure-provisioner"
+
+
+@pytest.fixture
+def azure_arena(
+    subscription: Subscription, monkeypatch: pytest.MonkeyPatch
+) -> FakeArena:
+    """Serve the Azure spec on the isolated cluster fixture's HTTP boundary."""
+    fake = FakeArena()
+    serve_azure(fake)
+    transport = httpx.MockTransport(fake.handle)
+    monkeypatch.setattr(
+        httpx, "Client", lambda **options: Client(transport=transport, **options)
+    )
+    return fake
+
+
+@pytest.mark.parametrize("flag", ["--subscription-id", "--tenant-id"])
+@pytest.mark.parametrize("value", ["invalid", " ", SUB.replace("-", "")])
+def test_invalid_azure_id_names_the_option_before_login(
+    subscription: Subscription, flag: str, value: str
+) -> None:
+    options = {"--tenant-id": TENANT, "--subscription-id": SUB}
+    options[flag] = value
+    result = run(
+        BOOTSTRAP_AZURE, *(word for pair in options.items() for word in pair), "--yes"
+    )
+    assert result.exit_code == 2
+    assert flag in result.stderr
+    assert not subscription.calls
+
+
+def bootstrap_args() -> list[str]:
+    return [
+        "clusters",
+        BOOTSTRAP_AZURE,
+        "--subscription-id",
+        f" {SUB.upper()} ",
+        "--tenant-id",
+        f" {TENANT.upper()} ",
+    ]
+
+
+def check_warning(stderr: str) -> None:
+    warning = " ".join(stderr.lower().split())
+    assert SUB in warning
+    assert TENANT in warning
+    assert "register" in warning
+    assert "subscription" in warning
+    assert all(ns.lower() in warning for ns in NAMESPACES)
+    assert ROLE in warning
+    assert "grant" in warning or "assign" in warning
+
+
+@pytest.fixture(params=[False, True], ids=["hidden", "offered"])
+def azure_offered(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> bool:
+    """Build the Click commands with the release's provider defaults."""
+    offered = request.param
+    providers = CLUSTER_DEFAULTS.providers
+    monkeypatch.setitem(
+        providers, "azure", replace(providers["azure"], offered=offered)
+    )
+    group = runpy.run_path(cli_cluster.__file__)["clusters_group"]
+    monkeypatch.setitem(main.commands, "clusters", group)
+    return offered
+
+
+def test_cluster_help_lists_only_offered_bootstrap_commands(
+    azure_offered: bool,
+) -> None:
+    result = run("--help")
+    assert result.exit_code == 0, result.output
+    assert "bootstrap-aws-provisioner" in result.output
+    assert (BOOTSTRAP_AZURE in result.output) is azure_offered
+    assert ("azure" in result.output.lower()) is azure_offered
+
+
+@pytest.mark.usefixtures("azure_offered")
+def test_azure_bootstrap_yes_normalizes_ids_and_still_warns(
+    subscription: Subscription,
+) -> None:
+    subscription.states["Microsoft.Storage"] = "NotRegistered"
+    result = CliRunner().invoke(main, [*bootstrap_args(), "--yes"])
+    assert result.exit_code == 0, result.output
+    check_warning(result.stderr)
+    assert [op for op, _ in subscription.writes] == [
+        "provider register",
+        "role definition create",
+    ]
+
+
+@pytest.mark.parametrize(("answer", "code"), [(b"n", 1), (b"y", 0)])
+def test_azure_bootstrap_requires_consent_before_registration(
+    subscription: Subscription,
+    capsys: pytest.CaptureFixture[str],
+    answer: bytes,
+    code: int,
+) -> None:
+    subscription.states["Microsoft.Storage"] = "NotRegistered"
+    master, slave = os.openpty()
+    with os.fdopen(master, "wb", buffering=0) as keyboard, os.fdopen(slave) as terminal:
+        keyboard.write(answer + b"\n\x04")
+        before = sys.stdin
+        try:
+            sys.stdin = terminal
+            with (
+                os.fdopen(os.dup(slave), "w") as screen,
+                redirect_stdout(screen),
+                pytest.raises(SystemExit) as stopped,
+            ):
+                main.main(args=bootstrap_args(), prog_name="arena")
+        finally:
+            sys.stdin = before
+    assert stopped.value.code == code
+    check_warning(capsys.readouterr().err)
+    if code:
+        assert not subscription.writes
+    else:
+        assert [op for op, _ in subscription.writes] == [
+            "provider register",
+            "role definition create",
+        ]
+
+
+def azure_account_spec() -> dict[str, Any]:
+    return {
+        **AZURE_SPEC,
+        "azure": {**AZURE_SPEC["azure"], "subscription_id": SUB, "tenant_id": TENANT},
+    }
+
+
+def serve_azure(arena: FakeArena) -> None:
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = {
+        **CLUSTER_VIEW,
+        "provider": "azure",
+        "status": "Pending",
+    }
+    arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = spec_view(
+        {"count": 1, "live": 1, "items": [LIVE]}, raw_spec=azure_account_spec()
+    )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("create", CLUSTER, "--yes"),
+        ("outputs", CLUSTER),
+        ("destroy", CLUSTER, "--yes", "--delete-storage"),
+    ],
+)
+def test_wrong_azure_login_stops_before_terraform_or_changing_arena(
+    subscription: Subscription, azure_arena: FakeArena, args: tuple[str, ...]
+) -> None:
+    subscription.active["id"] = TENANT
+    if args[0] == "destroy":
+        (subscription.programs / "kubelogin").unlink()
+    result = run(*args)
+    assert result.exit_code == 1, result.output
+    assert f"az login --tenant {TENANT}" in result.output
+    assert f"az account set --subscription {SUB}" in result.output
+    assert subscription.calls
+    assert not subscription.writes
+    assert {method for method, _ in azure_arena.paths()} == {"GET"}
+
+
+def test_wrong_azure_tenant_stops_an_independent_state_probe(
+    subscription: Subscription, tmp_path: Path
+) -> None:
+    subscription.selected["tenantId"] = SUB
+    spec = ClusterSpec.from_dict(azure_account_spec())
+    with pytest.raises(click.ClickException, match=TENANT):
+        ClusterProvisioner().cluster_exists(spec, tmp_path)
+    assert ("account show", SUB) in subscription.calls
+    assert not subscription.writes
+
+
+@pytest.mark.parametrize(
+    ("command", "tool"), [("create", "az"), ("create", "kubelogin"), ("destroy", "az")]
+)
+def test_azure_tool_check_precedes_changes(
+    subscription: Subscription, azure_arena: FakeArena, command: str, tool: str
+) -> None:
+    (subscription.programs / tool).unlink()
+    result = run(command, CLUSTER, "--yes")
+    assert result.exit_code == 1, result.output
+    assert re.search(rf"\b{tool}\b", result.output)
+    assert not subscription.writes
+    assert {method for method, _ in azure_arena.paths()} == {"GET"}
+
+
+@pytest.mark.parametrize("namespace", NAMESPACES)
+def test_create_requires_explicit_azure_bootstrap_before_discovery(
+    subscription: Subscription, azure_arena: FakeArena, namespace: str
+) -> None:
+    subscription.states[namespace] = "NotRegistered"
+    result = run("create", CLUSTER, "--yes")
+    assert result.exit_code == 1, result.output
+    assert BOOTSTRAP_AZURE in result.output
+    assert not subscription.writes
+    assert {method for method, _ in azure_arena.paths()} == {"GET"}
+
+
+@pytest.mark.parametrize("azure", [True, False])
+def test_only_azure_terraform_filters_inherited_arm_auth(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    azure: bool,
+) -> None:
+    inherited = {
+        "ARM_SUBSCRIPTION_ID": TENANT,
+        "ARM_TENANT_ID": SUB,
+        "ARM_CLIENT_ID": SUB,
+        "ARM_CLIENT_SECRET": "synthetic",
+        "ARM_USE_MSI": "true",
+        "ARM_USE_OIDC": "true",
+        "ARM_ACCESS_KEY": "synthetic",
+    }
+    for key, value in inherited.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("TF_IN_AUTOMATION", "true")
+    calls = []
+
+    def terraform(
+        args: list[str], env: dict[str, str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert env["TF_IN_AUTOMATION"] == "true"
+        calls.append({key: env[key] for key in inherited if key in env})
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    spec = ClusterSpec.from_dict(azure_account_spec() if azure else AWS_SPEC)
+    runner = TerraformRunner(run=terraform)
+    work = runner.prepare(spec, spec.provider, world.state_dir)
+    alias = world.root / "work-alias"
+    alias.symlink_to(work, target_is_directory=True)
+    runner.plan(alias)
+    runner.state_list(work)
+    assert calls == [{} if azure else inherited] * 2
+    runner.initialize(work, ClusterSpec.from_dict(GCP_SPEC))
+    assert calls[-1] == inherited
