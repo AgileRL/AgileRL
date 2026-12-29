@@ -77,6 +77,15 @@ resource "azurerm_resource_group" "data" {
   tags     = local.tags
 }
 
+# Keep the first choice across retries, even if Azure offers more zones.
+resource "terraform_data" "system_zone" {
+  input = var.system_zone_candidates == null ? (var.system_single_zone ? "1" : "") : try(var.system_zone_candidates[0], "")
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+}
+
 # The agent host: AKS with Entra sign-in and Azure RBAC only, no local
 # accounts, so every call to the API server is checked against Entra.
 resource "azurerm_kubernetes_cluster" "arena" {
@@ -88,6 +97,16 @@ resource "azurerm_kubernetes_cluster" "arena" {
   kubernetes_version  = var.kubernetes_version
   sku_tier            = "Standard"
   tags                = local.tags
+
+  lifecycle {
+    precondition {
+      condition = var.system_zone_candidates == null ? true : (
+        terraform_data.system_zone.input == "" ? length(var.system_zone_candidates) == 0 :
+        contains(var.system_zone_candidates, terraform_data.system_zone.input)
+      )
+      error_message = "The saved AKS system zone conflicts with the live pool or available zones. Refusing to move the system nodes."
+    }
+  }
 
   automatic_upgrade_channel = "patch"
   node_os_upgrade_channel   = "NodeImage"
@@ -119,7 +138,7 @@ resource "azurerm_kubernetes_cluster" "arena" {
     min_count                   = var.host_min_node_count
     max_count                   = var.host_max_node_count
     os_disk_size_gb             = 50
-    zones                       = var.system_single_zone ? ["1"] : null
+    zones                       = terraform_data.system_zone.input == "" ? null : [terraform_data.system_zone.input]
 
     node_labels = {
       "arena.agilerl.com/pool" = "system"

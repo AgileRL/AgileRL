@@ -3522,7 +3522,7 @@ def test_old_azure_module_never_reaches_quota_or_terraform(
 ) -> None:
     result = run("create", CLUSTER, "--yes", "--module-version", "1.1.2")
     assert result.exit_code == 1
-    assert "1.2.0" in result.output
+    assert "1.3.0" in result.output
     assert "zone" in result.output.lower()
     assert "admin" not in result.output.lower()
     assert not subscription.queries
@@ -3599,6 +3599,28 @@ def test_azure_offline_create_refetches_before_apply_and_retries_install(
     )
     assert api.paths().count(AZ_PUT) == 1
     assert read_module_pin(out / "terraform") == pin
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_azure_replacement_requires_an_explicit_module_version(
+    azure_arena: FakeArena, subscription: AzureWorld, reviewed: bool
+) -> None:
+    azure_training(azure_arena, connected=True)
+    address = "azurerm_kubernetes_cluster.arena"
+    subscription.changes = [
+        {"address": address, "change": {"actions": ["delete", "create"]}}
+    ]
+    flags = ("--module-version", "1.3.0") if reviewed else ()
+    result = run("create", CLUSTER, "--yes", *flags)
+    commands = [cmd[0] for cmd in subscription.tf]
+    assert "plan" in commands
+    if reviewed:
+        assert result.exit_code == 0, result.output
+        assert commands.index("plan") < commands.index("apply")
+    else:
+        assert result.exit_code == 1, result.output
+        assert address in result.output
+        assert "apply" not in commands
 
 
 def test_azure_connected_keeps_operator_credentials_and_names_additions(

@@ -156,6 +156,17 @@ class AzureWorld(Subscription):
         self.config: Path | None = None
         self.ready_after = 0
         self.grant_error = "AuthorizationPermissionMismatch"
+        self.aks: dict[str, Any] | None = {
+            **group(NAME),
+            "id": AKS,
+            "resourceGroup": NAME,
+            "type": "Microsoft.ContainerService/managedClusters",
+            "agentPoolProfiles": [
+                {"name": "edge", "mode": "User", "availabilityZones": None},
+                {"name": "system", "mode": "System", "availabilityZones": ["1"]},
+            ],
+        }
+        self.sku_sizes: list[str | None] = []
         self.skus: dict[str, list[dict[str, Any]]] = {}
         self.usage: dict[str, list[dict[str, Any]]] = {}
         self.queries: list[tuple[str, str]] = []
@@ -313,6 +324,7 @@ class AzureWorld(Subscription):
             self.workers.add(threading.get_ident())
             if operation == "vm list-skus":
                 assert option(args, "--resource-type") == "virtualMachines"
+                self.sku_sizes.append(option(args, "--size"))
                 return self.skus.get(region, [])
             assert operation == "vm list-usage"
             return self.usage.get(region, [])
@@ -339,6 +351,12 @@ class AzureWorld(Subscription):
             assert scope
             self.grants.append((user, role, scope))
             return {"principalId": user, "scope": scope, "roleDefinitionName": role}
+        if operation == "aks show":
+            assert name == rg == NAME
+            return self.aks
+        if operation == "aks list":
+            assert rg in (None, NAME)
+            return [self.aks] if self.aks else []
         if operation == "aks get-credentials":
             assert name == rg == NAME
             assert "--admin" not in args

@@ -1,0 +1,131 @@
+{
+  "centralus": {
+    "locations": [
+      "centralus"
+    ],
+    "name": "Standard_D4as_v7",
+    "restrictions": [],
+    "locationInfo": [
+      {
+        "location": "centralus",
+        "zoneDetails": [
+          {
+            "capabilities": [
+              {
+                "name": "UltraSSDAvailable",
+                "value": "True"
+              }
+            ],
+            "name": [
+              "3",
+              "1",
+              "2"
+            ]
+          }
+        ],
+        "zones": [
+          "3",
+          "1",
+          "2"
+        ]
+      }
+    ],
+    "resourceType": "virtualMachines"
+  },
+  "germanywestcentral": {
+    "locations": [
+      "GermanyWestCentral"
+    ],
+    "name": "Standard_D4as_v7",
+    "restrictions": [
+      {
+        "reasonCode": "NotAvailableForSubscription",
+        "restrictionInfo": {
+          "locations": [
+            "GermanyWestCentral"
+          ]
+        },
+        "type": "Location",
+        "values": [
+          "GermanyWestCentral"
+        ]
+      },
+      {
+        "reasonCode": "NotAvailableForSubscription",
+        "restrictionInfo": {
+          "locations": [
+            "GermanyWestCentral"
+          ],
+          "zones": [
+            "3",
+            "1"
+          ]
+        },
+        "type": "Zone",
+        "values": [
+          "GermanyWestCentral"
+        ]
+      }
+    ],
+    "locationInfo": [
+      {
+        "location": "GermanyWestCentral",
+        "zones": [
+          "3",
+          "1",
+          "2"
+        ]
+      }
+    ],
+    "resourceType": "virtualMachines"
+  },
+  "northcentralus": {
+    "locations": [
+      "northcentralus"
+    ],
+    "name": "Standard_D4as_v7",
+    "restrictions": [],
+    "locationInfo": [
+      {
+        "location": "northcentralus",
+        "zones": []
+      }
+    ],
+    "resourceType": "virtualMachines"
+  },
+  "westeurope": {
+    "locations": [
+      "westeurope"
+    ],
+    "name": "Standard_D4as_v7",
+    "restrictions": [
+      {
+        "reasonCode": "NotAvailableForSubscription",
+        "restrictionInfo": {
+          "locations": [
+            "westeurope"
+          ],
+          "zones": [
+            "3",
+            "1"
+          ]
+        },
+        "type": "Zone",
+        "values": [
+          "westeurope"
+        ]
+      }
+    ],
+    "locationInfo": [
+      {
+        "location": "westeurope",
+        "zones": [
+          "1",
+          "3",
+          "2"
+        ]
+      }
+    ],
+    "resourceType": "virtualMachines"
+  }
+}

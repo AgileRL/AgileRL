@@ -219,3 +219,69 @@ def test_azure_host_zones_follow_the_saved_flag_only(
     else:
         assert "system_single_zone" not in values
     assert system_pool(azure_plan(**values)).get("zones") == zones
+
+
+AKS = "azurerm_kubernetes_cluster.arena"
+SAVED_ZONE = "terraform_data.system_zone"
+
+
+@pytest.mark.parametrize(
+    ("candidates", "flag", "expected"),
+    [(["2", "3"], True, ["2"]), (["3"], False, ["3"]), ([], True, None)],
+    ids=["first-offered", "live-zone", "regional"],
+)
+def test_only_the_system_pool_takes_the_first_candidate(
+    candidates: list[str], flag: bool, expected: list[str] | None
+) -> None:
+    plan = azure_plan(system_single_zone=flag, system_zone_candidates=candidates)
+    assert system_pool(plan).get("zones") == expected
+    assert plan.failed_preconditions(AKS) == []
+    (edge,) = plan.resources("azurerm_kubernetes_cluster_node_pool").values()
+    assert edge.get("zones") is None
+
+
+def resume(saved: list[str], candidates: list[str] | None) -> Module:
+    """Carry Terraform's ignored input from an earlier apply into a new plan."""
+    applied = azure_plan(system_zone_candidates=saved)
+    later = azure_plan(system_zone_candidates=candidates)
+    data = applied.resources("terraform_data")
+    assert SAVED_ZONE in data, "The first apply must save the system zone in state"
+    assert later.changes_since(applied, SAVED_ZONE) == {}
+    later.scope["terraform_data"] = {"system_zone": data[SAVED_ZONE]}
+    return later
+
+
+def test_resumed_apply_keeps_zone_two_when_zone_one_becomes_available() -> None:
+    plan = resume(["2", "3"], ["1", "2"])
+    assert plan.failed_preconditions(AKS) == []
+    assert system_pool(plan).get("zones") == ["2"]
+
+
+@pytest.mark.parametrize(
+    ("saved", "current"),
+    [(["2", "3"], ["1", "3"]), (["2"], ["1"]), (["2"], []), ([], ["2"])],
+    ids=["lost-offering", "live-drift", "now-regional", "now-zonal"],
+)
+def test_aks_refuses_a_saved_choice_outside_the_current_candidates(
+    saved: list[str], current: list[str]
+) -> None:
+    assert resume(saved, current).failed_preconditions(AKS)
+
+
+def test_legacy_null_skips_the_saved_zone_check() -> None:
+    assert resume(["2"], None).failed_preconditions(AKS) == []
+
+
+@pytest.mark.parametrize("zonal", [True, False], ids=["zone-one", "regional"])
+def test_upgrading_a_legacy_pool_adds_state_without_moving_its_nodes(
+    zonal: bool,
+) -> None:
+    before = azure_plan(system_single_zone=zonal)
+    after = azure_plan(
+        system_single_zone=zonal, system_zone_candidates=["1"] if zonal else []
+    )
+    assert SAVED_ZONE in after.resources("terraform_data")
+    assert after.failed_preconditions(AKS) == []
+    assert after.changes_since(before, AKS) == {}
+    for field in ("name", "vm_size", "zones", "vnet_subnet_id"):
+        assert system_pool(after).get(field) == system_pool(before).get(field)

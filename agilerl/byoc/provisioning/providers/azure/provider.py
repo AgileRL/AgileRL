@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from agilerl.byoc.provisioning.providers.azure.state import (
     StateStorage,
     data_bucket_exists,
 )
+from agilerl.byoc.provisioning.providers.azure.zones import system_zone_candidates
 from agilerl.byoc.provisioning.providers.base import (
     AdoptResources,
     DestroyDeferred,
@@ -99,6 +101,11 @@ def _verify_local_resources(spec: ClusterSpec, managed: list[dict[str, Any]]) ->
     for resource in managed:
         if "module" in resource or not isinstance(resource.get("instances"), list):
             raise click.ClickException(invalid)
+        if (
+            resource.get("type") == "terraform_data"
+            and resource.get("name") == "system_zone"
+        ):
+            continue
         for instance in resource["instances"]:
             attributes = (
                 instance.get("attributes") if isinstance(instance, dict) else None
@@ -124,7 +131,7 @@ class AzureProvider(ManagedHost):
     display_name = "Azure"
     terraform_module = "azure"
     edge_module_version = "1.0.0"
-    minimum_module_version = "1.2.0"
+    minimum_module_version = "1.3.0"
     expected_deletions: frozenset[str] = frozenset()
     cluster_address = "azurerm_kubernetes_cluster.arena"
     provisioned_addresses = (cluster_address,)
@@ -157,7 +164,13 @@ class AzureProvider(ManagedHost):
         """Prepare a local workspace and, when requested, the state container."""
         self.validate(spec)
         _check_local_state(spec, absolute_path(state_dir), remote=require_state_bucket)
-        work = runner.prepare(spec, self.terraform_module, state_dir)
+        inputs = spec
+        if prompt_create or (require_state_bucket and create_state_bucket):
+            azure = replace(
+                spec.azure_cloud(), system_zone_candidates=system_zone_candidates(spec)
+            )
+            inputs = replace(spec, azure=azure)
+        work = runner.prepare(inputs, self.terraform_module, state_dir)
         if require_state_bucket:
             StateStorage(spec).ensure_terraform_state(create_state_bucket)
         return spec, work

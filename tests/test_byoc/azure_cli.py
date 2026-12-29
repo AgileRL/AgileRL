@@ -53,6 +53,8 @@ COMMAND_OPTIONS = {
     "role definition update": "role-definition",
     "role assignment list": "scope assignee-object-id fill-principal-name role",
     "role assignment create": "scope assignee-object-id assignee-principal-type role",
+    "aks show": "resource-group name",
+    "aks list": "",
     "aks get-credentials": "resource-group name format file",
     "group exists": "name",
     "group show": "name",
@@ -82,13 +84,17 @@ def check_options(operation: str, args: list[str]) -> None:
     """Reject extra arguments, including options ignored with a complete ARM ID."""
     assert operation in COMMAND_OPTIONS, operation
     required = {"--" + flag for flag in COMMAND_OPTIONS[operation].split()}
-    required.add("--output")
+    if operation == "vm list-skus" and "--size" in args:
+        required.add("--size")
+    if operation == "aks list" and "--resource-group" in args:
+        required.add("--resource-group")
+    required.add("-o" if "-o" in args else "--output")
     if "--ids" in required:
         assert (option(args, "--ids") or "").startswith(SCOPE + "/")
     elif operation != "account show" or "--subscription" in args:
         required.add("--subscription")
         assert option(args, "--subscription") == SUB
-    assert option(args, "--output") == "json"
+    assert (option(args, "--output") or option(args, "-o")) == "json"
     if operation == "network vnet subnet update":
         assert option(args, "--nat-gateway") == "null"
     i = len(operation.split())
@@ -133,6 +139,7 @@ class Subscription:
         self.writes: list[tuple[str, Any]] = []
         self.fault: tuple[str, str] | None = None
         self.fault_region: str | None = None
+        self.aks_error = "(ResourceNotFound) The managed cluster was not found."
         self.killed = False
 
     def answer(
@@ -169,6 +176,8 @@ class Subscription:
             if failure == "empty":
                 return 0, "{}", ""
         reply = self.dispatch(operation, args, stdin)
+        if operation == "aks show" and reply is None:
+            return 1, "", self.aks_error
         if self.fault == (operation, "lost"):
             raise subprocess.TimeoutExpired(argv, timeout, stderr=PRIVATE)
         if self.fault == (operation, "whitespace"):

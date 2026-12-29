@@ -1,7 +1,7 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
-"""AZ13. Azure state, installation and destruction through the provider."""
+"""Azure host placement, state, installation and destruction through the provider."""
 
 from __future__ import annotations
 
@@ -14,6 +14,11 @@ from pathlib import Path
 import click
 import pytest
 
+from agilerl.byoc.provisioning.module_catalog import (
+    ModulePin,
+    read_module_pin,
+    write_module_pin,
+)
 from agilerl.byoc.provisioning.providers.azure.provider import AZURE
 from agilerl.byoc.provisioning.providers.base import (
     AdoptResources,
@@ -25,6 +30,7 @@ from agilerl.byoc.provisioning.providers.base import (
     HandOver,
     InstallCni,
 )
+from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import TerraformRunner
 
@@ -56,7 +62,8 @@ from .azure_world import (
     job,
     outputs,
 )
-from .nebius_world import World
+from .nebius_world import CLUSTER_ID, World
+from .test_module_catalog import catalogue
 from .test_provisioned_cluster_spec import AZURE_SPEC
 
 
@@ -77,7 +84,7 @@ def test_aks_is_the_only_required_resource_and_owns_its_networking(
     assert AZURE.provisioned_addresses == (CLUSTER,)
     assert AZURE.cluster_address == CLUSTER
     assert AZURE.edge_module_version == "1.0.0"
-    assert AZURE.minimum_module_version == "1.2.0"
+    assert AZURE.minimum_module_version == "1.3.0"
     assert AZURE.expected_deletions == frozenset()
     args = (spec(), tmp_path, TerraformRunner())
     assert AZURE.created_projects(CreatedProjectsQuery(spec())) == (False, False)
@@ -772,3 +779,163 @@ def test_mixed_case_arm_inventory_preserves_ownership(
     az.data = False
     AZURE.finish_destroy(spec(), False, False, True, tmp_path)
     assert STATE not in az.groups
+
+
+OLD_AZURE_PIN = ModulePin(
+    "arena-cluster-azure", "1.1.2", "sha256:old", "azure.v1", ("main.tf",)
+)
+
+
+def checked_upgrade(directory: Path) -> None:
+    state = directory / "terraform"
+    state.mkdir()
+    (state / "main.tf").write_text("# Pinned Azure module")
+    write_module_pin(state, OLD_AZURE_PIN)
+    ClusterProvisioner().provision(spec(), state, directory, stop_on_delete=True)
+
+
+@pytest.mark.parametrize(
+    "upgrade", [False, True], ids=["fresh-create", "checked-upgrade"]
+)
+@pytest.mark.parametrize("zones", [["1"], ["2"], []], ids=["one", "two", "regional"])
+def test_existing_system_pool_decides_placement_without_sku_access(
+    subscription: AzureWorld, tmp_path: Path, zones: list[str], upgrade: bool
+) -> None:
+    az = subscription
+    assert az.aks
+    az.aks["agentPoolProfiles"][1]["availabilityZones"] = zones or None
+    az.fault = ("vm list-skus", "denied")
+    az.changes = [
+        {"address": "terraform_data.system_zone", "change": {"actions": ["create"]}},
+        {"address": CLUSTER, "change": {"actions": ["no-op"]}},
+    ]
+    if upgrade:
+        checked_upgrade(tmp_path)
+    else:
+        ClusterProvisioner().provision(
+            spec(), tmp_path / "terraform", tmp_path, create_state_bucket=True
+        )
+    assert az.inputs.get("system_zone_candidates") == zones
+    assert ("vm list-skus", SUB) not in az.calls
+    commands = [args[0] for args in az.tf]
+    if upgrade:
+        assert commands.index("show") < commands.index("apply")
+    assert "apply" in commands
+
+
+def test_omitted_availability_zones_keep_an_owned_system_pool_regional(
+    subscription: AzureWorld, tmp_path: Path
+) -> None:
+    assert subscription.aks
+    del subscription.aks["agentPoolProfiles"][1]["availabilityZones"]
+    checked_upgrade(tmp_path)
+    assert subscription.inputs["system_zone_candidates"] == []
+    assert ("vm list-skus", SUB) not in subscription.calls
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "owner",
+        "id",
+        "region",
+        "two-pools",
+        "no-system",
+        "multi-zone",
+        "malformed-zones",
+    ],
+)
+def test_uncertain_live_placement_stops_a_checked_upgrade(
+    subscription: AzureWorld, tmp_path: Path, problem: str
+) -> None:
+    az = subscription
+    assert az.aks
+    pools = az.aks["agentPoolProfiles"]
+    if problem == "owner":
+        az.aks["tags"]["arena-cluster"] = "another"
+    elif problem == "id":
+        az.aks["id"] = AKS.replace(SUB, OTHER)
+    elif problem == "region":
+        az.aks["location"] = WEST
+    elif problem == "two-pools":
+        pools.append({**pools[1], "name": "extra"})
+    elif problem == "no-system":
+        pools.pop()
+    elif problem == "multi-zone":
+        pools[1]["availabilityZones"] = ["1", "2"]
+    else:
+        pools[1]["availabilityZones"] = "1"
+    with pytest.raises(click.ClickException, match=r"."):
+        checked_upgrade(tmp_path)
+    assert any(op in ("aks show", "aks list") for op, _ in az.calls)
+    assert ("vm list-skus", SUB) not in az.calls
+    assert not az.writes
+    assert not az.tf
+
+
+def test_checked_upgrade_stops_a_system_pool_rotation_even_on_an_aks_update(
+    subscription: AzureWorld, tmp_path: Path
+) -> None:
+    az = subscription
+    az.changes = [
+        {
+            "address": CLUSTER,
+            "type": "azurerm_kubernetes_cluster",
+            "change": {
+                "actions": ["update"],
+                "before": {"default_node_pool": [{"name": "system", "zones": ["1"]}]},
+                "after": {"default_node_pool": [{"name": "system", "zones": ["2"]}]},
+            },
+        }
+    ]
+    with pytest.raises(
+        click.ClickException, match=r"(?i)zone|system|azurerm_kubernetes_cluster"
+    ):
+        checked_upgrade(tmp_path)
+    assert "show" in [cmd[0] for cmd in az.tf]
+    assert "apply" not in [cmd[0] for cmd in az.tf]
+
+
+def test_create_refuses_a_signed_1_2_release_before_writes(
+    subscription: AzureWorld, world: World
+) -> None:
+    world.raw_spec = spec().to_dict()
+    subscription.tf_error = "plan"
+    result = world.create(
+        "--module-version", "1.2.0", *catalogue(world, "1.2.0", "azure")
+    )
+    assert not subscription.tf, result.output
+    assert not subscription.writes
+    assert result.exit_code == 1
+    assert "1.3.0" in result.output
+
+
+def test_destroy_keeps_an_old_pin_without_checking_offerings(
+    subscription: AzureWorld, world: World
+) -> None:
+    world.raw_spec = spec().to_dict()
+    state = world.root / "out" / "terraform"
+    write_module_pin(state, OLD_AZURE_PIN)
+    subscription.fault = ("vm list-skus", "denied")
+    result = world.arena(
+        "destroy", CLUSTER_ID, *catalogue(world, OLD_AZURE_PIN.version, "azure")
+    )
+    assert result.exit_code == 0, result.output
+    assert "destroy" in [cmd[0] for cmd in subscription.tf]
+    assert CLUSTER not in subscription.addresses
+    saved = read_module_pin(state)
+    assert saved is not None
+    assert saved.version == OLD_AZURE_PIN.version
+    assert ("vm list-skus", SUB) not in subscription.calls
+
+
+def test_recovery_and_outputs_do_not_need_host_offerings(
+    subscription: AzureWorld, tmp_path: Path
+) -> None:
+    subscription.fault = ("vm list-skus", "denied")
+    runner = ClusterProvisioner()
+    state = tmp_path / "terraform"
+    assert runner.cluster_exists(spec(), state)
+    assert runner.write_kubeconfig(spec(), state, tmp_path).read_text() == "converted"
+    assert ("vm list-skus", SUB) not in subscription.calls
+    assert not subscription.writes

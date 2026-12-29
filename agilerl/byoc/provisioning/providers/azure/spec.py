@@ -87,6 +87,9 @@ class AzureSpec(Record):
     )
     shared_filesystem: SharedFilesystemDefaults = AZURE_DEFAULTS.shared_filesystem
     system_single_zone: bool = False
+    system_zone_candidates: list[str] | None = field(
+        default=None, metadata={"internal": True}
+    )
     edge_source_ranges: list[str] | None = None
     kubernetes_version: str = checked(aks_version, default="1.35")
 
@@ -146,4 +149,6 @@ class AzureSpec(Record):
             values["edge_source_ranges"] = self.edge_source_ranges
         if self.system_single_zone:
             values["system_single_zone"] = True
+        if self.system_zone_candidates is not None:
+            values["system_zone_candidates"] = self.system_zone_candidates
         return values

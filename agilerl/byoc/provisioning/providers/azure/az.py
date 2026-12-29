@@ -18,8 +18,24 @@ from agilerl.byoc.provisioning.providers.azure.spec import AzureSpec, azure_id
 AzureRun = Callable[..., subprocess.CompletedProcess[str]]
 
 
+class ClusterNotFound(click.ClickException):
+    """The requested AKS cluster or its resource group is absent."""
+
+
 class GrantPending(click.ClickException):
     """Azure has not allowed the requested Blob operation."""
+
+
+def _cluster_not_found(stderr: str) -> bool:
+    """Ignore CLI warnings but require an unambiguous AKS error code."""
+    errors = [
+        line.removeprefix("ERROR:").strip()
+        for line in map(str.strip, stderr.splitlines())
+        if line.startswith(("ERROR:", "("))
+    ]
+    return len(errors) == 1 and errors[0].startswith(
+        ("(ResourceNotFound)", "(ResourceGroupNotFound)")
+    )
 
 
 def run_az(
@@ -47,6 +63,9 @@ def run_az(
         msg = f"az {operation} timed out."
     except (OSError, subprocess.CalledProcessError) as exc:
         msg = f"az {operation} failed. Check Azure CLI installation and permissions."
+        if operation == "aks show" and isinstance(exc, subprocess.CalledProcessError):
+            if _cluster_not_found(exc.stderr or ""):
+                raise ClusterNotFound(msg) from None
         if (
             operation.startswith("storage blob ")
             and isinstance(exc, subprocess.CalledProcessError)

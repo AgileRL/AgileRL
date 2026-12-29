@@ -168,6 +168,19 @@ def bundled_module_version(module_name: str) -> str:
         return load_manifest(Path(manifest)).version
 
 
+def _aks_zones(values: object) -> list[str]:
+    """Require known placement on both sides of an AKS update."""
+    match values:
+        case {"default_node_pool": [{"zones": None}]}:
+            return []
+        case {"default_node_pool": [{"zones": [str(zone)]}]}:
+            return [zone]
+        case {"default_node_pool": [{"zones": []}]}:
+            return []
+    msg = "Cannot verify the AKS system pool zones in the saved plan."
+    raise click.ClickException(msg)
+
+
 class TerraformRunner:
     """Run Terraform for one provider module."""
 
@@ -290,7 +303,7 @@ class TerraformRunner:
             raise TerraformApplyError(exc.message) from exc
 
     def planned_deletions(self, work_dir: Path) -> dict[str, str]:
-        """The resources the saved plan deletes or replaces, and Nebius node groups it updates.
+        """The resources the saved plan deletes or replaces, including node rotations.
 
         A replacement deletes the old object, whether it is created again
         before or after. Nebius applies a node group's update by replacing its
@@ -314,6 +327,12 @@ class TerraformRunner:
                 found[address] = "replaced" if "create" in actions else "deleted"
             elif "update" in actions and address.startswith(NEBIUS_NODE_GROUP):
                 found[address] = NODES_REPLACED
+            elif "update" in actions and address.startswith(
+                "azurerm_kubernetes_cluster."
+            ):
+                update = change["change"]
+                if _aks_zones(update.get("before")) != _aks_zones(update.get("after")):
+                    found[address] = NODES_REPLACED
         return found
 
     def apply_targets(self, work_dir: Path, targets: tuple[str, ...]) -> None:

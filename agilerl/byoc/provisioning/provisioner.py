@@ -124,6 +124,15 @@ class ClusterProvisioner:
         )
         self._init_state(spec, work_dir)
         self.runner.plan(work_dir)
+        self._check_aks_plan(spec, work_dir)
+
+    def _check_aks_plan(self, spec: ClusterSpec, work_dir: Path) -> None:
+        """Protect AKS nodes even when a fresh directory has no module pin."""
+        if spec.azure is not None:
+            address = get_provider(spec.provider).cluster_address
+            if address in self.runner.planned_deletions(work_dir):
+                msg = f"Refusing to replace the system nodes of {address}. Check the saved plan and pool zones."
+                raise click.ClickException(msg)
 
     def provision(
         self,
@@ -143,8 +152,8 @@ class ClusterProvisioner:
             module back.
         :param work_is_live: Asks Arena whether work is live on the cluster. It
             runs only when the provider has access to move.
-        :param apply_any_plan: The person named the module release, so don't
-            check the plan when the provider has access to move.
+        :param apply_any_plan: The person named the module release after
+            reviewing the plan, so skip automatic replacement checks.
         """
         # Resolve while getcwd() still works. Terraform can outlive the process directory.
         output_dir = absolute_path(output_dir)
@@ -174,6 +183,8 @@ class ClusterProvisioner:
             self.runner.plan(work_dir)
             if check_plans:
                 self._refuse_deletions(provider, work_dir, None)
+            elif not apply_any_plan:
+                self._check_aks_plan(spec, work_dir)
         self.runner.apply(work_dir)
         values = self.runner.terraform_outputs(work_dir)
         outputs = provider.cluster_outputs(

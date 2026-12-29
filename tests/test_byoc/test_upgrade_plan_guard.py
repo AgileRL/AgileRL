@@ -693,7 +693,7 @@ def test_azure_auto_upgrade_restores_the_old_pin_and_files_on_any_deletion(
     result = world.create()
     assert result.exit_code == 1, result.output
     assert address in result.output
-    assert "1.2.0" in result.output
+    assert "1.3.0" in result.output
     assert "apply" not in [cmd[0] for cmd in subscription.tf]
     assert read_module_pin(state) == previous
     assert (state / "main.tf").read_text() == "old release"

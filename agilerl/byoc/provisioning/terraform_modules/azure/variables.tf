@@ -164,3 +164,9 @@ variable "system_single_zone" {
   description = "Pin the system node pool to availability zone 1 so single-zone LRS Managed Disks (such as the trace database's) always reattach after a node replacement. False leaves zones unset so existing clusters are not rotated."
   default     = false
 }
+
+variable "system_zone_candidates" {
+  type        = list(string)
+  description = "Ordered zones for the AKS system pool. An empty list selects regional placement. Null uses system_single_zone."
+  default     = null
+}
