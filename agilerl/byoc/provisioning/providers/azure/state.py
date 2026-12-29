@@ -284,6 +284,7 @@ class StateStorage:
             if any(state_missing or blob.get("name") != self.key for blob in blobs):
                 msg = f"Unexpected blobs in state container {self.group}."
                 raise click.ClickException(msg)
+        click.echo(f"Deleting Terraform state resource group {self.group!r}.")
         run_az(
             "group delete",
             self.subscription,

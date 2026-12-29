@@ -21,6 +21,7 @@ import click
 from agilerl.byoc.provisioning.providers.base import (
     job_inventory_access,
     owns_job_machine,
+    run_with_region_progress,
 )
 from agilerl.byoc.provisioning.spec import ClusterSpec
 
@@ -370,10 +371,14 @@ def delete_job_routers(
     :param keep: The router Terraform holds, which its destroy deletes.
     """
     gcp = spec.gcp_cloud()
-    for router in _job_routers(spec, network, run):
+    routers = [
+        router
+        for router in _job_routers(spec, network, run)
+        if str(router["name"]) != keep
+    ]
+
+    def delete_router(router: dict[str, object]) -> None:
         name = str(router["name"])
-        if name == keep:
-            continue
         region = str(router["region"]).rsplit("/", 1)[-1]
         run_gcloud_ok(
             [
@@ -391,6 +396,13 @@ def delete_job_routers(
             run,
             allow_missing=True,
         )
+
+    run_with_region_progress(
+        "Deleting job Cloud Routers",
+        routers,
+        delete_router,
+        label=lambda router: str(router["region"]).rsplit("/", 1)[-1],
+    )
 
 
 def write_kubeconfig(

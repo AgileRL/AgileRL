@@ -21,6 +21,7 @@ from agilerl.byoc.provisioning.providers.base import (
     BeforeDestroy,
     job_inventory_access,
     refuse_destroy_while_job_vms,
+    run_with_region_progress,
 )
 from agilerl.byoc.provisioning.spec import ClusterSpec
 
@@ -212,7 +213,9 @@ def delete_job_egress(query: BeforeDestroy) -> None:
     if not regions:
         return
     state = query.runner.state_attributes(query.work_dir)
-    for region, pair in regions.items():
+
+    def delete_region(item: tuple[str, dict[str, str]]) -> None:
+        region, pair = item
         subnet = (
             f"{group_id(spec, spec.name)}/providers/Microsoft.Network/"
             f"virtualNetworks/arena-{spec.name[-8:]}-{region}/subnets/jobs"
@@ -222,6 +225,13 @@ def delete_job_egress(query: BeforeDestroy) -> None:
             msg = f"Cannot verify the Terraform job subnet in {region}."
             raise click.ClickException(msg)
         RegionalEgress(spec, region, subnet, pair.get(NAT), pair.get(IP)).delete()
+
+    run_with_region_progress(
+        "Cleaning up job network resources",
+        list(regions.items()),
+        delete_region,
+        label=lambda item: item[0],
+    )
     if job_egress(spec):
         msg = "Job egress remains in the subscription. Recheck before destroying the cluster."
         raise click.ClickException(msg)

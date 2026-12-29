@@ -9,8 +9,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from importlib.resources import as_file, files
 from pathlib import Path
@@ -34,6 +37,45 @@ NODES_REPLACED = "updated; nodes may be replaced one at a time"
 MODULES_PACKAGE = "agilerl.byoc.provisioning.terraform_modules"
 # The `module.NAME.` or `module.NAME[KEY].` steps before a child module's resource.
 CHILD_MODULE_PREFIX = re.compile(r"^(module\.[^.\[]+(\[[^\]]*\])?\.)+")
+
+
+@contextmanager
+def _defer_sigint() -> Generator[None, None, None]:
+    """Wait for a state-changing Terraform call to exit on Ctrl-C before raising.
+
+    A Python signal handler is not inherited by the child process, so Terraform
+    receives the terminal's own SIGINT directly (first stops it cleanly, second
+    stops it at once) while ``subprocess.run`` keeps waiting. If SIGINT is sent
+    only to this process, this waits until Terraform finishes, then raises
+    ``KeyboardInterrupt``.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    interrupted = False
+
+    def handle(_signum: int, _frame: object) -> None:
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            with suppress(OSError):
+                click.echo(
+                    "Interrupt received; waiting for Terraform to stop safely. "
+                    "Press Ctrl-C again to stop it at once.",
+                    err=True,
+                )
+
+    previous = signal.signal(signal.SIGINT, handle)
+    try:
+        yield
+    except click.ClickException:
+        if interrupted:
+            raise KeyboardInterrupt from None
+        raise
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        raise KeyboardInterrupt
 
 
 def configured_backend_type(work_dir: Path) -> str | None:
@@ -286,7 +328,9 @@ class TerraformRunner:
         if missing:
             click.echo("Adopting existing resources into Terraform state.")
         for address, resource_id in missing.items():
-            self._run(work_dir, "import", "-input=false", address, resource_id)
+            self._run_state_change(
+                work_dir, "import", "-input=false", address, resource_id
+            )
 
     def plan(self, work_dir: Path) -> None:
         """Create a Terraform plan without changing infrastructure."""
@@ -298,7 +342,7 @@ class TerraformRunner:
         :raises TerraformApplyError: When the apply fails.
         """
         try:
-            self._run(work_dir, "apply", "-input=false", PLAN_FILE)
+            self._run_state_change(work_dir, "apply", "-input=false", PLAN_FILE)
         except click.ClickException as exc:
             raise TerraformApplyError(exc.message) from exc
 
@@ -337,7 +381,7 @@ class TerraformRunner:
 
     def apply_targets(self, work_dir: Path, targets: tuple[str, ...]) -> None:
         """Create the given Terraform target resources."""
-        self._run(
+        self._run_state_change(
             work_dir,
             "apply",
             "-input=false",
@@ -377,12 +421,16 @@ class TerraformRunner:
                 and not terraform_address_matches(address, exclude)
             ]
         else:
-            self._run(work_dir, *args)
+            self._run_state_change(work_dir, *args)
             return
         if not targets:
             return
+        click.echo(
+            "Deleting in stages. Terraform will warn that resource targeting is in "
+            "effect; that is expected and needs no action."
+        )
         args.extend(f"-target={address}" for address in targets)
-        self._run(work_dir, *args)
+        self._run_state_change(work_dir, *args)
 
     def state_list(self, work_dir: Path) -> tuple[str, ...]:
         """Return resource addresses recorded in the Terraform state.
@@ -400,7 +448,7 @@ class TerraformRunner:
 
     def state_rm(self, work_dir: Path, address: str) -> None:
         """Make Terraform forget *address*, leaving whatever it was in the cloud alone."""
-        self._run(work_dir, "state", "rm", address)
+        self._run_state_change(work_dir, "state", "rm", address)
 
     def state_attributes(self, work_dir: Path) -> dict[str, dict[str, Any]]:
         """Return the attributes of each root-module resource in Terraform state, by address.
@@ -439,6 +487,12 @@ class TerraformRunner:
             msg = "Terraform returned invalid JSON outputs."
             raise click.ClickException(msg) from exc
         return {name: item["value"] for name, item in raw.items()}
+
+    def _run_state_change(
+        self, work_dir: Path, *args: str
+    ) -> subprocess.CompletedProcess[str]:
+        with _defer_sigint():
+            return self._run(work_dir, *args)
 
     def _run(
         self,

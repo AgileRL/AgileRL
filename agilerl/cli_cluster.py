@@ -1067,6 +1067,37 @@ def cluster_reservations(
     )
 
 
+def destroy_retry_command(
+    cluster_id: str,
+    delete_storage: bool,
+    output_dir: Path | None,
+    yes: bool,
+) -> str:
+    """Format the ``arena clusters destroy`` command to rerun after an interrupt."""
+    parts = ["arena", "clusters", "destroy", cluster_id]
+    if delete_storage:
+        parts.append("--delete-storage")
+    if output_dir is not None:
+        parts.extend(["--output-dir", str(output_dir)])
+    if yes:
+        parts.append("--yes")
+    return shlex.join(parts)
+
+
+def destroy_interrupted_message(command: str) -> str:
+    """Explain how to finish a cluster deletion after Ctrl-C."""
+    return (
+        "The deletion stopped before it finished, and your cloud may still be "
+        "deleting resources.\n"
+        "If Terraform said above that it could not save its state, fix that first. "
+        "Then run it again to finish:\n"
+        f"  {command}\n"
+        "Add any other options you used.\n"
+        "If that reports a locked state, check that nobody else is changing this "
+        "cluster before you unlock it."
+    )
+
+
 @clusters_group.command("destroy")
 @cluster_argument
 @click.option(
@@ -1108,7 +1139,12 @@ def cluster_destroy(
     modules = ModuleSource(
         module_version, module_catalog_url, module_catalog_public_key
     )
-    with arena(settings) as client:
-        run_cluster_destroy(
-            client, cluster_id, output_dir, delete_storage, modules, ask
-        )
+    retry = destroy_retry_command(cluster_id, delete_storage, output_dir, yes)
+    try:
+        with arena(settings) as client:
+            run_cluster_destroy(
+                client, cluster_id, output_dir, delete_storage, modules, ask
+            )
+    except KeyboardInterrupt as exc:
+        click.echo(destroy_interrupted_message(retry), err=True)
+        raise click.exceptions.Exit(1) from exc

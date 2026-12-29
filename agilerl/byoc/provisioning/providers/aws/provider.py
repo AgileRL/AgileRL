@@ -98,9 +98,9 @@ from agilerl.byoc.provisioning.providers.base import (
     HandOver,
     InstallCni,
     job_inventory_access,
-    query_concurrently,
     refuse_destroy_while_job_vms,
     refuse_paid_leftovers,
+    run_with_region_progress,
 )
 from agilerl.byoc.provisioning.providers.volumes import (
     release_deadline,
@@ -537,14 +537,20 @@ class AwsProvider:
         """Refuse to leave paid job resources behind without Terraform state."""
         if spec.values.customer_job_vms:
             prefixes = (spec.name_prefix(), legacy_name_prefix(spec.name))
+            job_regions = _aws_values(spec).regions
             with job_inventory_access(
                 "ec2:DescribeNatGateways and ec2:DescribeAddresses"
             ):
-                regions = [
-                    region
-                    for region in _aws_values(spec).regions
-                    if has_job_egress(prefixes, region)
-                ]
+                found = run_with_region_progress(
+                    "Checking for remaining job network resources",
+                    job_regions,
+                    lambda region: has_job_egress(prefixes, region),
+                )
+            regions = [
+                region
+                for region, has_egress in zip(job_regions, found, strict=True)
+                if has_egress
+            ]
             refuse_paid_leftovers("Job NAT gateways or Elastic IPs", regions)
 
     def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
@@ -552,12 +558,17 @@ class AwsProvider:
         if not spec.values.customer_job_vms:
             return
         prefixes = (spec.name_prefix(), legacy_name_prefix(spec.name))
-        for region in _aws_values(spec).regions:
+
+        def check_region(region: str) -> None:
             with job_inventory_access(
                 "ec2:DescribeInstances and ec2:DescribeCapacityReservations"
             ):
                 machines = job_machines(prefixes, region)
             refuse_destroy_while_job_vms(machines, region)
+
+        run_with_region_progress(
+            "Checking for active job VMs", _aws_values(spec).regions, check_region
+        )
 
     def before_destroy(self, query: BeforeDestroy) -> None:
         """Refuse while job VMs remain, then delete what would block or outlive destroy.
@@ -575,8 +586,11 @@ class AwsProvider:
         if job_vms:
             self.refuse_while_job_vms(spec)
             prefixes = (spec.name_prefix(), legacy_name_prefix(spec.name))
-            query_concurrently(
-                lambda region: delete_job_leftovers(prefixes, region), values.regions
+            run_with_region_progress(
+                "Cleaning up job network resources",
+                values.regions,
+                lambda region: delete_job_leftovers(prefixes, region),
+                concurrent=True,
             )
         if AWS_EKS_CLUSTER_RESOURCE not in runner.state_list(work_dir):
             return

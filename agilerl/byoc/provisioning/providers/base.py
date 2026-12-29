@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -101,6 +102,45 @@ def query_concurrently(
     """
     with ThreadPoolExecutor(max_workers=QUOTA_QUERY_WORKERS) as pool:
         return list(pool.map(query, items))
+
+
+def run_with_region_progress(
+    action: str,
+    items: list[Item],
+    work: Callable[[Item], Answer],
+    label: Callable[[Item], str] = str,
+    unit: str = "region",
+    units: str = "regions",
+    concurrent: bool = False,
+) -> list[Answer]:
+    """Run *work* over *items*, printing plain progress lines for logs and terminals.
+
+    When *concurrent* is true, runs up to :data:`QUOTA_QUERY_WORKERS` items at
+    once, prints each item as it finishes, and returns results in *items* order.
+    """
+    total = len(items)
+    if total == 0:
+        return []
+    scope = f"in 1 {unit}" if total == 1 else f"across {total} {units}"
+    click.echo(f"{action} {scope}.")
+    if not concurrent:
+        results: list[Answer] = []
+        for index, item in enumerate(items, start=1):
+            click.echo(f"  [{index}/{total}] {label(item)}")
+            results.append(work(item))
+        return results
+    lock = threading.Lock()
+    done = 0
+
+    def tracked(item: Item) -> Answer:
+        nonlocal done
+        result = work(item)
+        with lock:
+            done += 1
+            click.echo(f"  [{done}/{total}] {label(item)}")
+        return result
+
+    return query_concurrently(tracked, items)
 
 
 @dataclass(frozen=True)

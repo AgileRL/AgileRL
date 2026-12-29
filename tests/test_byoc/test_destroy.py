@@ -11,8 +11,13 @@ using state or Kubernetes.
 
 from __future__ import annotations
 
+import copy
 import json
+import os
+import signal
 import subprocess
+import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1731,3 +1736,423 @@ def test_missing_state_refuses_nebius_job_disks(
     )
     with pytest.raises(click.ClickException, match="project-job"):
         ClusterProvisioner().destroy(NEBIUS, tmp_path, before_teardown=lambda: None)
+
+
+def test_aws_destroy_prints_region_count_and_each_region_while_checking_job_vms(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw = copy.deepcopy(AWS_SPEC)
+    raw["aws"]["regions"] = ["eu-west-2", "us-east-1", "ap-south-1"]
+    spec = ClusterSpec.from_dict(raw)
+    monkeypatch.setattr(aws_provider, "job_machines", lambda *_: [])
+
+    get_provider("aws").refuse_while_job_vms(spec)
+
+    out = capsys.readouterr().out
+    assert "\r" not in out
+    assert "3 regions" in out
+    assert "[1/3] eu-west-2" in out
+    assert "[2/3] us-east-1" in out
+    assert "[3/3] ap-south-1" in out
+
+
+def test_aws_destroy_prints_region_progress_while_cleaning_job_leftovers_and_missing_state(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    raw = copy.deepcopy(AWS_SPEC)
+    raw["aws"]["regions"] = ["eu-west-2", "us-east-1"]
+    spec = ClusterSpec.from_dict(raw)
+    monkeypatch.setattr(aws_provider, "job_machines", lambda *_: [])
+    monkeypatch.setattr(aws_provider, "delete_job_leftovers", lambda *_: None)
+    monkeypatch.setattr(aws_provider, "has_job_egress", lambda *_: False)
+
+    class EmptyRunner:
+        def state_list(self, _work_dir: Path) -> tuple[str, ...]:
+            return ()
+
+    get_provider("aws").before_destroy(
+        BeforeDestroy(spec, tmp_path, cast("TerraformRunner", EmptyRunner()))
+    )
+    before_out = capsys.readouterr().out
+    assert "\r" not in before_out
+    assert "2 regions" in before_out
+    assert "eu-west-2" in before_out
+    assert "us-east-1" in before_out
+
+    get_provider("aws").check_missing_state(spec)
+    missing_out = capsys.readouterr().out
+    assert "\r" not in missing_out
+    assert "2 regions" in missing_out
+    assert "[1/2] eu-west-2" in missing_out
+    assert "[2/2] us-east-1" in missing_out
+
+
+def test_gcp_destroy_prints_region_progress_while_deleting_job_routers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    routers = [
+        {"name": "home-router", "region": "regions/us-central1"},
+        {"name": "job-r1", "region": "regions/europe-west1"},
+        {"name": "job-r2", "region": "regions/asia-east1"},
+    ]
+
+    def google(args: list[str], run: object) -> subprocess.CompletedProcess[str]:
+        if args[:3] == ["compute", "routers", "list"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(routers), "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(gcp_gcloud, "run_gcloud", google)
+
+    gcp_gcloud.delete_job_routers(GCP, "arena-vpc", keep="home-router")
+
+    out = capsys.readouterr().out
+    assert "\r" not in out
+    assert "2 regions" in out
+    assert "[1/2] europe-west1" in out
+    assert "[2/2] asia-east1" in out
+
+
+def test_nebius_destroy_prints_region_project_progress_while_checking_job_vms(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    projects = [
+        {
+            "metadata": {"id": "project-r1", "name": "byoc-c3d4-eu-north1"},
+            "spec": {"region": "eu-north1"},
+        },
+        {
+            "metadata": {"id": "project-r2", "name": "byoc-c3d4-eu-west1"},
+            "spec": {"region": "eu-west1"},
+        },
+    ]
+
+    def nebius(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        items = projects if args[:4] == ["iam", "v2", "project", "list"] else []
+        return subprocess.CompletedProcess(args, 0, json.dumps({"items": items}), "")
+
+    monkeypatch.setattr(nebius_terraform, "_run_nebius", nebius)
+
+    get_provider("nebius").refuse_while_job_vms(NEBIUS)
+
+    out = capsys.readouterr().out
+    assert "\r" not in out
+    assert "2 region projects" in out
+    assert "[1/2] project-r1" in out
+    assert "[2/2] project-r2" in out
+
+
+def test_azure_destroy_prints_region_progress_while_cleaning_job_egress(
+    subscription: AzureWorld,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    subscription.pair()
+
+    get_provider("azure").before_destroy(
+        BeforeDestroy(azure_spec("westus2"), tmp_path, TerraformRunner())
+    )
+
+    out = capsys.readouterr().out
+    assert "\r" not in out
+    assert "1 region" in out
+    assert "[1/1] westus2" in out
+
+
+@pytest.mark.parametrize("mode", ["exclude", "only", "all"])
+def test_staged_terraform_destroy_explains_targeting_warning_before_running(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    seen_before_destroy: list[str] = []
+
+    def terraform(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:3] == ["state", "list"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="aws_eks_cluster.arena\naws_iam_role.node\n", stderr=""
+            )
+        seen_before_destroy.append(capsys.readouterr().out)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    runner = TerraformRunner(run=terraform)
+    if mode == "exclude":
+        runner.destroy(tmp_path, exclude=("aws_iam_role.node",))
+    elif mode == "only":
+        runner.destroy(tmp_path, only=("aws_iam_role.node",))
+    else:
+        runner.destroy(tmp_path)
+
+    assert len(seen_before_destroy) == 1
+    if mode == "all":
+        assert "Deleting in stages." not in seen_before_destroy[0]
+    else:
+        assert "Deleting in stages." in seen_before_destroy[0]
+        assert "resource targeting is in effect" in seen_before_destroy[0].lower()
+
+
+def test_injected_terraform_executor_receives_every_state_changing_call(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "main.tf").write_text(
+        'resource "aws_eks_cluster" "arena" {}\n', encoding="utf-8"
+    )
+    calls: list[list[str]] = []
+
+    def fake(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv[1:])
+        if argv[1:3] == ["state", "list"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="aws_iam_role.node\n", stderr=""
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    runner = TerraformRunner(terraform="/nonexistent/terraform", run=fake)
+    runner.apply(tmp_path)
+    runner.apply_targets(tmp_path, ("aws_eks_cluster.arena",))
+    runner.destroy(tmp_path)
+    runner.destroy(tmp_path, only=("aws_iam_role.node",))
+    runner.adopt_resources(tmp_path, {"aws_eks_cluster.arena": "arena"})
+    runner.state_rm(tmp_path, "aws_iam_role.node")
+
+    verbs = [call[0] for call in calls if call[:2] != ["state", "list"]]
+    assert verbs == ["apply", "apply", "destroy", "destroy", "import", "state"]
+
+
+def write_fake_terraform(tmp_path: Path, body: str) -> Path:
+    """Write an executable fake ``terraform`` script in *tmp_path*."""
+    script = tmp_path / "terraform"
+    script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    script.chmod(0o700)
+    return script
+
+
+def run_sigint_driver(fake_tf: Path, work_dir: Path, operation: str) -> str:
+    """Python snippet invoking a state-changing Terraform call and reporting interrupt + handler state."""
+    invoke = (
+        f"runner.apply(Path({str(work_dir)!r}))"
+        if operation == "apply"
+        else f"runner.destroy(Path({str(work_dir)!r}), only=('aws_iam_role.node',))"
+    )
+    return (
+        "import signal\n"
+        "from pathlib import Path\n"
+        "from agilerl.byoc.provisioning.terraform import TerraformRunner\n"
+        "def sentinel(_s, _f):\n"
+        "    raise KeyboardInterrupt\n"
+        "signal.signal(signal.SIGINT, sentinel)\n"
+        f"runner = TerraformRunner(terraform={str(fake_tf)!r})\n"
+        "try:\n"
+        f"    {invoke}\n"
+        "    print('RESULT:OK', flush=True)\n"
+        "except KeyboardInterrupt:\n"
+        "    print('RESULT:KeyboardInterrupt', flush=True)\n"
+        "except Exception as exc:\n"
+        "    print(f'RESULT:{type(exc).__name__}', flush=True)\n"
+        "print(f'HANDLER_RESTORED:{signal.getsignal(signal.SIGINT) is sentinel}', flush=True)\n"
+    )
+
+
+@pytest.mark.parametrize("operation", ["apply", "destroy"])
+def test_state_changing_terraform_waits_for_clean_exit_on_single_sigint(
+    tmp_path: Path, operation: str
+) -> None:
+    marker = tmp_path / "clean-exit"
+    fake_tf = write_fake_terraform(
+        tmp_path,
+        f"""
+import signal, sys, time
+from pathlib import Path
+
+if sys.argv[1:3] == ["state", "list"]:
+    print("aws_iam_role.node")
+    sys.exit(0)
+
+def handle(_signum, _frame):
+    print("tf-trapped-sigint", flush=True)
+    time.sleep(0.3)
+    Path({str(marker)!r}).write_text("clean\\n", encoding="utf-8")
+    print("tf-clean-exit", flush=True)
+    sys.exit(0)
+
+signal.signal(signal.SIGINT, handle)
+print("tf-ready", flush=True)
+# Python runs a handler between calls, so one long sleep could miss a signal.
+for _ in range(200):
+    time.sleep(0.05)
+""",
+    )
+    driver = run_sigint_driver(fake_tf, tmp_path, operation)
+    with subprocess.Popen(
+        [sys.executable, "-c", driver],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        assert proc.stdout is not None
+        out_lines: list[str] = []
+        for line in proc.stdout:
+            out_lines.append(line)
+            if "tf-ready" in line:
+                os.killpg(proc.pid, signal.SIGINT)
+                break
+        rest_out, err = proc.communicate(timeout=30)
+        out = "".join(out_lines) + rest_out
+
+    assert proc.returncode == 0, err
+    assert marker.read_text(encoding="utf-8") == "clean\n"
+    assert "tf-trapped-sigint" in out
+    assert "tf-clean-exit" in out
+    assert "RESULT:KeyboardInterrupt" in out
+    assert "HANDLER_RESTORED:True" in out
+    assert err.count("waiting for Terraform to stop") == 1
+
+
+def test_state_changing_terraform_passes_two_rapid_sigints_to_child(
+    tmp_path: Path,
+) -> None:
+    fake_tf = write_fake_terraform(
+        tmp_path,
+        """
+import signal, sys, time
+
+if sys.argv[1:3] == ["state", "list"]:
+    print("aws_iam_role.node")
+    sys.exit(0)
+
+hits = 0
+
+def handle(_signum, _frame):
+    global hits
+    hits += 1
+    print(f"tf-sigint-{hits}", flush=True)
+    if hits >= 2:
+        sys.exit(1)
+
+signal.signal(signal.SIGINT, handle)
+print("tf-ready", flush=True)
+# Python runs a handler between calls, so one long sleep could miss a signal.
+for _ in range(200):
+    time.sleep(0.05)
+""",
+    )
+    driver = run_sigint_driver(fake_tf, tmp_path, "destroy")
+    with subprocess.Popen(
+        [sys.executable, "-c", driver],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        assert proc.stdout is not None
+        out_lines: list[str] = []
+        for line in proc.stdout:
+            out_lines.append(line)
+            if "tf-ready" in line:
+                os.killpg(proc.pid, signal.SIGINT)
+                time.sleep(0.06)
+                os.killpg(proc.pid, signal.SIGINT)
+                break
+        rest_out, err = proc.communicate(timeout=30)
+        out = "".join(out_lines) + rest_out
+
+    assert proc.returncode == 0, err
+    assert "tf-sigint-1" in out
+    assert "tf-sigint-2" in out
+    assert "RESULT:KeyboardInterrupt" in out
+    assert "HANDLER_RESTORED:True" in out
+    assert err.count("waiting for Terraform to stop") == 1
+
+
+def test_state_changing_terraform_waits_when_sigint_sent_only_to_parent(
+    tmp_path: Path,
+) -> None:
+    marker = tmp_path / "finished"
+    fake_tf = write_fake_terraform(
+        tmp_path,
+        f"""
+import signal, sys, time
+from pathlib import Path
+
+if sys.argv[1:3] == ["state", "list"]:
+    print("aws_iam_role.node")
+    sys.exit(0)
+
+signal.signal(signal.SIGINT, lambda _s, _f: print("tf-got-sigint", flush=True))
+print("tf-ready", flush=True)
+time.sleep(0.25)
+Path({str(marker)!r}).write_text("finished\\n", encoding="utf-8")
+print("tf-finished", flush=True)
+""",
+    )
+    driver = run_sigint_driver(fake_tf, tmp_path, "destroy")
+    with subprocess.Popen(
+        [sys.executable, "-c", driver],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        assert proc.stdout is not None
+        out_lines: list[str] = []
+        for line in proc.stdout:
+            out_lines.append(line)
+            if "tf-ready" in line:
+                os.kill(proc.pid, signal.SIGINT)
+                break
+        rest_out, err = proc.communicate(timeout=30)
+        out = "".join(out_lines) + rest_out
+
+    assert proc.returncode == 0, err
+    assert marker.read_text(encoding="utf-8") == "finished\n"
+    assert "tf-got-sigint" not in out
+    assert "tf-finished" in out
+    assert "RESULT:KeyboardInterrupt" in out
+    assert "HANDLER_RESTORED:True" in out
+
+
+def test_state_changing_terraform_raises_keyboard_interrupt_when_failing_while_stopping(
+    tmp_path: Path,
+) -> None:
+    fake_tf = write_fake_terraform(
+        tmp_path,
+        """
+import signal, sys, time
+
+if sys.argv[1:3] == ["state", "list"]:
+    print("aws_iam_role.node")
+    sys.exit(0)
+
+def handle(_signum, _frame):
+    print("tf-save-error", file=sys.stderr, flush=True)
+    sys.exit(7)
+
+signal.signal(signal.SIGINT, handle)
+print("tf-ready", flush=True)
+# Python runs a handler between calls, so one long sleep could miss a signal.
+for _ in range(200):
+    time.sleep(0.05)
+""",
+    )
+    driver = run_sigint_driver(fake_tf, tmp_path, "destroy")
+    with subprocess.Popen(
+        [sys.executable, "-c", driver],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        assert proc.stdout is not None
+        out_lines: list[str] = []
+        for line in proc.stdout:
+            out_lines.append(line)
+            if "tf-ready" in line:
+                os.killpg(proc.pid, signal.SIGINT)
+                break
+        rest_out, err = proc.communicate(timeout=30)
+        out = "".join(out_lines) + rest_out
+
+    assert proc.returncode == 0, err
+    assert "tf-save-error" in err
+    assert "RESULT:KeyboardInterrupt" in out
+    assert "HANDLER_RESTORED:True" in out

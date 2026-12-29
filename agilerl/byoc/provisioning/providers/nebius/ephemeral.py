@@ -30,7 +30,10 @@ from agilerl.byoc.provisioning.kubectl import (
     kubectl,
     require_kubectl,
 )
-from agilerl.byoc.provisioning.providers.base import ProvisionerNotRunningError
+from agilerl.byoc.provisioning.providers.base import (
+    ProvisionerNotRunningError,
+    run_with_region_progress,
+)
 from agilerl.byoc.provisioning.providers.nebius.spec import (
     NEBIUS_PROFILE_NAME,
     provisioner_profile,
@@ -803,23 +806,40 @@ def _delete_provisioner_account(
 
 def job_instances(spec: ClusterSpec, run: NebiusRun = subprocess.run) -> list[str]:
     """Return the names of the VMs in this cluster's region projects."""
-    return [
-        _resource_name(instance)
-        for project_id in cluster_region_project_ids(spec, run)
-        for instance in _nebius_list_items(
-            ["compute", "instance", "list", "--parent-id", project_id], run=run
-        )
-    ]
+    project_ids = cluster_region_project_ids(spec, run)
+    per_project = run_with_region_progress(
+        "Checking for active job VMs",
+        project_ids,
+        lambda project_id: [
+            _resource_name(instance)
+            for instance in _nebius_list_items(
+                ["compute", "instance", "list", "--parent-id", project_id], run=run
+            )
+        ],
+        unit="region project",
+        units="region projects",
+    )
+    return [name for names in per_project for name in names]
 
 
 def job_disk_projects(spec: ClusterSpec, run: NebiusRun = subprocess.run) -> list[str]:
     """Find region projects still holding disks after the job VMs have gone."""
+    project_ids = cluster_region_project_ids(spec, run)
+    has_disks = run_with_region_progress(
+        "Checking for remaining job disks",
+        project_ids,
+        lambda project_id: bool(
+            _nebius_list_items(
+                ["compute", "disk", "list", "--parent-id", project_id], run=run
+            )
+        ),
+        unit="region project",
+        units="region projects",
+    )
     return [
         project_id
-        for project_id in cluster_region_project_ids(spec, run)
-        if _nebius_list_items(
-            ["compute", "disk", "list", "--parent-id", project_id], run=run
-        )
+        for project_id, found in zip(project_ids, has_disks, strict=True)
+        if found
     ]
 
 
@@ -889,11 +909,14 @@ def delete_ephemeral_regions(
             _revoke_project_permits(group_id, project_ids, run)
         else:
             _delete_group(group_id, run)
-    kept = [
-        note
-        for project_id in project_ids
-        if (note := delete_nebius_project(project_id, run=run)) is not None
-    ]
+    notes = run_with_region_progress(
+        "Deleting Nebius region projects",
+        project_ids,
+        lambda project_id: delete_nebius_project(project_id, run=run),
+        unit="region project",
+        units="region projects",
+    )
+    kept = [note for note in notes if note is not None]
     if len(project_ids) > len(kept):
         click.echo(f"Deleted {len(project_ids) - len(kept)} Nebius region projects.")
     return kept

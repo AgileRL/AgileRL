@@ -14,6 +14,7 @@ import json
 import os
 import re
 import runpy
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -4171,3 +4172,124 @@ def test_destroy_retry_names_the_required_gcp_inventory_permission(
     assert "compute.instances.list" in result.output
     assert "rerun" in result.output.lower()
     assert azure_destroy.paths() == [AZ_SPEC]
+
+
+@pytest.mark.parametrize("stage", ["spec", "disable", "destroy", "record"])
+def test_destroy_ctrl_c_explains_recovery_and_omits_urls_and_keys(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    out_dir = tmp_path / "cluster run dir"
+    serve_spec(arena)
+
+    def interrupt(*_args: object, **_kwargs: object) -> object:
+        raise KeyboardInterrupt
+
+    if stage == "spec":
+        arena.routes[("GET", f"clusters/{CLUSTER}/provision/spec")] = interrupt
+    elif stage == "disable":
+        arena.routes[("POST", f"clusters/{CLUSTER}/disable")] = interrupt
+    elif stage == "record":
+        arena.routes[("POST", f"clusters/{CLUSTER}/disable")] = {"status": "Disabled"}
+        arena.routes[("POST", f"clusters/{CLUSTER}/provision/destroyed")] = interrupt
+
+    class Provisioner:
+        def destroy(
+            self,
+            spec: ClusterSpec,
+            state_dir: Path,
+            delete_storage: bool,
+            before_teardown: Callable[[], None],
+            delete_items: Callable[[], None],
+        ) -> provisioner.DestroyResult:
+            before_teardown()
+            if stage == "destroy":
+                raise KeyboardInterrupt
+            delete_items()
+            return provisioner.DestroyResult(
+                found_state=True, storage_deleted=delete_storage
+            )
+
+    monkeypatch.setattr(cloud, "cluster_provisioner", lambda *_: Provisioner())
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "--base-url",
+            "http://user:secret-base@arena.test",
+            "--api-key",
+            "secret-cli-key",
+            "clusters",
+            "destroy",
+            CLUSTER,
+            "--delete-storage",
+            "--output-dir",
+            str(out_dir),
+            "--module-version",
+            "2.8.0",
+            "--module-catalog-url",
+            "https://user:secret-cat@catalog.test",
+            "--module-catalog-public-key",
+            "/tmp/secret-pub.pem",
+            "--yes",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "Aborted!" not in result.output
+    for secret in (
+        "secret-cli-key",
+        "secret-base",
+        "secret-cat",
+        "catalog.test",
+        "secret-pub.pem",
+        "--api-key",
+        "--base-url",
+        "--module-catalog-url",
+        "--module-catalog-public-key",
+        "--module-version",
+    ):
+        assert secret not in result.output
+    assert (
+        "The deletion stopped before it finished, and your cloud may still be "
+        "deleting resources." in result.output
+    )
+    state = result.output.index("could not save its state, fix that first")
+    assert state < result.output.index("arena clusters destroy")
+    assert "Add any other options you used." in result.output
+    assert (
+        "If that reports a locked state, check that nobody else is changing this "
+        "cluster before you unlock it." in result.output
+    )
+    assert "safe" not in result.output.lower()
+    command_lines = [
+        line.strip()
+        for line in result.output.splitlines()
+        if line.strip().startswith("arena ")
+    ]
+    assert len(command_lines) == 1, result.output
+    assert shlex.split(command_lines[0]) == [
+        "arena",
+        "clusters",
+        "destroy",
+        CLUSTER,
+        "--delete-storage",
+        "--output-dir",
+        str(out_dir),
+        "--yes",
+    ]
+
+
+def test_destroy_declining_confirmation_aborts_without_saying_cloud_is_deleting(
+    arena: FakeArena, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_spec(arena)
+    monkeypatch.setattr("agilerl.cli_common.is_interactive", lambda: True)
+
+    result = run("destroy", CLUSTER, stdin="n\n")
+
+    assert result.exit_code == 1
+    assert "Aborted!" in result.output
+    assert "still be deleting" not in result.output.lower()
