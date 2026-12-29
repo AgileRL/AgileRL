@@ -3444,11 +3444,13 @@ def test_azure_discovery_and_registration_agree_even_for_new_regions(
     assert not subscription.calls
 
 
-def test_register_help_lists_offered_providers(azure_offered: bool) -> None:
+@pytest.mark.usefixtures("azure_offered")
+def test_register_help_points_to_provider_discovery_offline() -> None:
     result = run("register", "--help")
     assert result.exit_code == 0, result.output
-    providers = "nebius, aws, gcp, azure" if azure_offered else "nebius, aws, gcp"
-    assert f"provider ({providers})" in " ".join(result.output.split())
+    help_text = " ".join(result.output.split())
+    assert "arena clusters providers" in help_text
+    assert "nebius, aws, gcp" not in help_text
 
 
 @pytest.mark.parametrize("invalid", [{"provider": "unknown"}, {"registration": {}}])
