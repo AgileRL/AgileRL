@@ -66,6 +66,7 @@ class ProviderDefaults(Record):
 
     # Whether Arena lists the provider and registers clusters on it.
     offered: bool
+    max_job_regions: int
     regions: tuple[RegionDefaults, ...]
     default_gpu_type: str | None
     gpu_types: tuple[GpuType, ...]

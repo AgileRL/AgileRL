@@ -463,6 +463,15 @@ def test_arenas_api_reads_the_same_cluster_defaults() -> None:
     assert API_COPY.read_text(encoding="utf-8") == shared.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    ("provider", "limit"), [("azure", 53), ("aws", 64), ("gcp", 64), ("nebius", 64)]
+)
+def test_same_cluster_defaults_include_the_job_region_limit(
+    provider: str, limit: int
+) -> None:
+    assert CLUSTER_DEFAULTS.providers[provider].to_dict()["max_job_regions"] == limit
+
+
 def test_the_aws_module_numbers_every_region_arena_offers() -> None:
     module = files("agilerl.byoc.provisioning").joinpath(
         "terraform_modules/aws/job_regions.tf"
