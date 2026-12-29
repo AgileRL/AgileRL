@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import traceback
 from collections.abc import Callable
 from contextlib import suppress
 from email.parser import BytesParser
 from email.policy import HTTP
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import click
@@ -23,7 +25,7 @@ from click.testing import CliRunner, Result
 from agilerl import cli_common, cli_datasets
 from agilerl.cli import main
 from agilerl.cli_data import judge_choice
-from agilerl.client import MAX_RATE_LIMIT_RETRIES, ArenaClient
+from agilerl.client import MAX_RATE_LIMIT_RETRIES, ArenaClient, put_presigned
 from agilerl.exceptions import ArenaAPIError
 from agilerl.sdk import Arena
 from tests.arena_views import DATASET_VIEW, ENV_VERSION_VIEW, ENVIRONMENT_VIEW
@@ -2205,8 +2207,50 @@ def test_an_unknown_left_out_reason_keeps_its_code(
     assert line in lines
 
 
-@pytest.mark.parametrize("renew", [False, True], ids=["first-url", "renewed-url"])
+@pytest.mark.parametrize("redirect", [True, False], ids=["redirect", "disconnect"])
 def test_sdk_detailed_http_logging_never_records_a_signed_link(
+    caplog: pytest.LogCaptureFixture, redirect: bool
+) -> None:
+    sent: list[str] = []
+
+    class Store(BaseHTTPRequestHandler):
+        def do_PUT(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            sent.append(self.path)
+            if redirect:
+                self.send_response_only(307)
+                self.send_header("Location", self.path)
+                self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Store) as server:
+        url = f"http://127.0.0.1:{server.server_port}/part?X-Amz-Signature={SIGNATURE}"
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            caplog.set_level(logging.DEBUG, logger="httpcore")
+            caplog.set_level(logging.DEBUG, logger="httpx")
+            with ArenaClient(
+                api_key="test-key", base_url="https://arena.test"
+            ) as client:
+                if redirect:
+                    assert put_presigned(client, url, FILE, 5).status_code == 307
+                else:
+                    with pytest.raises(
+                        ArenaAPIError, match="Could not reach upload storage"
+                    ):
+                        put_presigned(client, url, FILE, 5)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert sent == [f"/part?X-Amz-Signature={SIGNATURE}"]
+    assert any(record.name.startswith("httpcore.") for record in caplog.records)
+    for record in caplog.records:
+        assert SIGNATURE not in f"{record.getMessage()} {vars(record)!r}"
+
+
+@pytest.mark.parametrize("renew", [False, True], ids=["first-url", "renewed-url"])
+def test_sdk_detailed_http_logging_omits_first_and_renewed_part_urls(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
