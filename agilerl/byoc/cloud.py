@@ -39,6 +39,7 @@ from agilerl.byoc.operator import (
     wait_until_connected,
 )
 from agilerl.byoc.preflight import CheckStatus, kubernetes_version_check
+from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
 from agilerl.byoc.provisioning.kubectl import kubeconfig_env
 from agilerl.byoc.provisioning.module_catalog import (
     CatalogUnavailable,
@@ -284,7 +285,7 @@ class ProvisionedClusterApi:
 
         :param provider: The cluster's cloud, the key its job network goes under.
         :param outputs: What provisioning made: the Gateway parent refs, and the
-            job network of an AWS or GCP cluster.
+            job network for per-job VMs.
         :param kube_system_uid: The new Kubernetes cluster's ``kube-system`` UID.
         :return: Arena's provision install view.
         """
@@ -325,15 +326,20 @@ def with_quota_regions(
     :param cluster: Arena's cluster view.
     :return: The spec to provision.
     """
-    if spec.provider not in ("aws", "gcp"):
+    cloud = spec.aws or spec.gcp or spec.azure
+    if cloud is None:
         return spec
-    regions = (
-        spec.aws_cloud().regions if spec.provider == "aws" else spec.gcp_cloud().regions
-    )
+    provider = get_provider(spec.provider)
+    regions = cloud.regions
+    limit = CLUSTER_DEFAULTS.providers[spec.provider].max_job_regions
+    if len(regions) > limit:
+        click.echo(
+            f"Skipping quota expansion. Keeping all {len(regions)} stored job regions "
+            f"because they exceed the current limit of {limit}."
+        )
+        return spec
     added = [
-        region
-        for region in get_provider(spec.provider).gpu_quota_regions(spec)
-        if region not in regions
+        region for region in provider.gpu_quota_regions(spec) if region not in regions
     ]
     if not added:
         return spec
@@ -344,8 +350,14 @@ def with_quota_regions(
             "regions, rerun this command while the cluster operator is offline."
         )
         return spec
+    merged = [*regions, *added]
+    if len(merged) > limit:
+        msg = (
+            f"{provider.display_name} supports at most {limit} job regions per cluster."
+        )
+        raise click.ClickException(msg)
     click.echo(f"Adding the job regions where your account has GPU quota: {listed}.")
-    api.add_job_regions([*regions, *added])
+    api.add_job_regions(merged)
     return replace(api.spec(), role=spec.role)
 
 
@@ -603,10 +615,12 @@ def refuse_old_module(spec: ClusterSpec, version: str | None) -> None:
     minimum = minimum_module(spec)
     if minimum is None or version is None or Version(version) >= Version(minimum):
         return
-    msg = (
-        f"Cluster module {spec.provider} {version} grants cluster nodes admin "
-        f"access to your cloud account. Use {minimum} or later."
+    reason = (
+        "grants cluster nodes admin access to your cloud account"
+        if spec.provider == "nebius"
+        else "does not support the saved host zone setting"
     )
+    msg = f"Cluster module {spec.provider} {version} {reason}. Use {minimum} or later."
     raise click.ClickException(msg)
 
 
@@ -729,7 +743,9 @@ def destroy_prompt(spec: ClusterSpec, delete_storage: bool, items: int = 0) -> s
         listed above the question when the storage goes.
     :return: The question.
     """
-    cloud = get_provider(spec.provider).display_name
+    provider = get_provider(spec.provider)
+    cloud = provider.display_name
+    warning = provider.destroy_warning(spec)
     bucket = spec.arena.storage.bucket
     state_bucket = spec.terraform_state.bucket
     if delete_storage:
@@ -743,13 +759,13 @@ def destroy_prompt(spec: ClusterSpec, delete_storage: bool, items: int = 0) -> s
         )
         listed = f", including the {items} items listed above" if items else ""
         return (
-            f"Destroy {cloud} cluster {spec.name!r} and force-delete its storage: "
+            f"{warning}Destroy {cloud} cluster {spec.name!r} and force-delete its storage: "
             f"data bucket {bucket!r} (datasets, metrics, and checkpoints){listed}, "
             f"storage IAM resources, and finally Terraform state bucket "
             f"{state_bucket!r}{storage_project}?"
         )
     return (
-        f"Destroy {cloud} cluster {spec.name!r}? Data bucket {bucket!r} and "
+        f"{warning}Destroy {cloud} cluster {spec.name!r}? Data bucket {bucket!r} and "
         f"Terraform state bucket {state_bucket!r} will be retained."
     )
 
@@ -845,24 +861,22 @@ def run_cluster_destroy(
             require_cluster_cleanup_access(
                 spec.name, spec.aws.region, delete_gateway=spec.arena.gateway.enable
             )
-    deletes_items = delete_storage and items.live > 0
-    if deletes_items:
-        # The destroy refuses while job VMs remain or work is live: check both first,
-        # so a refusal deletes nothing.
-        refuse_while_job_vms(spec)
-        disable_in_arena(client, cluster_id)
-        api.delete_stored_items()
-        click.echo(f"Deleted {items.live} items in Arena.")
-    destroyed = cluster_provisioner(spec, state_dir, modules).destroy(
+
+    def delete_items() -> None:
+        if delete_storage and items.live:
+            api.delete_stored_items()
+            click.echo(
+                f"Deleted {items.live} items in Arena. These items cannot be restored."
+            )
+
+    result = cluster_provisioner(spec, state_dir, modules).destroy(
         spec,
         state_dir=state_dir,
         delete_storage=delete_storage,
-        before_teardown=lambda: (
-            None if deletes_items else disable_in_arena(client, cluster_id)
-        ),
+        before_teardown=lambda: disable_in_arena(client, cluster_id),
+        delete_items=delete_items,
     )
-    report_destroy(spec, cluster_id, destroyed, delete_storage)
-    if delete_storage and not destroyed and data_bucket_exists(spec):
+    if delete_storage and not result.storage_deleted:
         click.echo(
             f"Data bucket {spec.arena.storage.bucket!r} still exists, but Terraform "
             "has no state for this cluster, so the CLI cannot delete it. Verify that "
@@ -870,30 +884,11 @@ def run_cluster_destroy(
             "bucket in the cloud console and rerun "
             f"'arena clusters destroy {cluster_id} --delete-storage'."
         )
-        api.record_destroyed(storage_deleted=False)
-        return
-    # Terraform deleted the bucket, or the cloud says it is already gone.
-    api.record_destroyed(storage_deleted=delete_storage)
-    if delete_storage:
+    else:
+        report_destroy(spec, cluster_id, result.found_state, result.storage_deleted)
+    api.record_destroyed(storage_deleted=result.storage_deleted)
+    if result.storage_deleted:
         api.remove()
-
-
-def refuse_while_job_vms(spec: ClusterSpec) -> None:
-    """Stop the destroy while the cluster's provisioner still has job VMs in the cloud.
-
-    :param spec: The cluster spec.
-    :raises click.ClickException: Naming the VMs and reservations left.
-    """
-    get_provider(spec.provider).refuse_while_job_vms(spec)
-
-
-def data_bucket_exists(spec: ClusterSpec) -> bool:
-    """Whether the cluster's data bucket still exists, as its cloud says.
-
-    :param spec: The cluster spec.
-    :return: Whether the bucket exists.
-    """
-    return get_provider(spec.provider).data_bucket_exists(spec)
 
 
 def report_destroy(
@@ -908,15 +903,7 @@ def report_destroy(
     """
     state_bucket = spec.terraform_state.bucket
     if not destroyed:
-        leftovers = (
-            " Cleaned up remaining storage resources from an earlier destroy."
-            if delete_storage
-            else ""
-        )
-        click.echo(
-            f"Cluster {spec.name!r} is already destroyed (Terraform state bucket "
-            f"{state_bucket!r} does not exist).{leftovers}"
-        )
+        click.echo(f"No Terraform state was found for {spec.name!r}.")
         return
     bucket = spec.arena.storage.bucket
     if delete_storage:

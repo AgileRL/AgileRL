@@ -56,6 +56,7 @@ from agilerl.byoc.provisioning.providers.aws.gpu import (
 )
 from agilerl.byoc.provisioning.providers.aws.jobs import (
     delete_job_leftovers,
+    has_job_egress,
     job_machines,
     legacy_name_prefix,
     prepare_job_vms,
@@ -96,8 +97,10 @@ from agilerl.byoc.provisioning.providers.base import (
     EnsureGateway,
     HandOver,
     InstallCni,
+    job_inventory_access,
     query_concurrently,
     refuse_destroy_while_job_vms,
+    refuse_paid_leftovers,
 )
 from agilerl.byoc.provisioning.runtime_class import ensure_gpu_runtime_class
 from agilerl.byoc.provisioning.spec import ClusterSpec
@@ -522,13 +525,35 @@ class AwsProvider:
         _aws_values(query.spec)
         return (False, False)
 
+    def destroy_warning(self, spec: ClusterSpec) -> str:
+        """Return any extra warning for the destroy prompt."""
+        return ""
+
+    def check_missing_state(self, spec: ClusterSpec) -> None:
+        """Refuse to leave paid job resources behind without Terraform state."""
+        if spec.values.customer_job_vms:
+            prefixes = (spec.name_prefix(), legacy_name_prefix(spec.name))
+            with job_inventory_access(
+                "ec2:DescribeNatGateways and ec2:DescribeAddresses"
+            ):
+                regions = [
+                    region
+                    for region in _aws_values(spec).regions
+                    if has_job_egress(prefixes, region)
+                ]
+            refuse_paid_leftovers("Job NAT gateways or Elastic IPs", regions)
+
     def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
         """Refuse while the provisioner's job VMs or reservations remain in a job region."""
         if not spec.values.customer_job_vms:
             return
         prefixes = (spec.name_prefix(), legacy_name_prefix(spec.name))
         for region in _aws_values(spec).regions:
-            refuse_destroy_while_job_vms(job_machines(prefixes, region), region)
+            with job_inventory_access(
+                "ec2:DescribeInstances and ec2:DescribeCapacityReservations"
+            ):
+                machines = job_machines(prefixes, region)
+            refuse_destroy_while_job_vms(machines, region)
 
     def before_destroy(self, query: BeforeDestroy) -> None:
         """Refuse while job VMs remain, then delete what would block or outlive destroy.
@@ -613,16 +638,18 @@ class AwsProvider:
         delete_storage_project: bool,
         delete_storage: bool,
         state_dir: Path,
-    ) -> None:
+        state_missing: bool = False,
+    ) -> bool:
         """With the storage, delete this cluster's state IAM, then its state bucket."""
         _aws_values(spec)
         if not delete_storage:
-            return
+            return False
         delete_tfstate_user(spec)
         delete_terraform_state_bucket(spec)
         path = credentials_path(state_dir)
         if path.is_file():
             path.unlink()
+        return not state_missing or not self.data_bucket_exists(spec)
 
 
 AWS = AwsProvider()

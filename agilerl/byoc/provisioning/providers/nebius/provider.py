@@ -32,7 +32,9 @@ from agilerl.byoc.provisioning.providers.base import (
     EnsureGateway,
     HandOver,
     InstallCni,
+    job_inventory_access,
     refuse_destroy_while_job_vms,
+    refuse_paid_leftovers,
 )
 from agilerl.byoc.provisioning.providers.nebius.ephemeral import (
     check_provisioner_identity,
@@ -40,6 +42,7 @@ from agilerl.byoc.provisioning.providers.nebius.ephemeral import (
     delete_provisioner_identity,
     ensure_ephemeral_regions,
     ensure_provisioner_identity,
+    job_disk_projects,
     job_instances,
     refuse_another_clusters_account,
 )
@@ -675,13 +678,24 @@ class NebiusProvider:
             )
         return (created_compute, created_storage)
 
+    def destroy_warning(self, spec: ClusterSpec) -> str:
+        """Return any extra warning for the destroy prompt."""
+        return ""
+
+    def check_missing_state(self, spec: ClusterSpec) -> None:
+        """Refuse to leave paid job resources behind without Terraform state."""
+        if spec.values.customer_job_vms:
+            with job_inventory_access("the tenant project and compute disk lists"):
+                projects = job_disk_projects(spec)
+            refuse_paid_leftovers("Job disks", projects)
+
     def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
         """Refuse while the provisioner's job VMs remain in the cluster's region projects."""
         spec.nebius_cloud()
         if spec.values.customer_job_vms:
-            refuse_destroy_while_job_vms(
-                job_instances(spec), "the cluster's region projects"
-            )
+            with job_inventory_access("the tenant project and compute instance lists"):
+                machines = job_instances(spec)
+            refuse_destroy_while_job_vms(machines, "the cluster's region projects")
 
     def before_destroy(self, query: BeforeDestroy) -> None:
         """Refuse while job VMs remain. The Gateway goes with the Kubernetes cluster."""
@@ -735,7 +749,8 @@ class NebiusProvider:
         delete_storage_project: bool,
         delete_storage: bool,
         state_dir: Path,
-    ) -> None:
+        state_missing: bool = False,
+    ) -> bool:
         """Delete the provisioner's identity, the projects and the jobs' region projects; with the storage, the state too.
 
         Without Terraform state the spec may name no project, so each is looked
@@ -776,6 +791,9 @@ class NebiusProvider:
                 delete_project_storage_buckets(storage_project_id)
                 kept.append(delete_nebius_project(storage_project_id))
         echo_kept_projects([note for note in kept if note is not None], delete_storage)
+        return delete_storage and (
+            not state_missing or not self.data_bucket_exists(spec)
+        )
 
 
 def echo_kept_projects(kept: list[str], delete_storage: bool) -> None:

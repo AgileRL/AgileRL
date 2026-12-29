@@ -34,6 +34,8 @@ from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import ClusterOutputs, TerraformRunner
 
+from .azure_world import CLUSTER as AKS_ADDRESS
+from .azure_world import KEPT, AzureWorld
 from .nebius_world import (
     ADDED,
     DESTROYED,
@@ -42,6 +44,7 @@ from .nebius_world import (
     Kubernetes,
     World,
 )
+from .test_azure_lifecycle import spec as azure_spec
 from .test_provisioned_cluster_spec import AWS_SPEC, GCP_SPEC
 
 AWS = ClusterSpec.from_dict(AWS_SPEC)
@@ -665,3 +668,32 @@ def test_with_the_flag_the_edge_node_goes_after_the_hand_over(world: World) -> N
     assert EDGE_NODES not in world.state.terraform
     steps = world.steps()
     assert steps[steps.index(HAND_OVER[0]) :] == [*HAND_OVER, *LAST]
+
+
+@pytest.mark.parametrize(
+    ("address", "actions"),
+    [
+        (KEPT[2], ["delete"]),
+        (AKS_ADDRESS, ["delete", "create"]),
+        ("azurerm_role_assignment.caller_cluster_admin", ["create", "delete"]),
+    ],
+)
+def test_azure_auto_upgrade_restores_the_old_pin_and_files_on_any_deletion(
+    subscription: AzureWorld, world: World, address: str, actions: list[str]
+) -> None:
+    state = world.root / "out" / "terraform"
+    state.mkdir(parents=True)
+    previous = ModulePin(
+        "arena-cluster-azure", "1.1.2", "sha256:old", "azure.v1", ("main.tf",)
+    )
+    write_module_pin(state, previous)
+    (state / "main.tf").write_text("old release")
+    world.raw_spec = azure_spec().to_dict()
+    subscription.changes = [change(address, *actions)]
+    result = world.create()
+    assert result.exit_code == 1, result.output
+    assert address in result.output
+    assert "1.2.0" in result.output
+    assert "apply" not in [cmd[0] for cmd in subscription.tf]
+    assert read_module_pin(state) == previous
+    assert (state / "main.tf").read_text() == "old release"

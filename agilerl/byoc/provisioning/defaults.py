@@ -114,6 +114,15 @@ MIN_KUBERNETES_VERSION = tuple(
 RESERVED_GROUP_NAMES = frozenset({"arena", "edge"})
 
 
+def offered_provider_names() -> str:
+    """List the clouds offered for new clusters in their configured order."""
+    return ", ".join(
+        name
+        for name, provider in CLUSTER_DEFAULTS.providers.items()
+        if provider.offered
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class SystemNodeRange(Record):
     """Autoscaling limits for the agent host."""

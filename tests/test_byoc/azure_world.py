@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
 from .azure_cli import PRIVATE, SCOPE, SUB, TENANT, Subscription, option
 
+KUBE_UID = "6f1c2d3e-0000-4000-8000-000000000001"
+GPU = "Standard_NC24ads_A100_v4"
 NAME = "acme-ab12cd34"
 HOME = "eastus2"
 WEST = "westus2"
@@ -153,6 +156,39 @@ class AzureWorld(Subscription):
         self.config: Path | None = None
         self.ready_after = 0
         self.grant_error = "AuthorizationPermissionMismatch"
+        self.skus: dict[str, list[dict[str, Any]]] = {}
+        self.usage: dict[str, list[dict[str, Any]]] = {}
+        self.queries: list[tuple[str, str]] = []
+        self.workers: set[int] = set()
+        self.tf_error = ""
+        self.changes: list[dict[str, Any]] = []
+        self.values = outputs(False)
+        self.installs: list[str] = []
+        self.applied: list[str] = []
+        self.inputs: dict[str, Any] = {}
+
+    def quota(
+        self,
+        region: str,
+        limit: int = 1,
+        machine: str = GPU,
+        family: str = "NCadsA100v4Family",
+    ) -> None:
+        self.skus.setdefault(region, []).append(
+            {
+                "name": machine,
+                "family": family,
+                "resourceType": "virtualMachines",
+                "locations": [region],
+            }
+        )
+        self.usage.setdefault(region, []).append(
+            {
+                "name": {"value": family.upper(), "localizedValue": "unrelated"},
+                "limit": limit,
+                "currentValue": limit,
+            }
+        )
 
     def pair(self) -> None:
         self.jobs = [
@@ -176,6 +212,21 @@ class AzureWorld(Subscription):
         options: dict[str, Any],
     ) -> tuple[int, str, str]:
         tool = Path(argv[0]).name
+        if tool == "kubectl":
+            if argv[1] == "version":
+                return (
+                    0,
+                    json.dumps({"serverVersion": {"major": "1", "minor": "35"}}),
+                    "",
+                )
+            if "kube-system" in argv:
+                return 0, KUBE_UID, ""
+            assert argv[1] == "apply", argv
+            self.applied.append(stdin)
+            return 0, "", ""
+        if tool == "helm":
+            self.installs.append(" ".join(argv))
+            return 0, "", ""
         if tool == "terraform":
             assert timeout is None
             self.tf.append(argv[1:])
@@ -220,7 +271,23 @@ class AzureWorld(Subscription):
                 else []
             )
             return 0, json.dumps({"resources": resources}), ""
-        assert args[0] == "init", args
+        if args[0] == "show":
+            return 0, json.dumps({"resource_changes": self.changes}), ""
+        if args[0] == "output":
+            return 0, json.dumps({k: {"value": v} for k, v in self.values.items()}), ""
+        if args[0] == "plan":
+            self.inputs = json.loads((cwd / "terraform.tfvars.json").read_text())
+        if args[0] == "apply":
+            self.blobs = [KEY]
+        if self.tf_error == args[0]:
+            return 1, "", "state locked"
+        if args[0] == "destroy":
+            targets = [
+                a.removeprefix("-target=") for a in args if a.startswith("-target=")
+            ]
+            self.addresses = [a for a in self.addresses if targets and a not in targets]
+            self.data = "azurerm_storage_container.arena_data" in self.addresses
+        assert args[0] in ("init", "plan", "apply", "destroy"), args
         return 0, "", ""
 
     def dispatch(self, operation: str, args: list[str], stdin: str) -> object:
@@ -239,6 +306,16 @@ class AzureWorld(Subscription):
                 claims = {"tid": TENANT.upper(), "oid": self.user.upper()}
             payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
             return {"accessToken": f"header.{payload.rstrip('=')}.{PRIVATE}"}
+        if operation.startswith("vm "):
+            region = option(args, "--location") or option(args, "-l")
+            assert region
+            self.queries.append((operation, region))
+            self.workers.add(threading.get_ident())
+            if operation == "vm list-skus":
+                assert option(args, "--resource-type") == "virtualMachines"
+                return self.skus.get(region, [])
+            assert operation == "vm list-usage"
+            return self.usage.get(region, [])
         if operation == "role assignment list":
             assert option(args, "--assignee-object-id") == self.user
             assert option(args, "--fill-principal-name") == "false"

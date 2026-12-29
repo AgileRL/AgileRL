@@ -812,6 +812,17 @@ def job_instances(spec: ClusterSpec, run: NebiusRun = subprocess.run) -> list[st
     ]
 
 
+def job_disk_projects(spec: ClusterSpec, run: NebiusRun = subprocess.run) -> list[str]:
+    """Find region projects still holding disks after the job VMs have gone."""
+    return [
+        project_id
+        for project_id in cluster_region_project_ids(spec, run)
+        if _nebius_list_items(
+            ["compute", "disk", "list", "--parent-id", project_id], run=run
+        )
+    ]
+
+
 def cluster_region_project_ids(
     spec: ClusterSpec, run: NebiusRun = subprocess.run
 ) -> list[str]:

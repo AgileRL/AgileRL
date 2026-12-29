@@ -18,7 +18,10 @@ from pathlib import Path
 
 import click
 
-from agilerl.byoc.provisioning.providers.base import owns_job_machine
+from agilerl.byoc.provisioning.providers.base import (
+    job_inventory_access,
+    owns_job_machine,
+)
 from agilerl.byoc.provisioning.spec import ClusterSpec
 
 GcloudRun = Callable[..., subprocess.CompletedProcess[str]]
@@ -297,25 +300,60 @@ def job_machines(spec: ClusterSpec, run: GcloudRun = subprocess.run) -> list[str
     gcp = spec.gcp_cloud()
     machines: list[str] = []
     for kind in ("instances", "reservations"):
-        result = run_gcloud_ok(
-            [
-                "compute",
-                kind,
-                "list",
-                "--project",
-                gcp.project_id,
-                f"--filter={_listed(kind, gcp.name_prefix)}",
-                "--format=json(name,labels)",
-            ],
-            f"Could not list job {kind}.",
-            run,
-        )
+        with job_inventory_access(f"compute.{kind}.list"):
+            result = run_gcloud_ok(
+                [
+                    "compute",
+                    kind,
+                    "list",
+                    "--project",
+                    gcp.project_id,
+                    f"--filter={_listed(kind, gcp.name_prefix)}",
+                    "--format=json(name,labels)",
+                ],
+                f"Could not list job {kind}.",
+                run,
+            )
         for item in json.loads(result.stdout or "[]"):
             name = str(item["name"])
             owner = (item.get("labels") or {}).get(PROVISIONER_LABEL)
             if owns_job_machine(name, owner, (gcp.name_prefix,)):
                 machines.append(name)
     return machines
+
+
+def _job_routers(
+    spec: ClusterSpec, network: str, run: GcloudRun, include_nat: bool = False
+) -> list[dict[str, object]]:
+    gcp = spec.gcp_cloud()
+    result = run_gcloud_ok(
+        [
+            "compute",
+            "routers",
+            "list",
+            "--project",
+            gcp.project_id,
+            f"--filter=network ~ /{network}$",
+            "--format=json(name,region,nats)"
+            if include_nat
+            else "--format=json(name,region)",
+        ],
+        f"Could not list the Cloud Routers on {network}.",
+        run,
+    )
+    return json.loads(result.stdout or "[]")
+
+
+def job_nat_regions(spec: ClusterSpec, run: GcloudRun = subprocess.run) -> list[str]:
+    """Find Cloud NAT on the VPC named by the cluster module."""
+    network = f"arena-{spec.name[-8:]}-vpc"
+    with job_inventory_access("compute.routers.list"):
+        routers = _job_routers(spec, network, run, include_nat=True)
+    return [
+        str(router["region"]).rsplit("/", 1)[-1]
+        for router in routers
+        if router.get("nats")
+    ]
 
 
 def delete_job_routers(
@@ -332,20 +370,7 @@ def delete_job_routers(
     :param keep: The router Terraform holds, which its destroy deletes.
     """
     gcp = spec.gcp_cloud()
-    result = run_gcloud_ok(
-        [
-            "compute",
-            "routers",
-            "list",
-            "--project",
-            gcp.project_id,
-            f"--filter=network ~ /{network}$",
-            "--format=json(name,region)",
-        ],
-        f"Could not list the Cloud Routers on {network}.",
-        run,
-    )
-    for router in json.loads(result.stdout or "[]"):
+    for router in _job_routers(spec, network, run):
         name = str(router["name"])
         if name == keep:
             continue

@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
@@ -65,6 +66,26 @@ def refuse_destroy_while_job_vms(left: list[str], where: str) -> None:
             f"Job VMs or reservations still exist in {where}: {', '.join(left)}. "
             "Wait for the cluster's jobs to finish or cancel them in Arena, "
             "then rerun destroy."
+        )
+        raise click.ClickException(msg)
+
+
+@contextmanager
+def job_inventory_access(permission: str) -> Iterator[None]:
+    """Name the access needed to retry a failed job inventory."""
+    try:
+        yield
+    except click.ClickException as exc:
+        msg = f"{exc.message} Check access to {permission}, then rerun destroy to finish cleanup."
+        raise click.ClickException(msg) from exc
+
+
+def refuse_paid_leftovers(resource: str, locations: list[str]) -> None:
+    """Keep the cluster record while paid job resources need Terraform state."""
+    if locations:
+        msg = (
+            f"{resource} still incur charges in {', '.join(sorted(set(locations)))}. "
+            "Restore the cluster's Terraform state from a backup and rerun destroy."
         )
         raise click.ClickException(msg)
 
@@ -319,6 +340,12 @@ class CloudProvider(Protocol):
     def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
         """Refuse to destroy while the cluster's provisioner still has job VMs or reservations."""
 
+    def destroy_warning(self, spec: ClusterSpec) -> str:
+        """Return any extra warning for the destroy prompt."""
+
+    def check_missing_state(self, spec: ClusterSpec) -> None:
+        """Refuse to leave paid job resources behind without Terraform state."""
+
     def before_destroy(self, query: BeforeDestroy) -> None:
         """Delete what Terraform can't, such as the Gateway, or refuse to destroy."""
 
@@ -341,8 +368,11 @@ class CloudProvider(Protocol):
         delete_storage_project: bool,
         delete_storage: bool,
         state_dir: Path,
-    ) -> None:
-        """Delete projects and job resources after Terraform destroy.
+        state_missing: bool = False,
+    ) -> bool:
+        """Finish cleanup and return whether storage deletion completed.
 
-        With ``delete_storage``, also the state IAM and, last, the state bucket.
+        The state_missing flag means the remote state was absent at discovery.
+
+        With ``delete_storage``, delete state IAM and finally the state bucket.
         """

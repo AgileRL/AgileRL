@@ -255,25 +255,16 @@ class StateStorage:
         msg = "az storage blob access is still unavailable. Wait for role propagation and rerun create."
         raise click.ClickException(msg)
 
-    def delete(self) -> None:
+    def delete(self, state_missing: bool) -> bool:
         """Delete the owned state group only when it contains nothing unrelated."""
         if data_bucket_exists(self.spec):
+            if state_missing:
+                return False
             msg = "The data container still exists. Keeping the Terraform state."
             raise click.ClickException(msg)
         if not owned_group(self.spec, self.group):
-            return
+            return True
         account = self._account_exists(False)
-        if account and self._container_exists(False):
-            blobs = az_list(
-                "storage blob list",
-                self.subscription,
-                *self._blob_args(),
-                "--num-results",
-                "*",
-            )
-            if any(blob.get("name") != self.key for blob in blobs):
-                msg = f"Unexpected blobs in state container {self.group}."
-                raise click.ClickException(msg)
         resources = az_list(
             "resource list", self.subscription, "--resource-group", self.group
         )
@@ -282,6 +273,17 @@ class StateStorage:
         ):
             msg = f"Unexpected resources in state group {self.group}."
             raise click.ClickException(msg)
+        if account and self._container_exists(False):
+            blobs = az_list(
+                "storage blob list",
+                self.subscription,
+                *self._blob_args(),
+                "--num-results",
+                "*",
+            )
+            if any(state_missing or blob.get("name") != self.key for blob in blobs):
+                msg = f"Unexpected blobs in state container {self.group}."
+                raise click.ClickException(msg)
         run_az(
             "group delete",
             self.subscription,
@@ -293,3 +295,4 @@ class StateStorage:
         if owned_group(self.spec, self.group):
             msg = f"az group delete did not remove the state group {self.group}."
             raise click.ClickException(msg)
+        return True

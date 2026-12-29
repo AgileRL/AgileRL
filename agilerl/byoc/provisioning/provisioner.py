@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import click
@@ -55,20 +55,12 @@ def live_work_unknown() -> bool:
     raise click.ClickException(msg)
 
 
-def _finish_without_remote_state(
-    provider: CloudProvider, spec: ClusterSpec, state_dir: Path
-) -> None:
-    """Finish destroying the storage once the state bucket is gone and local state is empty."""
-    created_compute, created_storage = provider.created_projects(
-        CreatedProjectsQuery(spec, state_missing=True)
-    )
-    provider.finish_destroy(
-        spec,
-        delete_compute_project=created_compute,
-        delete_storage_project=created_storage,
-        delete_storage=True,
-        state_dir=state_dir,
-    )
+@dataclass(frozen=True)
+class DestroyResult:
+    """What the destroy found and whether storage cleanup finished."""
+
+    found_state: bool
+    storage_deleted: bool
 
 
 def echo_imports_to_forget(
@@ -207,60 +199,65 @@ class ClusterProvisioner:
         self,
         spec: ClusterSpec,
         state_dir: Path,
+        before_teardown: Callable[[], None],
         delete_storage: bool = False,
-        before_teardown: Callable[[], None] = lambda: None,
-    ) -> bool:
+        delete_items: Callable[[], None] = lambda: None,
+    ) -> DestroyResult:
         """Destroy the cluster. Keep its storage unless asked to delete it.
 
-        The storage is the data bucket, its IAM and the Terraform state
-        bucket, with a storage project this cluster created.
-
-        :param before_teardown: Runs once the provider shows no job VMs left,
-            before the provider or Terraform deletes anything.
-        :return: Whether Terraform state was found, so the cluster was destroyed now.
+        :param before_teardown: Disable the cluster in Arena or raise on live work.
+        :param delete_items: Delete confirmed Arena items after the final job check.
+        :return: Whether Terraform had state and storage cleanup finished.
         """
         provider = get_provider(spec.provider)
+        provider.refuse_while_job_vms(spec)
         local_state = absolute_path(state_dir) / "terraform.tfstate"
         has_local_state = local_state.is_file() and local_terraform_state_has_resources(
             local_state
         )
         remote_state_missing = not provider.remote_state_available(spec)
-        # The state bucket goes last: without it or local state, Terraform has nothing left.
-        if remote_state_missing and not has_local_state:
-            if delete_storage:
-                _finish_without_remote_state(provider, spec, state_dir)
-            return False
-        spec, work_dir = self._prepare(
-            provider, spec, state_dir, require_state_bucket=not remote_state_missing
-        )
-        if remote_state_missing:
-            # Terraform state is the local file. The remote bucket is gone.
-            self.runner.initialize_without_backend(work_dir)
-        else:
-            self.runner.initialize(work_dir, spec)
-        created_compute, created_storage = provider.created_projects(
-            CreatedProjectsQuery(spec, self.runner.state_list(work_dir))
-        )
-        provider.refuse_while_job_vms(spec)
+        work_dir = None
+        if has_local_state or not remote_state_missing:
+            spec, work_dir = self._prepare(
+                provider, spec, state_dir, require_state_bucket=not remote_state_missing
+            )
+            if remote_state_missing:
+                self.runner.initialize_without_backend(work_dir)
+            else:
+                self.runner.initialize(work_dir, spec)
+
         before_teardown()
-        provider.before_destroy(BeforeDestroy(spec, work_dir, self.runner))
-        self.runner.destroy(
-            work_dir,
-            exclude=provider.destroy_exclusions(
-                DestroyExclusions(spec, delete_storage=delete_storage)
-            ),
-        )
-        provider.destroy_deferred(
-            DestroyDeferred(spec, work_dir, self.runner, delete_storage)
-        )
-        provider.finish_destroy(
+        provider.refuse_while_job_vms(spec)
+        if work_dir is None:
+            provider.check_missing_state(spec)
+            if not delete_storage:
+                return DestroyResult(found_state=False, storage_deleted=False)
+            projects = CreatedProjectsQuery(spec, state_missing=True)
+        else:
+            projects = CreatedProjectsQuery(spec, self.runner.state_list(work_dir))
+        created_compute, created_storage = provider.created_projects(projects)
+        if delete_storage:
+            delete_items()
+        if work_dir is not None:
+            provider.before_destroy(BeforeDestroy(spec, work_dir, self.runner))
+            self.runner.destroy(
+                work_dir,
+                exclude=provider.destroy_exclusions(
+                    DestroyExclusions(spec, delete_storage=delete_storage)
+                ),
+            )
+            provider.destroy_deferred(
+                DestroyDeferred(spec, work_dir, self.runner, delete_storage)
+            )
+        deleted = provider.finish_destroy(
             spec,
             delete_compute_project=created_compute,
             delete_storage_project=delete_storage and created_storage,
             delete_storage=delete_storage,
             state_dir=state_dir,
+            state_missing=remote_state_missing,
         )
-        return True
+        return DestroyResult(found_state=work_dir is not None, storage_deleted=deleted)
 
     def _prepare(
         self,

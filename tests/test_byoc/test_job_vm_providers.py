@@ -18,6 +18,7 @@ import pytest
 
 from agilerl.byoc import cloud
 from agilerl.byoc.cloud import with_quota_regions
+from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
 from agilerl.byoc.provisioning.providers import get_provider
 from agilerl.byoc.provisioning.providers.aws import provider as aws_provider
 from agilerl.byoc.provisioning.providers.aws import terraform as aws_terraform
@@ -30,6 +31,7 @@ from agilerl.byoc.provisioning.providers.aws.jobs import (
     job_machines,
     regions_with_gpu_quota,
 )
+from agilerl.byoc.provisioning.providers.azure.provider import AZURE
 from agilerl.byoc.provisioning.providers.base import BeforeDestroy
 from agilerl.byoc.provisioning.providers.nebius import ephemeral
 from agilerl.byoc.provisioning.providers.nebius import provider as nebius_provider
@@ -41,7 +43,12 @@ from agilerl.byoc.provisioning.terraform import (
     checked_job_network,
 )
 
+from .azure_world import GPU, AzureWorld
+from .azure_world import HOME as AZ_HOME
+from .azure_world import WEST as AZ_WEST
 from .nebius_world import ACCOUNT, NAME, World
+from .test_azure_lifecycle import spec as azure_spec
+from .test_module_catalog import MOST_REGIONS, azure_plan
 from .test_provisioned_cluster_spec import AWS_SPEC, NEBIUS_SPEC
 
 JOB_NETWORK = {
@@ -725,3 +732,83 @@ def test_create_adds_every_region_with_gpu_quota_unless_the_operator_is_connecte
     else:
         assert api.added == [["eu-west-2", "us-east-2", "us-east-1"]]
         assert spec.aws_cloud().regions == ["eu-west-2", "us-east-2", "us-east-1"]
+
+
+@pytest.mark.parametrize("size", [63, 64])
+def test_aws_quota_append_uses_the_aws_region_limit(
+    monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    raw = copy.deepcopy(AWS_SPEC)
+    stored = [raw["aws"]["region"], *[f"region{i}" for i in range(size - 1)]]
+    raw["aws"]["regions"] = stored
+    api = FakeClusterApi(raw)
+
+    class Quotas:
+        display_name = "AWS"
+
+        def gpu_quota_regions(self, _spec: ClusterSpec) -> list[str]:
+            return ["us-east-1"]
+
+    monkeypatch.setattr(cloud, "get_provider", lambda _name: Quotas())
+    cluster = {"status": "Pending"}
+    if size == 64:
+        with pytest.raises(click.ClickException, match=r"AWS.*64"):
+            with_quota_regions(api, api.spec(), cluster)
+        assert not api.added
+    else:
+        with_quota_regions(api, api.spec(), cluster)
+        assert api.added == [[*stored, "us-east-1"]]
+
+
+def test_azure_registry_even_while_hidden() -> None:
+    assert get_provider("azure") is AZURE
+    with pytest.raises(ValueError, match="unlisted"):
+        get_provider("unlisted")
+
+
+def test_azure_quota_joins_only_offered_gpu_families_in_defaults_order(
+    subscription: AzureWorld,
+) -> None:
+    az = subscription
+    az.quota(AZ_WEST)
+    az.skus[AZ_WEST][0]["resourceType"] = "VirtualMachines"
+    az.quota("uksouth")
+    az.quota("uksouth", machine="Standard_NC40ads_H100_v5", family="other")
+    az.quota("centralus", limit=0)
+    az.quota("japaneast", machine="Standard_D4as_v7", family="cpu")
+    az.quota("koreacentral", machine="Standard_unlisted_GPU", family="unlisted")
+    az.quota("mexicocentral", machine=GPU)
+    az.quota("westus")
+    az.usage["westus"][0]["name"] = {
+        "value": "cores",
+        "localizedValue": "NCadsA100v4Family",
+    }
+    az.quota("eastus")
+    az.usage.pop("eastus")
+    az.quota(AZ_HOME)
+    az.skus.pop(AZ_HOME)
+    assert get_provider("azure").gpu_quota_regions(azure_spec()) == ["uksouth", AZ_WEST]
+    expected = [
+        (op, r.name)
+        for r in CLUSTER_DEFAULTS.providers["azure"].regions
+        for op in ("vm list-skus", "vm list-usage")
+    ]
+    assert sorted(az.queries) == sorted(expected)
+    assert len(az.workers) <= 12
+    assert not az.writes
+
+
+def test_azure_create_adds_only_networks_and_permissions_outside_home() -> None:
+    plan = azure_plan(regions=MOST_REGIONS)
+    for kind in (
+        "azurerm_virtual_machine",
+        "azurerm_linux_virtual_machine",
+        "azurerm_windows_virtual_machine",
+        "azurerm_managed_disk",
+        "azurerm_capacity_reservation",
+        "azurerm_capacity_reservation_group",
+    ):
+        assert not plan.resources(kind)
+    for kind in ("azurerm_nat_gateway", "azurerm_public_ip"):
+        assert [item["location"] for item in plan.resources(kind).values()] == [AZ_HOME]
+    assert len(plan.resources("azurerm_virtual_network")) == 53

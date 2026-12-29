@@ -41,7 +41,7 @@ from agilerl.byoc.preflight import (
     require_passed,
     run_preflight,
 )
-from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
+from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS, offered_provider_names
 from agilerl.byoc.provisioning.providers.aws.provisioner import (
     PROVISIONER_POLICY,
     PROVISIONER_PROFILE,
@@ -271,7 +271,22 @@ def cluster_providers(settings: Settings) -> None:
     )
 
 
-@clusters_group.command("register")
+@clusters_group.command(
+    "register",
+    help=f"""Register a cluster from a manifest file (-f).
+
+    Provide the cluster name, storage, and ingress settings for a self-managed
+    cluster, or a provider ({offered_provider_names()}) for an Arena-provisioned cluster,
+    then run the follow-up command shown in the output. By default, a
+    provisioned cluster's edge node accepts deployment requests from any IP
+    address with a valid agent key; to restrict access, specify up to 25 IPv4
+    CIDR ranges in provider.edgeSourceRanges (e.g., ["203.0.113.0/24"]).
+    Self-managed clusters are registered without installing the operator: run
+    'arena clusters reconnect ID' to install it, or use 'arena clusters
+    connect' to register and install in one step. Install commands obtain their
+    own credentials.
+    """,
+)
 @file_option
 @sandbox_registry_option
 @sandbox_push_secret_option
@@ -284,19 +299,7 @@ def cluster_register(
     sandbox_push_secret_name: str | None,
     quiet: bool,
 ) -> None:
-    """Register a cluster from a manifest file (-f).
-
-    Provide the cluster name, storage, and ingress settings for a self-managed
-    cluster, or a provider (nebius, aws, gcp) for an Arena-provisioned cluster,
-    then run the follow-up command shown in the output. By default, a
-    provisioned cluster's edge node accepts deployment requests from any IP
-    address with a valid agent key; to restrict access, specify up to 25 IPv4
-    CIDR ranges in provider.edgeSourceRanges (e.g., ["203.0.113.0/24"]).
-    Self-managed clusters are registered without installing the operator: run
-    'arena clusters reconnect ID' to install it, or use 'arena clusters
-    connect' to register and install in one step. Install commands obtain their
-    own credentials.
-    """
+    """Register a cluster from a manifest file (-f)."""
     body = merge(
         read_manifest(file),
         {

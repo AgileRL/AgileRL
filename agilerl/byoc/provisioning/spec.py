@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 import yaml
 
+from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS, offered_provider_names
 from agilerl.byoc.provisioning.inference import (
     DEFAULT_INFERENCE_HOSTNAME_TEMPLATE,
     normalize_inference_domain,
@@ -162,15 +163,20 @@ class ClusterSpec(Record):
 
     @classmethod
     def prepare(cls, data: Mapping[str, object]) -> Mapping[str, object]:
-        """Reject the old cloud values blob and the registration section."""
+        """Keep stored providers readable and suggest only offered ones on errors."""
         values = data.get("values")
         if "registration" in data or (
             isinstance(values, dict) and set(values) - {"placement", "byoc_scope"}
         ):
             msg = (
-                "Use an 'arena' block and a provider block (nebius, aws, gcp, or azure). "
+                f"Use an 'arena' block and a provider block ({offered_provider_names()}). "
                 "'values' and 'registration' are not accepted."
             )
+            raise ValueError(msg)
+        if "provider" in data and data["provider"] not in tuple(
+            CLUSTER_DEFAULTS.providers
+        ):
+            msg = f"Choose a provider ({offered_provider_names()})."
             raise ValueError(msg)
         return data
 

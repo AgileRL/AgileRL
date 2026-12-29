@@ -22,6 +22,7 @@ import click
 import pytest
 
 from agilerl.byoc.provisioning import provisioner as provisioner_module
+from agilerl.byoc.provisioning.module_catalog import read_module_pin
 from agilerl.byoc.provisioning.providers import get_provider
 from agilerl.byoc.provisioning.providers.aws import access as aws_access
 from agilerl.byoc.provisioning.providers.aws import provider as aws_provider
@@ -52,8 +53,19 @@ from agilerl.byoc.provisioning.providers.nebius import provider as nebius_provid
 from agilerl.byoc.provisioning.providers.nebius import terraform as nebius_terraform
 from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
-from agilerl.byoc.provisioning.terraform import TerraformRunner
+from agilerl.byoc.provisioning.terraform import TerraformApplyError, TerraformRunner
 
+from .azure_world import (
+    ADMIN,
+    AKS,
+    KEPT,
+    STATE,
+    USER,
+    AzureWorld,
+)
+from .azure_world import (
+    CLUSTER as AKS_ADDRESS,
+)
 from .nebius_world import ACCOUNT as PROVISIONER
 from .nebius_world import (
     CLUSTER_ID,
@@ -63,6 +75,7 @@ from .nebius_world import (
     World,
 )
 from .test_aws_install_policy import ACCOUNT, PROVISIONER_ARN, allows, iam_actions
+from .test_azure_lifecycle import spec as azure_spec
 from .test_module_catalog import catalogue
 from .test_nebius_ephemeral import leftover_key
 from .test_provisioned_cluster_spec import AWS_SPEC, GCP_SPEC, NEBIUS_SPEC
@@ -104,6 +117,9 @@ class FakeProvider:
     def refuse_while_job_vms(self, _spec: ClusterSpec) -> None:
         self.steps.append(("refuse", None))
 
+    def check_missing_state(self, _spec: ClusterSpec) -> None:
+        self.steps.append(("missing", None))
+
     def before_destroy(self, _query: BeforeDestroy) -> None:
         self.steps.append(("before", None))
 
@@ -113,8 +129,9 @@ class FakeProvider:
     def destroy_deferred(self, query: DestroyDeferred) -> None:
         self.steps.append(("deferred", query.delete_storage))
 
-    def finish_destroy(self, _spec: ClusterSpec, **kwargs: object) -> None:
+    def finish_destroy(self, _spec: ClusterSpec, **kwargs: object) -> bool:
         self.steps.append(("finish", kwargs))
+        return bool(kwargs["delete_storage"])
 
 
 @dataclass
@@ -142,12 +159,14 @@ def test_destroy_keeps_the_storage_and_its_project_unless_asked(
     monkeypatch.setattr(provisioner_module, "get_provider", lambda _name: cloud)
 
     destroyed = ClusterProvisioner(cast("TerraformRunner", runner)).destroy(
-        NEBIUS, tmp_path, delete_storage=delete_storage
+        NEBIUS, tmp_path, delete_storage=delete_storage, before_teardown=lambda: None
     )
 
-    assert destroyed
+    assert destroyed.found_state
+    assert destroyed.storage_deleted is delete_storage
     assert runner.destroyed == [() if delete_storage else ("bucket",)]
     assert cloud.steps == [
+        ("refuse", None),
         ("refuse", None),
         ("before", None),
         ("deferred", delete_storage),
@@ -158,6 +177,7 @@ def test_destroy_keeps_the_storage_and_its_project_unless_asked(
                 "delete_storage_project": delete_storage,
                 "delete_storage": delete_storage,
                 "state_dir": tmp_path,
+                "state_missing": False,
             },
         ),
     ]
@@ -178,14 +198,20 @@ def test_destroy_checks_for_job_vms_then_tears_down_then_lets_the_provider_delet
         NEBIUS, tmp_path, before_teardown=teardown
     )
 
-    assert [step for step, _ in cloud.steps][:3] == ["refuse", "teardown", "before"]
+    assert [step for step, _ in cloud.steps][:4] == [
+        "refuse",
+        "teardown",
+        "refuse",
+        "before",
+    ]
     assert runner.destroyed == [("bucket",)]
 
 
+@pytest.mark.parametrize("state_bucket", [False, True])
 def test_a_refused_teardown_leaves_the_provider_with_nothing_deleted(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state_bucket: bool
 ) -> None:
-    cloud = FakeProvider()
+    cloud = FakeProvider(state_bucket=state_bucket)
     runner = FakeRunner()
     monkeypatch.setattr(provisioner_module, "get_provider", lambda _name: cloud)
 
@@ -230,18 +256,25 @@ def test_destroy_again_deletes_only_storage_an_earlier_destroy_left_when_asked(
     monkeypatch.setattr(provisioner_module, "get_provider", lambda _name: cloud)
 
     destroyed = ClusterProvisioner(cast("TerraformRunner", runner)).destroy(
-        NEBIUS, tmp_path, delete_storage=delete_storage
+        NEBIUS,
+        tmp_path,
+        delete_storage=delete_storage,
+        before_teardown=lambda: cloud.steps.append(("disable", None)),
     )
 
-    assert not destroyed
+    assert not destroyed.found_state
+    assert destroyed.storage_deleted is delete_storage
     assert runner.destroyed == []
     finish = {
         "delete_compute_project": True,
         "delete_storage_project": True,
         "delete_storage": True,
         "state_dir": tmp_path,
+        "state_missing": True,
     }
-    assert cloud.steps == ([("finish", finish)] if delete_storage else [])
+    assert cloud.steps[:3] == [("refuse", None), ("disable", None), ("refuse", None)]
+    assert cloud.steps[3] == ("missing", None)
+    assert cloud.steps[4:] == ([("finish", finish)] if delete_storage else [])
 
 
 @pytest.mark.parametrize("exists", [True, False])
@@ -1550,3 +1583,151 @@ def test_eks_access_uses_the_iam_role_and_preserves_its_path(
         "fixture-eks", "us-east-2", tmp_path / "kubeconfig", run
     )
     assert principals == [role, role]
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_azure_local_only_destroy_never_migrates_into_remote_state(
+    subscription: AzureWorld, tmp_path: Path, remote: bool
+) -> None:
+    az = subscription
+    local = tmp_path / "terraform.tfstate"
+    local.write_text(
+        json.dumps(
+            {
+                "resources": [
+                    {
+                        "mode": "managed",
+                        "type": "azurerm_kubernetes_cluster",
+                        "name": "arena",
+                        "instances": [{"attributes": {"id": AKS}}],
+                    }
+                ]
+            }
+        )
+    )
+    if remote:
+        with pytest.raises(click.ClickException, match=r"(?i)local"):
+            ClusterProvisioner().destroy(
+                azure_spec(), tmp_path, before_teardown=lambda: None
+            )
+        assert not az.tf
+    else:
+        az.blobs.clear()
+        assert (
+            ClusterProvisioner()
+            .destroy(azure_spec(), tmp_path, before_teardown=lambda: None)
+            .found_state
+        )
+        assert "-backend=false" in az.tf[0]
+        assert az.addresses == list(KEPT)
+    assert not az.writes
+
+
+def test_azure_state_probe_and_kubeconfig_read_dont_grant_access(
+    subscription: AzureWorld, tmp_path: Path
+) -> None:
+    runner = ClusterProvisioner()
+    parsed = azure_spec()
+    subscription.addresses.remove(AKS_ADDRESS)
+    assert not runner.cluster_exists(parsed, tmp_path)
+    subscription.addresses.append(AKS_ADDRESS)
+    assert runner.cluster_exists(parsed, tmp_path)
+    config = runner.write_kubeconfig(parsed, tmp_path, tmp_path)
+    assert config.read_text() == "converted"
+    assert not subscription.writes
+
+
+@pytest.mark.parametrize("failure", ["plan", "apply"])
+def test_azure_retry_after_lock_or_partial_apply_uses_saved_state(
+    subscription: AzureWorld, tmp_path: Path, failure: str
+) -> None:
+    az = subscription
+    az.tf_error = failure
+    state = tmp_path / "terraform"
+    az.grants.append((USER, ADMIN, AKS))
+    if failure == "apply":
+        az.blobs.clear()
+    with pytest.raises(
+        TerraformApplyError if failure == "apply" else click.ClickException,
+        match=failure,
+    ):
+        ClusterProvisioner().provision(
+            azure_spec(), state, tmp_path, create_state_bucket=True
+        )
+    pin = read_module_pin(state)
+    assert pin
+    assert az.blobs
+    assert all(cmd[0] not in ("destroy", "force-unlock") for cmd in az.tf)
+    assert not az.config
+    az.tf_error = ""
+    result = ClusterProvisioner().provision(
+        azure_spec(), state, tmp_path, create_state_bucket=True
+    )
+    assert result.kubeconfig_path.read_text() == "converted"
+    assert read_module_pin(state) == pin
+    assert [op for op, _ in az.writes] == ["role assignment create"]
+    assert STATE in az.groups
+
+
+@pytest.mark.parametrize("leftover", ["NatGateways", "Addresses"])
+def test_missing_state_refuses_tagged_aws_job_egress(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, leftover: str
+) -> None:
+    def aws(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        assert args[1] in ("describe-nat-gateways", "describe-addresses")
+        assert "Name=tag:arena:managed-by,Values=arena-byoc-provisioner" in args
+        assert any("byoc-c0a1b" in arg for arg in args)
+        resources = {"NatGateways": [], "Addresses": [], leftover: [{"id": "left"}]}
+        return subprocess.CompletedProcess(args, 0, json.dumps(resources), "")
+
+    monkeypatch.setattr(aws_terraform, "run_aws", aws)
+    monkeypatch.setattr(aws_provider, "job_machines", lambda *_: [])
+    monkeypatch.setattr(get_provider("aws"), "remote_state_available", lambda _: False)
+    with pytest.raises(click.ClickException, match="eu-west-2"):
+        ClusterProvisioner().destroy(AWS, tmp_path, before_teardown=lambda: None)
+
+
+def test_missing_state_refuses_gcp_cloud_nat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def google(args: list[str], run: object) -> subprocess.CompletedProcess[str]:
+        assert args[:3] == ["compute", "routers", "list"]
+        assert "--filter=network ~ /arena-0a1b2c3d-vpc$" in args
+        routers = [
+            {
+                "name": name,
+                "region": "regions/us-central1",
+                "nats": [{"name": "job-nat"}],
+            }
+            for name in ("job-router", "job-router-2")
+        ]
+        return subprocess.CompletedProcess(args, 0, json.dumps(routers), "")
+
+    monkeypatch.setattr(gcp_gcloud, "run_gcloud", google)
+    monkeypatch.setattr(gcp_provider, "job_machines", lambda _: [])
+    monkeypatch.setattr(get_provider("gcp"), "remote_state_available", lambda _: False)
+    with pytest.raises(click.ClickException, match=r"charges in us-central1\."):
+        ClusterProvisioner().destroy(GCP, tmp_path, before_teardown=lambda: None)
+
+
+def test_missing_state_refuses_nebius_job_disks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def nebius(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if args[:4] == ["iam", "v2", "project", "list"]:
+            item = {
+                "metadata": {"id": "project-job", "name": "byoc-c3d4-eu-north1"},
+                "spec": {"region": "eu-north1"},
+            }
+        else:
+            assert args[:5] == ["compute", "disk", "list", "--parent-id", "project-job"]
+            item = {"metadata": {"id": "disk-job", "name": "byoc-job-1"}}
+        return subprocess.CompletedProcess(args, 0, json.dumps({"items": [item]}), "")
+
+    monkeypatch.setattr(nebius_terraform, "_run_nebius", nebius)
+    monkeypatch.setattr(nebius_provider, "job_instances", lambda _: [])
+    monkeypatch.setattr(
+        get_provider("nebius"), "remote_state_available", lambda _: False
+    )
+    with pytest.raises(click.ClickException, match="project-job"):
+        ClusterProvisioner().destroy(NEBIUS, tmp_path, before_teardown=lambda: None)

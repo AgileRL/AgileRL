@@ -132,6 +132,7 @@ class Subscription:
         self.calls: list[tuple[str, str | None]] = []
         self.writes: list[tuple[str, Any]] = []
         self.fault: tuple[str, str] | None = None
+        self.fault_region: str | None = None
         self.killed = False
 
     def answer(
@@ -150,7 +151,12 @@ class Subscription:
         )
         assert timeout is not None
         assert 0 < timeout <= (600 if wait else 60)
-        if self.fault and operation.startswith(self.fault[0]):
+        if (
+            self.fault
+            and operation.startswith(self.fault[0])
+            and self.fault_region
+            in (None, option(args, "--location") or option(args, "-l"))
+        ):
             failure = self.fault[1]
             if failure == "interrupt":
                 raise KeyboardInterrupt

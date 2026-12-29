@@ -20,6 +20,7 @@ from agilerl.byoc.provisioning.providers.azure.aks import (
 from agilerl.byoc.provisioning.providers.azure.az import require_az_login
 from agilerl.byoc.provisioning.providers.azure.jobs import delete_job_egress, job_egress
 from agilerl.byoc.provisioning.providers.azure.provisioner import require_azure_setup
+from agilerl.byoc.provisioning.providers.azure.quota import gpu_quota_regions
 from agilerl.byoc.provisioning.providers.azure.resources import group_id
 from agilerl.byoc.provisioning.providers.azure.spec import azure_id
 from agilerl.byoc.provisioning.providers.azure.state import (
@@ -31,6 +32,7 @@ from agilerl.byoc.provisioning.providers.base import (
     DestroyDeferred,
     DestroyExclusions,
     ManagedHost,
+    refuse_paid_leftovers,
 )
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import (
@@ -127,6 +129,7 @@ class AzureProvider(ManagedHost):
     cluster_address = "azurerm_kubernetes_cluster.arena"
     provisioned_addresses = (cluster_address,)
     cluster_outputs = staticmethod(cluster_outputs)
+    gpu_quota_regions = staticmethod(gpu_quota_regions)
     data_bucket_exists = staticmethod(data_bucket_exists)
     before_destroy = staticmethod(delete_job_egress)
 
@@ -189,6 +192,16 @@ class AzureProvider(ManagedHost):
         """Azure has no resources to adopt."""
         return {}
 
+    def destroy_warning(self, spec: ClusterSpec) -> str:
+        """Warn that retaining the data container does not keep Azure Files."""
+        if spec.azure_cloud().shared_filesystem.provision:
+            return "Azure Files and its contents will be deleted. "
+        return ""
+
+    def check_missing_state(self, spec: ClusterSpec) -> None:
+        """Refuse to leave paid job resources behind without Terraform state."""
+        refuse_paid_leftovers("Job NAT gateways or public IPs", list(job_egress(spec)))
+
     def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
         """Block teardown while the jobs group is busy or has foreign resources."""
         job_egress(spec)
@@ -216,10 +229,13 @@ class AzureProvider(ManagedHost):
         delete_storage_project: bool,
         delete_storage: bool,
         state_dir: Path,
-    ) -> None:
+        state_missing: bool = False,
+    ) -> bool:
         """Delete the dedicated state group last."""
-        if delete_storage:
-            StateStorage(spec).delete()
+        if not delete_storage:
+            return False
+        self.check_missing_state(spec)
+        return StateStorage(spec).delete(state_missing=state_missing)
 
 
 AZURE = AzureProvider()

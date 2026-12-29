@@ -223,6 +223,21 @@ def job_machines(
     ]
 
 
+def _job_filters(name_prefixes: tuple[str, ...]) -> list[str]:
+    return [
+        f"Name=tag:{PROVISIONER_TAG},Values={','.join(name_prefixes)}",
+        f"Name=tag:{MANAGED_BY_TAG},Values={MANAGED_BY}",
+    ]
+
+
+def has_job_egress(
+    name_prefixes: tuple[str, ...], region: str, run: AwsRun = subprocess.run
+) -> bool:
+    """Check for the same paid resources a managed destroy would remove."""
+    filters = _job_filters(name_prefixes)
+    return bool(_nat_gateways(filters, region, run) or _addresses(filters, region, run))
+
+
 def delete_job_leftovers(
     name_prefixes: tuple[str, ...], region: str, run: AwsRun = subprocess.run
 ) -> None:
@@ -241,10 +256,7 @@ def delete_job_leftovers(
     :param region: The job region.
     :param run: Subprocess runner.
     """
-    filters = [
-        f"Name=tag:{PROVISIONER_TAG},Values={','.join(name_prefixes)}",
-        f"Name=tag:{MANAGED_BY_TAG},Values={MANAGED_BY}",
-    ]
+    filters = _job_filters(name_prefixes)
     delete_security_groups(filters, region, run)
     delete_placement_groups(filters, region, run)
     delete_nat_gateways(filters, region, run)
@@ -311,8 +323,7 @@ def delete_placement_groups(filters: list[str], region: str, run: AwsRun) -> Non
         )
 
 
-def delete_nat_gateways(filters: list[str], region: str, run: AwsRun) -> None:
-    """Delete the NAT gateways in *region* that match *filters*, and wait until they are deleted."""
+def _nat_gateways(filters: list[str], region: str, run: AwsRun) -> list[dict[str, str]]:
     listed = run_aws_json(
         [
             "ec2",
@@ -327,7 +338,12 @@ def delete_nat_gateways(filters: list[str], region: str, run: AwsRun) -> None:
         ],
         run,
     )
-    gateways = listed["NatGateways"]
+    return listed["NatGateways"]
+
+
+def delete_nat_gateways(filters: list[str], region: str, run: AwsRun) -> None:
+    """Delete the NAT gateways in *region* that match *filters*, and wait until they are deleted."""
+    gateways = _nat_gateways(filters, region, run)
     if not gateways:
         return
     ids = [gateway["NatGatewayId"] for gateway in gateways]
@@ -361,8 +377,7 @@ def delete_nat_gateways(filters: list[str], region: str, run: AwsRun) -> None:
     )
 
 
-def release_addresses(filters: list[str], region: str, run: AwsRun) -> None:
-    """Release the Elastic IPs in *region* that match *filters*."""
+def _addresses(filters: list[str], region: str, run: AwsRun) -> list[dict[str, str]]:
     listed = run_aws_json(
         [
             "ec2",
@@ -376,7 +391,12 @@ def release_addresses(filters: list[str], region: str, run: AwsRun) -> None:
         ],
         run,
     )
-    for address in listed["Addresses"]:
+    return listed["Addresses"]
+
+
+def release_addresses(filters: list[str], region: str, run: AwsRun) -> None:
+    """Release the Elastic IPs in *region* that match *filters*."""
+    for address in _addresses(filters, region, run):
         delete_unless_gone(
             [
                 "ec2",

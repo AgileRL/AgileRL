@@ -19,6 +19,7 @@ from agilerl.byoc.provisioning.providers.azure.resources import (
 )
 from agilerl.byoc.provisioning.providers.base import (
     BeforeDestroy,
+    job_inventory_access,
     refuse_destroy_while_job_vms,
 )
 from agilerl.byoc.provisioning.spec import ClusterSpec
@@ -65,13 +66,18 @@ def _check_egress(spec: ClusterSpec, row: object, region: str, kind: str) -> str
 def job_egress(spec: ClusterSpec) -> dict[str, dict[str, str]]:
     """Refuse jobs and unknown resources, returning just owned NAT and IP IDs."""
     group = f"{spec.name}-jobs"
-    if not owned_group(spec, group):
-        return {}
+    with job_inventory_access("Microsoft.Resources/subscriptions/resourceGroups/read"):
+        if not owned_group(spec, group):
+            return {}
     sub = spec.azure_cloud().subscription_id
-    rows = az_list("resource list", sub, "--resource-group", group)
-    rows.extend(
-        az_list("capacity reservation group list", sub, "--resource-group", group)
-    )
+    with job_inventory_access(
+        "Microsoft.Resources/subscriptions/resourceGroups/resources/read"
+    ):
+        rows = az_list("resource list", sub, "--resource-group", group)
+    with job_inventory_access("Microsoft.Compute/capacityReservationGroups/read"):
+        rows.extend(
+            az_list("capacity reservation group list", sub, "--resource-group", group)
+        )
     jobs = set()
     regions: dict[str, dict[str, str]] = {}
     for row in rows:

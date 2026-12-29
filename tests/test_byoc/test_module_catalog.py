@@ -135,11 +135,11 @@ def publish_release(
         path.with_name(f"{path.name}.sig").write_bytes(sign(private, payload))
 
 
-def catalogue(world: World, version: str) -> tuple[str, ...]:
-    """Publish the Nebius module as *version* and return the flags that name the catalogue."""
+def catalogue(world: World, version: str, provider: str = "nebius") -> tuple[str, ...]:
+    """Publish the bundled module as *version* and return the flags that name the catalogue."""
     private = Ed25519PrivateKey.generate()
     root = world.root / "catalogue"
-    publish_release(root, private, "nebius", version)
+    publish_release(root, private, provider, version)
     public_key = world.root / "catalogue.pem"
     public_key.write_bytes(
         private.public_key().public_bytes(

@@ -25,6 +25,7 @@ from agilerl.byoc.provisioning.providers.base import (
     DestroyExclusions,
     ManagedHost,
     refuse_destroy_while_job_vms,
+    refuse_paid_leftovers,
 )
 from agilerl.byoc.provisioning.providers.gcp.gcloud import (
     ConfirmFn,
@@ -33,6 +34,7 @@ from agilerl.byoc.provisioning.providers.gcp.gcloud import (
     delete_terraform_state_bucket,
     ensure_terraform_state_bucket,
     job_machines,
+    job_nat_regions,
     regions_with_gpu_quota,
     require_gcloud_login,
     require_gcloud_tools,
@@ -223,6 +225,14 @@ class GcpProvider(ManagedHost):
         offered = [region.name for region in CLUSTER_DEFAULTS.providers["gcp"].regions]
         return regions_with_gpu_quota(project_id, offered)
 
+    def destroy_warning(self, spec: ClusterSpec) -> str:
+        """Return any extra warning for the destroy prompt."""
+        return ""
+
+    def check_missing_state(self, spec: ClusterSpec) -> None:
+        """Refuse to leave paid job resources behind without Terraform state."""
+        refuse_paid_leftovers("Cloud NAT gateways", job_nat_regions(spec))
+
     def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
         """Refuse while the provisioner's job VMs or reservations remain in the project."""
         refuse_destroy_while_job_vms(job_machines(spec), "the project")
@@ -272,10 +282,13 @@ class GcpProvider(ManagedHost):
         delete_storage_project: bool,
         delete_storage: bool,
         state_dir: Path,
-    ) -> None:
+        state_missing: bool = False,
+    ) -> bool:
         """Delete the state bucket with the storage."""
-        if delete_storage:
-            delete_terraform_state_bucket(spec)
+        if not delete_storage:
+            return False
+        delete_terraform_state_bucket(spec)
+        return not state_missing or not self.data_bucket_exists(spec)
 
 
 GCP = GcpProvider()

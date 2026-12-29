@@ -38,26 +38,53 @@ from agilerl.byoc.preflight import CheckStatus, PreflightCheck
 from agilerl.byoc.provisioning import provisioner
 from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
 from agilerl.byoc.provisioning.kubectl import apply_manifests
-from agilerl.byoc.provisioning.module_catalog import ModulePin, write_module_pin
+from agilerl.byoc.provisioning.module_catalog import (
+    ModulePin,
+    read_module_pin,
+    write_module_pin,
+)
 from agilerl.byoc.provisioning.providers.aws import provider as aws_provider
 from agilerl.byoc.provisioning.providers.aws.cilium import (
     CILIUM_CHART_VERSION,
     upgrade_cilium,
 )
 from agilerl.byoc.provisioning.providers.base import refuse_destroy_while_job_vms
+from agilerl.byoc.provisioning.providers.gcp import gcloud
 from agilerl.byoc.provisioning.providers.nebius.provider import NebiusProvider
 from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import ClusterOutputs, TerraformRunner
 from agilerl.cli import main
-from agilerl.exceptions import ArenaConflictError
+from agilerl.client import ArenaClient
+from agilerl.exceptions import ArenaAPIError, ArenaConflictError
 from tests.arena_views import AGENT, DATASET, DATASET_VIEW, ESCAPED, RAW
 
 from .azure_cli import NAMESPACES, ROLE, SUB, TENANT, Subscription
+from .azure_world import (
+    DATA as AZ_DATA,
+)
+from .azure_world import (
+    HOME,
+    KEPT,
+    WEST,
+    AzureWorld,
+)
+from .azure_world import (
+    KEY as AZ_KEY,
+)
+from .azure_world import (
+    STATE as AZ_STATE,
+)
+from .azure_world import (
+    job as azure_job,
+)
+from .azure_world import (
+    outputs as azure_outputs,
+)
 from .nebius_world import World
 from .test_aws_cilium_agents import NEW, OLD
 from .test_aws_cilium_upgrade import FakeHelmCluster
-from .test_module_catalog import catalogue
+from .test_module_catalog import MOST_REGIONS, catalogue
 from .test_provisioned_cluster_spec import AWS_SPEC, AZURE_SPEC, GCP_SPEC, NEBIUS_SPEC
 
 CLUSTER = "01JF8Z5R2M3N4P5Q6R7S8T9V0W"
@@ -1659,20 +1686,18 @@ def destroys(
             state_dir: Path,
             delete_storage: bool,
             before_teardown: Callable[[], None],
-        ) -> bool:
-            if seen.found_state:
-                before_teardown()
-            # Recorded once Terraform would delete, so a refused teardown leaves no call.
+            delete_items: Callable[[], None],
+        ) -> provisioner.DestroyResult:
+            refuse_destroy_while_job_vms(seen.job_vms, "the project")
+            before_teardown()
+            delete_items()
             seen.calls.append((spec, state_dir, delete_storage))
-            return seen.found_state
+            return provisioner.DestroyResult(
+                found_state=seen.found_state,
+                storage_deleted=delete_storage and not seen.bucket_exists,
+            )
 
     monkeypatch.setattr(cloud, "cluster_provisioner", lambda *_: Provisioner())
-    monkeypatch.setattr(cloud, "data_bucket_exists", lambda _spec: seen.bucket_exists)
-    monkeypatch.setattr(
-        cloud,
-        "refuse_while_job_vms",
-        lambda _spec: refuse_destroy_while_job_vms(seen.job_vms, "the project"),
-    )
     monkeypatch.chdir(tmp_path)
     serve_spec(arena)
     return seen
@@ -1727,7 +1752,7 @@ def test_destroy_with_delete_storage_deletes_the_buckets(
 
 
 @pytest.mark.parametrize("delete_storage", [False, True])
-def test_destroy_again_after_a_finished_destroy_says_it_is_already_destroyed(
+def test_destroy_again_disables_and_reports_missing_state(
     arena: FakeArena, destroys: Destroys, delete_storage: bool
 ) -> None:
     destroys.found_state = False
@@ -1737,15 +1762,10 @@ def test_destroy_again_after_a_finished_destroy_says_it_is_already_destroyed(
 
     assert result.exit_code == 0, result.output
     output = " ".join(result.output.split())
-    assert (
-        "Cluster 'acme-gpu-0a1b2c3d' is already destroyed (Terraform state "
-        "bucket 'acme-gpu-0a1b2c3d-tfstate' does not exist)."
-    ) in output
-    leftovers = "Cleaned up remaining storage resources from an earlier destroy."
-    assert (leftovers in output) is delete_storage
+    assert "No Terraform state was found for 'acme-gpu-0a1b2c3d'." in output
     assert "Deleted data bucket" not in output
     assert "Kept" not in output
-    assert ("POST", f"clusters/{CLUSTER}/disable") not in arena.paths()
+    assert arena.paths().count(("POST", f"clusters/{CLUSTER}/disable")) == 1
 
 
 def test_delete_storage_without_state_records_the_storage_kept_while_the_bucket_exists(
@@ -3357,3 +3377,773 @@ def test_only_azure_terraform_filters_inherited_arm_auth(
     assert calls == [{} if azure else inherited] * 2
     runner.initialize(work, ClusterSpec.from_dict(GCP_SPEC))
     assert calls[-1] == inherited
+
+
+AZ_PATH = f"clusters/{CLUSTER}"
+AZ_SPEC = ("GET", AZ_PATH + "/provision/spec")
+AZ_PUT = ("PUT", AZ_PATH + "/provision/job-regions")
+AZ_INSTALL = ("POST", AZ_PATH + "/provision/install")
+AZ_DISABLE = ("POST", AZ_PATH + "/disable")
+AZ_ITEMS = ("DELETE", AZ_PATH + "/stored-items")
+AZ_RECORD = ("POST", AZ_PATH + "/provision/destroyed")
+AZ_REMOVE = ("DELETE", AZ_PATH)
+
+
+def azure_registration(region: str) -> dict[str, Any]:
+    return {
+        "name": "acme",
+        "provider": {
+            "provider": "azure",
+            "region": region,
+            "tenantId": TENANT,
+            "subscriptionId": SUB,
+            "edgeSourceRanges": ["203.0.113.0/24"],
+        },
+    }
+
+
+def test_azure_discovery_and_registration_agree_even_for_new_regions(
+    azure_arena: FakeArena, subscription: AzureWorld, tmp_path: Path
+) -> None:
+    api = azure_arena
+    listed = [
+        {
+            "provider": "azure",
+            "regions": [
+                {"name": r, "defaultGpuInstanceType": f"gpu{i}"}
+                for i, r in enumerate(MOST_REGIONS)
+            ],
+            "defaultGpuInstanceType": None,
+            "gpuInstanceTypes": [],
+            "jobVmCacheDiskGib": 750,
+        }
+    ]
+    api.routes[("GET", "clusters/providers")] = listed
+    api.routes[("POST", "clusters")] = lambda _: httpx.Response(
+        201, json=registered("azure")
+    )
+    assert (
+        json.loads(CliRunner().invoke(main, ["--json", "clusters", "providers"]).stdout)
+        == listed
+    )
+    table = run("providers")
+    assert table.exit_code == 0, table.output
+    assert sorted(MOST_REGIONS, key=table.output.index) == MOST_REGIONS
+    with ArenaClient() as client:
+        assert client.request("GET", "clusters/providers") == listed
+        for region in MOST_REGIONS:
+            body = azure_registration(region)
+            assert (
+                client.request("POST", "clusters", json=body)["provision"]["provider"]
+                == "azure"
+            )
+            result = run("register", "-f", write(tmp_path, body))
+            assert result.exit_code == 0, result.output
+            assert f"arena clusters create {CLUSTER}" in " ".join(result.output.split())
+            assert api.calls[-2:] == [("POST", "clusters", {}, body)] * 2
+    assert not subscription.calls
+
+
+def test_register_help_lists_offered_providers(azure_offered: bool) -> None:
+    result = run("register", "--help")
+    assert result.exit_code == 0, result.output
+    providers = "nebius, aws, gcp, azure" if azure_offered else "nebius, aws, gcp"
+    assert f"provider ({providers})" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("invalid", [{"provider": "unknown"}, {"registration": {}}])
+def test_spec_errors_list_only_offered_providers(
+    azure_offered: bool, azure_arena: FakeArena, invalid: dict[str, Any]
+) -> None:
+    serve_spec(azure_arena, {**azure_account_spec(), **invalid})
+    result = run("create", CLUSTER, "--yes")
+    assert result.exit_code == 1, result.output
+    assert "nebius, aws" in " ".join(result.output.split())
+    assert "gcp" in result.output
+    assert ("azure" in result.output.lower()) is azure_offered
+
+
+@pytest.mark.parametrize(
+    "field", ["provider", "region", "tenantId", "subscriptionId", "subnetId"]
+)
+def test_azure_registration_preserves_server_errors_when_hidden_or_invalid(
+    azure_arena: FakeArena, subscription: AzureWorld, tmp_path: Path, field: str
+) -> None:
+    api = azure_arena
+    api.routes[("GET", "clusters/providers")] = []
+    assert (
+        json.loads(CliRunner().invoke(main, ["--json", "clusters", "providers"]).stdout)
+        == []
+    )
+    body = azure_registration(HOME)
+    if field != "provider":
+        body["provider"][field] = "wrong"
+    error = {
+        "error": "bad_request",
+        "description": f"invalid provider.{field}",
+        "field": f"provider.{field}",
+    }
+    api.routes[("POST", "clusters")] = lambda _: httpx.Response(400, json=error)
+    with (
+        ArenaClient() as client,
+        pytest.raises(ArenaAPIError, match="invalid") as caught,
+    ):
+        client.request("POST", "clusters", json=body)
+    assert caught.value.status_code == 400
+    assert caught.value.body == error
+    result = run("register", "-f", write(tmp_path, body))
+    assert result.exit_code == 1
+    assert error["description"] in result.output
+    assert api.calls[-2:] == [("POST", "clusters", {}, body)] * 2
+    assert not subscription.calls
+
+
+def test_hidden_azure_health_needs_no_cloud_login(
+    azure_arena: FakeArena, subscription: AzureWorld
+) -> None:
+    azure_arena.routes[("GET", AZ_PATH + "/health")] = {"checks": []}
+    assert run("health", CLUSTER).exit_code == 0
+    assert not subscription.calls
+
+
+def test_newer_azure_spec_asks_for_a_cli_upgrade(
+    azure_arena: FakeArena, subscription: AzureWorld
+) -> None:
+    raw = azure_account_spec()
+    raw["azure"]["future"] = True
+    serve_spec(azure_arena, raw)
+    result = run("create", CLUSTER, "--yes")
+    assert "Upgrade the Arena CLI" in result.output
+    assert not subscription.calls
+
+
+def test_old_azure_module_never_reaches_quota_or_terraform(
+    azure_arena: FakeArena, subscription: AzureWorld
+) -> None:
+    result = run("create", CLUSTER, "--yes", "--module-version", "1.1.2")
+    assert result.exit_code == 1
+    assert "1.2.0" in result.output
+    assert "zone" in result.output.lower()
+    assert "admin" not in result.output.lower()
+    assert not subscription.queries
+    assert not subscription.tf
+
+
+def azure_training(api: FakeArena, connected: bool = False) -> None:
+    api.routes[("GET", AZ_PATH)] = {
+        **CLUSTER_VIEW,
+        "provider": "azure",
+        "role": "training",
+        "status": "Connected" if connected else "Pending",
+    }
+
+
+def test_azure_offline_create_refetches_before_apply_and_retries_install(
+    azure_arena: FakeArena, subscription: AzureWorld, tmp_path: Path
+) -> None:
+    api = azure_arena
+    az = subscription
+    azure_training(api)
+    az.quota(WEST)
+    az.values = azure_outputs()
+    raw = azure_account_spec()
+    raw["azure"] = {
+        **raw["azure"],
+        "regions": [HOME, WEST],
+        "system_single_zone": False,
+    }
+
+    def add(_body: object) -> httpx.Response:
+        serve_spec(api, raw)
+        return httpx.Response(204)
+
+    api.routes[AZ_PUT] = add
+    api.routes[AZ_INSTALL] = lambda _: httpx.Response(503, json={"error": "not ready"})
+    out = tmp_path / "out"
+    args = ("create", CLUSTER, "--yes", "--output-dir", str(out))
+    result = run(*args)
+    assert result.exit_code == 1, result.output
+    assert f"arena clusters create {CLUSTER}" in " ".join(result.output.split())
+    assert [body for method, _, _, body in api.calls if method == "PUT"] == [
+        {"jobRegions": [HOME, WEST]}
+    ]
+    assert api.paths().count(AZ_SPEC) == 2
+    assert az.inputs["regions"] == [HOME, WEST]
+    assert az.inputs["edge_node"] is False
+    assert "system_single_zone" not in az.inputs
+    assert api.calls[-1] == (
+        *AZ_INSTALL,
+        {},
+        {
+            "gatewayApiParentRefs": None,
+            "kubeSystemUid": UID,
+            "azure": azure_outputs()["job_network"],
+        },
+    )
+    pin = read_module_pin(out / "terraform")
+    assert pin
+    assert az.blobs
+    assert not any(cmd[0] == "destroy" for cmd in az.tf)
+    api.routes[AZ_INSTALL] = {"install": INSTALL}
+
+    def install(_body: object) -> httpx.Response:
+        azure_training(api, connected=True)
+        return httpx.Response(200, content=package({}))
+
+    api.routes[("POST", AZ_PATH + "/install-package")] = install
+    retry = run(*args)
+    assert retry.exit_code == 0, retry.output
+    assert len(az.installs) == 1
+    assert not any(
+        "kind: Secret" in text or '"kind": "Secret"' in text for text in az.applied
+    )
+    assert api.paths().count(AZ_PUT) == 1
+    assert read_module_pin(out / "terraform") == pin
+
+
+def test_azure_connected_keeps_operator_credentials_and_names_additions(
+    azure_arena: FakeArena, subscription: AzureWorld
+) -> None:
+    azure_training(azure_arena, connected=True)
+    subscription.quota("uksouth")
+    subscription.quota(WEST)
+    result = run("create", CLUSTER, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "uksouth" in result.output
+    assert WEST in result.output
+    assert "offline" in result.output.lower()
+    assert {method for method, _ in azure_arena.paths()} == {"GET"}
+    assert subscription.inputs["regions"] == [HOME]
+    assert not subscription.installs
+    assert not subscription.applied
+
+
+@pytest.fixture
+def one_region_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate a lower limit without changing the stored cluster or its module."""
+    providers = CLUSTER_DEFAULTS.providers
+    monkeypatch.setitem(
+        providers, "azure", replace(providers["azure"], max_job_regions=1)
+    )
+
+
+@pytest.mark.usefixtures("one_region_limit")
+def test_azure_append_uses_the_shared_region_limit(
+    azure_arena: FakeArena, subscription: AzureWorld
+) -> None:
+    subscription.quota(WEST)
+    result = run("create", CLUSTER, "--yes")
+    assert result.exit_code == 1, result.output
+    assert "at most 1 " in result.output
+    assert AZ_PUT not in azure_arena.paths()
+    assert not subscription.tf
+    assert not subscription.writes
+
+
+@pytest.mark.usefixtures("one_region_limit")
+@pytest.mark.parametrize("connected", [False, True])
+def test_azure_upgrade_above_current_region_limit_keeps_stored_networks(
+    azure_arena: FakeArena, subscription: AzureWorld, world: World, connected: bool
+) -> None:
+    azure_training(azure_arena, connected=connected)
+    subscription.quota("uksouth")
+    azure_arena.routes[AZ_INSTALL] = {"install": INSTALL}
+
+    def install(_body: object) -> httpx.Response:
+        azure_training(azure_arena, connected=True)
+        return httpx.Response(200, content=package({}))
+
+    azure_arena.routes[("POST", AZ_PATH + "/install-package")] = install
+    raw = azure_account_spec()
+    raw["azure"]["regions"] = [WEST, HOME]
+    serve_spec(azure_arena, raw)
+    subscription.values = azure_outputs()
+    out = world.root / "out"
+    module_pin(out / "terraform", "azure", "1.2.0")
+    result = run(
+        "create",
+        CLUSTER,
+        "--yes",
+        "--output-dir",
+        str(out),
+        "--module-version",
+        "1.3.0",
+        *catalogue(world, "1.3.0", "azure"),
+    )
+    assert result.exit_code == 0, result.output
+    pin = read_module_pin(out / "terraform")
+    assert pin
+    assert pin.version == "1.3.0"
+    assert "skipping" in result.output.lower()
+    assert not subscription.queries
+    assert AZ_PUT not in azure_arena.paths()
+    assert subscription.inputs["regions"] == [WEST, HOME]
+
+
+@pytest.mark.usefixtures("one_region_limit")
+def test_azure_destroy_above_current_region_limit(
+    azure_destroy: FakeArena, subscription: AzureWorld
+) -> None:
+    raw = azure_account_spec()
+    raw["azure"]["regions"] = [HOME, WEST]
+    serve_spec(azure_destroy, raw)
+    result = run("destroy", CLUSTER, "--yes")
+    assert result.exit_code == 0, result.output
+    assert AZ_RECORD in azure_destroy.paths()
+    assert AZ_PUT not in azure_destroy.paths()
+    assert subscription.addresses == list(KEPT)
+
+
+@pytest.mark.parametrize("size", [1, 52, 53])
+def test_azure_append_preserves_stored_order_and_refuses_region_54(
+    azure_arena: FakeArena, subscription: AzureWorld, size: int
+) -> None:
+    api = azure_arena
+    raw = azure_account_spec()
+    stored = [HOME, *[r for r in MOST_REGIONS if r != HOME][: size - 1]]
+    raw["azure"] = {**raw["azure"], "regions": stored}
+    serve_spec(api, raw)
+    subscription.quota(WEST)
+    subscription.quota("uksouth", limit=int(size == 1))
+    api.routes[AZ_PUT] = lambda _: httpx.Response(500, json={"error": "PUT refused"})
+    result = run("create", CLUSTER, "--yes")
+    assert result.exit_code == 1
+    puts = [body for method, _, _, body in api.calls if method == "PUT"]
+    if size == 53:
+        assert not puts
+        assert "53" in result.output
+    else:
+        assert puts == [
+            {"jobRegions": stored + (["uksouth"] if size == 1 else []) + [WEST]}
+        ]
+        assert "PUT refused" in result.output
+    assert not subscription.tf
+    assert not subscription.writes
+
+
+def test_failed_azure_refetch_stops_before_apply(
+    azure_arena: FakeArena, subscription: AzureWorld
+) -> None:
+    subscription.quota(WEST)
+
+    def add(_body: object) -> httpx.Response:
+        azure_arena.routes[AZ_SPEC] = lambda _: httpx.Response(
+            500, json={"error": "refetch refused"}
+        )
+        return httpx.Response(204)
+
+    azure_arena.routes[AZ_PUT] = add
+    result = run("create", CLUSTER, "--yes")
+    assert "refetch refused" in result.output
+    assert azure_arena.paths().count(AZ_PUT) == 1
+    assert not subscription.tf
+
+
+@pytest.mark.parametrize("operation", ["vm list-skus", "vm list-usage"])
+@pytest.mark.parametrize("failure", ["denied", "malformed", "timeout", "empty"])
+def test_azure_incomplete_quota_never_puts_partial_results(
+    azure_arena: FakeArena, subscription: AzureWorld, operation: str, failure: str
+) -> None:
+    subscription.quota("uksouth")
+    subscription.fault = (operation, failure)
+    subscription.fault_region = "westus3"
+    result = run("create", CLUSTER, "--yes")
+    assert result.exit_code == 1
+    assert f"az {operation}" in result.output
+    assert "westus3" in result.output
+    assert "private-reply" not in result.output
+    assert AZ_PUT not in azure_arena.paths()
+    assert not subscription.tf
+
+
+def test_azure_raw_outputs_never_install_or_grant(
+    azure_arena: FakeArena, subscription: AzureWorld
+) -> None:
+    result = run("outputs", CLUSTER)
+    assert result.exit_code == 0, result.output
+    assert AZ_DATA in result.output
+    assert not subscription.config
+    assert not subscription.writes
+
+
+@pytest.fixture
+def azure_destroy(azure_arena: FakeArena, subscription: AzureWorld) -> FakeArena:
+    (subscription.programs / "kubelogin").unlink()
+    azure_arena.routes.update(
+        {AZ_DISABLE: {}, AZ_ITEMS: 204, AZ_RECORD: {}, AZ_REMOVE: 204}
+    )
+    return azure_arena
+
+
+@pytest.mark.parametrize("delete", [True, False])
+@pytest.mark.parametrize("remote", [True, False])
+@pytest.mark.parametrize("items", [True, False])
+def test_azure_job_blocks_even_without_state(
+    azure_destroy: FakeArena,
+    subscription: AzureWorld,
+    delete: bool,
+    remote: bool,
+    items: bool,
+) -> None:
+    if not items:
+        serve_spec(azure_destroy, azure_account_spec())
+    if not remote:
+        subscription.blobs.clear()
+    subscription.jobs.append(azure_job(name="still-running", location="uksouth"))
+    result = run("destroy", CLUSTER, "--yes", *(["--delete-storage"] if delete else []))
+    assert result.exit_code == 1
+    assert "still-running" in result.output
+    assert azure_destroy.paths() == [AZ_SPEC]
+    assert not subscription.writes
+    assert all(cmd[0] != "destroy" for cmd in subscription.tf)
+
+
+@pytest.mark.parametrize("fault", ["late-job", "detach", "live"])
+def test_azure_refuses_new_activity_before_terraform_destroy(
+    azure_destroy: FakeArena, subscription: AzureWorld, fault: str
+) -> None:
+    api = azure_destroy
+    if fault == "late-job":
+
+        def disable(_body: object) -> httpx.Response:
+            subscription.jobs.append(azure_job(name="late-job"))
+            return httpx.Response(200, json={})
+
+        api.routes[AZ_DISABLE] = disable
+    elif fault == "detach":
+        raw = azure_account_spec()
+        raw["azure"] = {**raw["azure"], "regions": [HOME, WEST]}
+        api.routes[AZ_SPEC] = spec_view(
+            {"count": 1, "live": 1, "items": [LIVE]}, raw_spec=raw
+        )
+        subscription.pair()
+        subscription.stuck = True
+    else:
+        refuse_disable_for_live_work(api)
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 1, result.output
+    assert AZ_DISABLE in api.paths()
+    if fault == "live":
+        assert AZ_ITEMS not in api.paths()
+        assert LIVE_WORK in " ".join(result.output.split())
+    if fault == "late-job":
+        assert AZ_ITEMS not in api.paths()
+        assert "late-job" in result.output
+    if fault == "detach":
+        assert AZ_ITEMS in api.paths()
+        assert subscription.jobs
+    if AZ_ITEMS in api.paths():
+        assert re.search(
+            r"cannot be restored|irreversible|cannot be undone",
+            result.output,
+            re.IGNORECASE,
+        )
+    assert AZ_RECORD not in api.paths()
+    assert AZ_REMOVE not in api.paths()
+    assert all(cmd[0] != "destroy" for cmd in subscription.tf)
+
+
+def test_azure_storage_in_use_stops_before_changes(
+    azure_destroy: FakeArena, subscription: AzureWorld
+) -> None:
+    azure_destroy.routes[AZ_SPEC] = spec_view(
+        storage_in_use="in use by org", raw_spec=azure_account_spec()
+    )
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert "in use by org" in result.output
+    assert not subscription.tf
+    assert azure_destroy.paths() == [AZ_SPEC]
+
+
+def test_azure_prompt_warns_that_files_go_away_even_while_blobs_stay(
+    subscription: AzureWorld,
+) -> None:
+    raw = azure_account_spec()
+    raw["azure"] = {**raw["azure"], "shared_filesystem": {"provision": True}}
+    prompt = cloud.destroy_prompt(ClusterSpec.from_dict(raw), False)
+    assert re.search(r"files|file system", prompt, re.IGNORECASE)
+    assert AZ_DATA in prompt
+    assert AZ_STATE in prompt
+
+
+def test_azure_default_destroy_then_delete_storage(
+    azure_destroy: FakeArena, subscription: AzureWorld
+) -> None:
+    az = subscription
+    api = azure_destroy
+    az.addresses += [
+        "azurerm_storage_share.shared[0]",
+        "azurerm_storage_account.files[0]",
+        "azurerm_federated_identity_credential.operator",
+    ]
+    result = run("destroy", CLUSTER, "--yes")
+    assert result.exit_code == 0, result.output
+    assert az.addresses == list(KEPT)
+    assert az.data
+    assert AZ_STATE in az.groups
+    assert not az.writes
+    assert api.paths() == [AZ_SPEC, AZ_DISABLE, AZ_RECORD]
+    assert api.calls[-1][-1] == {"storageDeleted": False}
+    assert "Destroyed (storage kept)" in result.output
+
+    def record(body: object) -> httpx.Response:
+        assert body == {"storageDeleted": True}
+        assert not az.addresses
+        assert not az.data
+        assert AZ_STATE not in az.groups
+        return httpx.Response(200, json={})
+
+    api.routes[AZ_RECORD] = record
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 0, result.output
+    assert api.paths()[-5:] == [AZ_SPEC, AZ_DISABLE, AZ_ITEMS, AZ_RECORD, AZ_REMOVE]
+    assert [op for op, _ in az.writes] == ["group delete"]
+
+
+@pytest.mark.parametrize("data", [True, False])
+def test_azure_missing_state_checks_data_before_recording_or_removing(
+    azure_destroy: FakeArena, subscription: AzureWorld, data: bool
+) -> None:
+    serve_spec(azure_destroy, azure_account_spec())
+    subscription.blobs.clear()
+    subscription.data = data
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 0, result.output
+    assert not subscription.tf
+    if data:
+        assert AZ_DATA in result.output
+        assert "rerun" in result.output
+        assert not subscription.writes
+        assert AZ_STATE in subscription.groups
+        assert AZ_REMOVE not in azure_destroy.paths()
+        assert azure_destroy.calls[-1] == (*AZ_RECORD, {}, {"storageDeleted": False})
+    else:
+        assert AZ_STATE not in subscription.groups
+        assert azure_destroy.calls[-2] == (*AZ_RECORD, {}, {"storageDeleted": True})
+        assert azure_destroy.paths()[-1] == AZ_REMOVE
+
+
+def test_azure_partial_destroy_keeps_state_and_registration_until_retry(
+    azure_destroy: FakeArena, subscription: AzureWorld
+) -> None:
+    serve_spec(azure_destroy, azure_account_spec())
+    subscription.fault = ("group delete", "denied")
+    args = ("destroy", CLUSTER, "--yes", "--delete-storage")
+    result = run(*args)
+    assert result.exit_code == 1
+    assert not subscription.data
+    assert AZ_STATE in subscription.groups
+    assert AZ_RECORD not in azure_destroy.paths()
+    assert AZ_REMOVE not in azure_destroy.paths()
+    subscription.fault = None
+    result = run(*args)
+    assert result.exit_code == 0, result.output
+    assert AZ_STATE not in subscription.groups
+    assert azure_destroy.paths()[-2:] == [AZ_RECORD, AZ_REMOVE]
+
+
+@pytest.mark.parametrize("version", ["1.1.2", "1.3.0"])
+def test_azure_signed_catalogue_respects_the_zone_floor(
+    azure_arena: FakeArena, subscription: AzureWorld, world: World, version: str
+) -> None:
+    azure_training(azure_arena, connected=True)
+    out = world.root / "out"
+    result = run(
+        "create",
+        CLUSTER,
+        "--yes",
+        "--output-dir",
+        str(out),
+        *catalogue(world, version, "azure"),
+    )
+    pin = read_module_pin(out / "terraform")
+    if version == "1.1.2":
+        assert result.exit_code == 1
+        assert "zone" in result.output.lower()
+        assert not subscription.tf
+        assert not subscription.queries
+        assert pin is None
+    else:
+        assert result.exit_code == 0, result.output
+        assert pin
+        assert pin.version == version
+
+
+def test_azure_quota_loss_never_prunes_stored_networks(
+    azure_arena: FakeArena, subscription: AzureWorld
+) -> None:
+    azure_training(azure_arena, connected=True)
+    raw = azure_account_spec()
+    raw["azure"] = {**raw["azure"], "regions": [WEST, HOME]}
+    serve_spec(azure_arena, raw)
+    subscription.values = azure_outputs()
+    result = run("create", CLUSTER, "--yes")
+    assert result.exit_code == 0, result.output
+    assert AZ_PUT not in azure_arena.paths()
+    assert subscription.inputs["regions"] == [WEST, HOME]
+
+
+@pytest.mark.parametrize("fault", ["denied", "malformed", "timeout", "empty"])
+def test_azure_lost_state_and_unknown_data_never_report_success(
+    azure_destroy: FakeArena, subscription: AzureWorld, fault: str
+) -> None:
+    serve_spec(azure_destroy, azure_account_spec())
+    subscription.blobs.clear()
+    subscription.fault = ("storage container-rm list", fault)
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 1
+    assert "az storage" in result.output
+    assert AZ_STATE in subscription.groups
+    assert AZ_RECORD not in azure_destroy.paths()
+    assert AZ_REMOVE not in azure_destroy.paths()
+    assert not subscription.writes
+
+
+def test_azure_no_state_and_empty_owned_group_can_finish(
+    azure_destroy: FakeArena, subscription: AzureWorld
+) -> None:
+    serve_spec(azure_destroy, azure_account_spec())
+    subscription.accounts.clear()
+    subscription.containers.clear()
+    subscription.blobs.clear()
+    subscription.data = False
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 0, result.output
+    assert [op for op, _ in subscription.writes] == ["group delete"]
+    assert azure_destroy.paths()[-2:] == [AZ_RECORD, AZ_REMOVE]
+
+
+@pytest.mark.parametrize("key", ["resourceType", "name", "family"])
+@pytest.mark.parametrize("value", [None, "  ", 12])
+def test_malformed_sku_stops_all_region_additions(
+    azure_arena: FakeArena, subscription: AzureWorld, key: str, value: object
+) -> None:
+    subscription.quota("uksouth")
+    subscription.quota(WEST)
+    sku = subscription.skus[WEST][0]
+    if value is None:
+        del sku[key]
+    else:
+        sku[key] = value
+    result = run("create", CLUSTER, "--yes")
+    assert result.exit_code == 1
+    assert WEST in result.output
+    assert "az vm list-skus" in result.output
+    assert AZ_PUT not in azure_arena.paths()
+    assert not subscription.tf
+
+
+def test_state_written_after_missing_probe_blocks_group_deletion(
+    azure_destroy: FakeArena, subscription: AzureWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_spec(azure_destroy, azure_account_spec())
+    subscription.blobs.clear()
+    subscription.data = False
+    storage = subscription.storage
+
+    def concurrent_write(
+        op: str, args: list[str], name: str | None, rg: str | None
+    ) -> object:
+        result = storage(op, args, name, rg)
+        if op == "storage blob exists":
+            subscription.blobs.append(AZ_KEY)
+        return result
+
+    monkeypatch.setattr(subscription, "storage", concurrent_write)
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 1, result.output
+    assert subscription.blobs == [AZ_KEY]
+    assert not subscription.writes
+    assert AZ_RECORD not in azure_destroy.paths()
+    assert AZ_REMOVE not in azure_destroy.paths()
+
+
+def test_no_state_still_stops_on_live_work(
+    azure_destroy: FakeArena, subscription: AzureWorld
+) -> None:
+    serve_spec(azure_destroy, azure_account_spec())
+    refuse_disable_for_live_work(azure_destroy)
+    subscription.blobs.clear()
+    subscription.data = False
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 1
+    assert LIVE_WORK in " ".join(result.output.split())
+    assert azure_destroy.paths() == [AZ_SPEC, AZ_DISABLE]
+    assert not subscription.writes
+
+
+def test_job_during_disable_blocks_item_deletion_even_without_state(
+    azure_destroy: FakeArena, subscription: AzureWorld
+) -> None:
+    subscription.blobs.clear()
+
+    def disable(_body: object) -> httpx.Response:
+        subscription.jobs.append(azure_job(name="late-job"))
+        return httpx.Response(200, json={})
+
+    azure_destroy.routes[AZ_DISABLE] = disable
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 1
+    assert "late-job" in result.output
+    assert azure_destroy.paths() == [AZ_SPEC, AZ_DISABLE]
+    assert not subscription.writes
+
+
+@pytest.mark.parametrize("delete", [False, True])
+@pytest.mark.parametrize("data", [False, True])
+def test_missing_state_refuses_paid_azure_egress(
+    azure_destroy: FakeArena, subscription: AzureWorld, delete: bool, data: bool
+) -> None:
+    raw = azure_account_spec()
+    raw["azure"]["regions"] = [HOME, WEST]
+    serve_spec(azure_destroy, raw)
+    subscription.blobs.clear()
+    subscription.data = data
+    subscription.pair()
+    flags = ("--delete-storage",) if delete else ()
+    result = run("destroy", CLUSTER, "--yes", *flags)
+    assert result.exit_code == 1, result.output
+    assert WEST in result.output
+    assert "restore" in result.output.lower()
+    assert "Terraform state" in result.output
+    assert not subscription.writes
+    assert AZ_RECORD not in azure_destroy.paths()
+
+
+def test_retained_data_outcome_survives_concurrent_container_removal(
+    azure_destroy: FakeArena, subscription: AzureWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_spec(azure_destroy, azure_account_spec())
+    subscription.blobs.clear()
+    storage = subscription.storage
+
+    def remove_data(
+        op: str, args: list[str], name: str | None, rg: str | None
+    ) -> object:
+        result = storage(op, args, name, rg)
+        if op == "storage container-rm list" and rg == AZ_DATA:
+            subscription.data = False
+        return result
+
+    monkeypatch.setattr(subscription, "storage", remove_data)
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 0, result.output
+    assert AZ_STATE in subscription.groups
+    assert azure_destroy.calls[-1] == (*AZ_RECORD, {}, {"storageDeleted": False})
+    assert AZ_REMOVE not in azure_destroy.paths()
+
+
+def test_destroy_retry_names_the_required_gcp_inventory_permission(
+    azure_destroy: FakeArena, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve_spec(azure_destroy, GCP_SPEC)
+
+    def denied(args: list[str], run: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 1, "", "permission denied")
+
+    monkeypatch.setattr(gcloud, "run_gcloud", denied)
+    result = run("destroy", CLUSTER, "--yes", "--delete-storage")
+    assert result.exit_code == 1
+    assert "compute.instances.list" in result.output
+    assert "rerun" in result.output.lower()
+    assert azure_destroy.paths() == [AZ_SPEC]
