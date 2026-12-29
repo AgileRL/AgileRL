@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import traceback
 from collections.abc import Callable
@@ -26,6 +27,7 @@ from agilerl.client import MAX_RATE_LIMIT_RETRIES, ArenaClient
 from agilerl.exceptions import ArenaAPIError
 from agilerl.sdk import Arena
 from tests.arena_views import DATASET_VIEW, ENV_VERSION_VIEW, ENVIRONMENT_VIEW
+from tests.test_client import use_transport
 
 NO_LIMITS = {"max_concurrency": None, "max_output_tokens": None}
 
@@ -2201,3 +2203,71 @@ def test_an_unknown_left_out_reason_keeps_its_code(
     lines = left_out_lines(monkeypatch, route, page, {"new_reason": count})
 
     assert line in lines
+
+
+@pytest.mark.parametrize("renew", [False, True], ids=["first-url", "renewed-url"])
+def test_sdk_detailed_http_logging_never_records_a_signed_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    renew: bool,
+) -> None:
+    monkeypatch.setattr(cli_datasets, "SINGLE_UPLOAD_LIMIT_BYTES", 8)
+    fake = FakeArena(
+        "presigned", answers={"part 1": [EXPIRED_403, None]} if renew else None
+    )
+    with client_for(fake) as client:
+        for logger in ("httpx", "httpcore", "urllib3"):
+            caplog.set_level(logging.DEBUG, logger=logger)
+        Arena(client).datasets.upload(
+            AGENT, write_file(tmp_path), name="big", kind="sft"
+        )
+
+    sent = fake.of("part 1")
+    assert len(sent) == (2 if renew else 1)
+    assert all(SIGNATURE in str(request.url) for request in sent)
+    for record in caplog.records:
+        text = f"{record.getMessage()} {vars(record)!r}"
+        assert SIGNATURE not in text
+        assert "https://store.test/big.csv?" not in text
+
+
+@pytest.mark.parametrize("entry", ["cli", "sdk"])
+@pytest.mark.parametrize("delivery", ["presigned", "api"])
+@pytest.mark.parametrize("seconds", [30, 120])
+def test_part_limits_allow_75_seconds_without_shortening_a_longer_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    delivery: str,
+    seconds: int,
+) -> None:
+    size = 64 * 1024 * 1024
+    fake = FakeArena(delivery, sizes=(size,))
+    file = tmp_path / "big.csv"
+    with file.open("wb") as handle:
+        handle.truncate(size)
+    with ArenaClient(
+        api_key="cli-key", base_url="https://arena.test", timeout=seconds
+    ) as client:
+        use_transport(client, fake)
+        if entry == "cli":
+            monkeypatch.setattr(cli_common, "ArenaClient", lambda **_: client)
+            args = ["agent", "datasets", "upload", str(file), "--name", "big"]
+            result = CliRunner().invoke(
+                main, [*args, "--kind", "sft", "--agent", AGENT]
+            )
+            assert result.exit_code == 0, result.output
+        else:
+            Arena(client).datasets.upload(AGENT, file, name="big", kind="sft")
+
+    assert fake.steps() == ["create", "start", "part 1", "complete"]
+    [part] = fake.of("part 1")
+    assert len(part.content) == size
+    limits = part.extensions["timeout"]
+    assert limits["write"] == max(75, seconds)
+    assert limits["read"] == max(75, seconds)
+    for step in ("create", "start"):
+        [request] = fake.of(step)
+        assert request.extensions["timeout"]["write"] == seconds
+        assert request.extensions["timeout"]["read"] == seconds

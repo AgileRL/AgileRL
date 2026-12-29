@@ -54,7 +54,7 @@ from agilerl.cli_data_views import (
     shared_with,
     stored_row_columns,
 )
-from agilerl.client import ArenaClient, JsonValue
+from agilerl.client import ArenaClient, JsonValue, put_presigned
 from agilerl.exceptions import ArenaAPIError, ArenaConflictError
 from agilerl.formatting import printable, status, yes
 from agilerl.output import (
@@ -737,16 +737,7 @@ def put_to_store(client: ArenaClient, url: str, body: bytes) -> httpx.Response:
     :raises PartURLExpiredError: If the URL expired.
     :raises ArenaAPIError: If the store can't be reached, redirects or refuses the part.
     """
-    request = client.http.build_request("PUT", url, content=body)
-    request.headers.pop("Cookie", None)
-    response = None
-    try:
-        response = client.http.send(request, follow_redirects=False)
-    except httpx.HTTPError as exc:
-        reason = type(exc).__name__
-    if response is None:
-        msg = f"Could not reach upload storage: {reason}."
-        raise ArenaAPIError(msg)
+    response = put_presigned(client, url, body, min_timeout=UPLOAD_TIMEOUT_SECONDS)
     if response.is_success:
         return response
     status = response.status_code

@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Iterator
+from contextlib import closing
 from email.utils import parsedate_to_datetime
 from types import TracebackType
 from typing import Any, TypeAlias
@@ -284,6 +285,15 @@ class ArenaClient:
             msg = f"Could not reach Arena at {self.base_url}: {exc}"
             raise ArenaAPIError(msg) from exc
 
+    def _request_timeout(self, min_timeout: float | None) -> httpx.Timeout:
+        """Keep the connection limit and allow at least the requested time for the transfer.
+
+        :param min_timeout: The minimum in seconds, or None for the client's limit.
+        :return: The limits for this request.
+        """
+        wait = max(min_timeout or 0, self.timeout)
+        return httpx.Timeout(wait, connect=self.http.timeout.connect)
+
     def send(
         self,
         method: str,
@@ -318,8 +328,7 @@ class ArenaClient:
         :raises ArenaAPIError: If Arena refuses the request, can't be reached or
             doesn't answer in time.
         """
-        wait = max(min_timeout or 0, self.timeout)
-        timeout = httpx.Timeout(wait, connect=self.http.timeout.connect)
+        timeout = self._request_timeout(min_timeout)
         query = {k: v for k, v in (params or {}).items() if v is not None}
         headers = {**(headers or {}), **auth_header(bearer or self.api_key)}
         for attempt in range(MAX_RATE_LIMIT_RETRIES):
@@ -336,7 +345,7 @@ class ArenaClient:
                     timeout=timeout,
                 )
             except httpx.ReadTimeout as exc:
-                msg = f"Arena at {self.base_url} did not respond within {wait:g}s."
+                msg = f"Arena at {self.base_url} did not respond within {timeout.read:g}s."
                 raise ArenaAPIError(msg) from exc
             except httpx.HTTPError as exc:
                 msg = f"Could not reach Arena at {self.base_url}: {exc}"
@@ -348,3 +357,41 @@ class ArenaClient:
         if response.is_error:
             raise response_error(response.status_code, response.text)
         return response
+
+
+def put_presigned(
+    client: ArenaClient, url: str, body: bytes, min_timeout: float
+) -> httpx.Response:
+    """PUT to a signed URL without cookies, Arena credentials, redirects or URL logging.
+
+    :param client: The client whose connections and timeouts to use.
+    :param url: The store's signed URL.
+    :param body: The part's bytes.
+    :param min_timeout: The minimum transfer time in seconds.
+    :return: The store's response, including refusals.
+    :raises ArenaAPIError: If the store couldn't be reached.
+    """
+
+    def trace(_event: str, info: dict[str, Any]) -> None:
+        # httpcore formats these after the callback. Headers and errors can echo the URL.
+        info.pop("return_value", None)
+        info.pop("exception", None)
+
+    request = client.http.build_request(
+        "PUT",
+        url,
+        content=body,
+        timeout=client._request_timeout(min_timeout),
+        extensions={"trace": trace},
+    )
+    request.headers.pop("Cookie", None)
+    # Client.send logs the URL. Use its transport directly for this single PUT.
+    transport = client.http._transport_for_url(request.url)
+    try:
+        with closing(transport.handle_request(request)) as response:
+            response.read()
+            return response
+    except httpx.HTTPError as exc:
+        reason = type(exc).__name__
+    msg = f"Could not reach upload storage: {reason}."
+    raise ArenaAPIError(msg)
