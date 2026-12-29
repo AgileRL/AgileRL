@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import click
 
@@ -41,6 +43,11 @@ from agilerl.byoc.provisioning.providers.gcp.gcloud import (
     state_prefix,
     terraform_state_bucket_exists,
     write_kubeconfig,
+)
+from agilerl.byoc.provisioning.providers.volumes import (
+    GCE_PD_CSI_DRIVER,
+    release_deadline,
+    release_volumes,
 )
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.storage import ensure_storage_secret
@@ -76,6 +83,15 @@ LEGACY_ROUTERS = {
     HOME_ROUTER: "google_compute_router.nat",
     HOME_ROUTER_NAT: "google_compute_router_nat.nat",
 }
+
+
+def disk_cleanup_hint(spec: ClusterSpec) -> str:
+    """Identify this cluster's disks in a project that can host other clusters."""
+    return (
+        f"Check Compute Engine > Disks in project {spec.gcp_cloud().project_id} "
+        f"for arena-cluster={spec.name} and goog-k8s-cluster-name={spec.name}. "
+        "Delete only detached disks you confirm belong to this cluster and are safe to discard."
+    )
 
 
 class GcpProvider(ManagedHost):
@@ -232,27 +248,60 @@ class GcpProvider(ManagedHost):
     def check_missing_state(self, spec: ClusterSpec) -> None:
         """Refuse to leave paid job resources behind without Terraform state."""
         refuse_paid_leftovers("Cloud NAT gateways", job_nat_regions(spec))
+        click.echo(
+            f"Cannot check volumes without Terraform state. {disk_cleanup_hint(spec)}",
+            err=True,
+        )
 
     def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
         """Refuse while the provisioner's job VMs or reservations remain in the project."""
         refuse_destroy_while_job_vms(job_machines(spec), "the project")
 
     def before_destroy(self, query: BeforeDestroy) -> None:
-        """Refuse while job VMs or reservations remain, then delete the job regions' routers.
-
-        Terraform holds only the home region's router. The host has no Gateway.
-        """
-        self.refuse_while_job_vms(query.spec)
+        """Check jobs, remove routers outside Terraform and release disks while GKE is up."""
+        spec = query.spec
+        self.refuse_while_job_vms(spec)
         state = query.runner.state_attributes(query.work_dir)
         network = state.get(GCP_NETWORK_RESOURCE)
-        if network is None:
+        if network is not None:
+            home = state.get(HOME_ROUTER)
+            delete_job_routers(
+                spec,
+                str(network["name"]),
+                None if home is None else str(home["name"]),
+            )
+
+        hint = disk_cleanup_hint(spec)
+        gcp = spec.gcp_cloud()
+        cluster = state.get(GKE_CLUSTER_RESOURCE, {})
+        if (
+            cluster.get("name") != spec.name
+            or cluster.get("project") != gcp.project_id
+            or cluster.get("location") != gcp.region
+        ):
+            click.echo(
+                f"Terraform state does not match the GKE cluster. {hint}", err=True
+            )
             return
-        home = state.get(HOME_ROUTER)
-        delete_job_routers(
-            query.spec,
-            str(network["name"]),
-            None if home is None else str(home["name"]),
-        )
+        deadline = release_deadline()
+        try:
+            # Never fall back to a stale context if the cluster is already gone.
+            with TemporaryDirectory(dir=query.work_dir) as directory:
+                config = Path(directory) / "kubeconfig"
+                write_kubeconfig(
+                    spec.name,
+                    gcp.region,
+                    gcp.project_id,
+                    config,
+                    partial(query.runner.run, timeout=60),
+                )
+                release_volumes(
+                    config, GCE_PD_CSI_DRIVER, hint, query.runner.run, deadline
+                )
+        except subprocess.TimeoutExpired:
+            click.echo(f"GKE access timed out. {hint}", err=True)
+        except (click.ClickException, OSError, subprocess.SubprocessError):
+            click.echo(f"Could not access GKE to release volumes. {hint}", err=True)
 
     def destroy_exclusions(self, query: DestroyExclusions) -> tuple[str, ...]:
         """Keep the APIs, and the experiment bucket and its key unless asked.

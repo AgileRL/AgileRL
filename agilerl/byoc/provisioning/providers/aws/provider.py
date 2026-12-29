@@ -40,9 +40,9 @@ from agilerl.byoc.provisioning.providers.aws.cilium_agents import (
     replace_outdated_agents,
 )
 from agilerl.byoc.provisioning.providers.aws.filesystem import (
+    EBS_CSI_DRIVER,
     ensure_default_storage_class,
     ensure_efs_storage_class,
-    release_volumes,
 )
 from agilerl.byoc.provisioning.providers.aws.gateway import (
     WEBHOOK_CERT_DIRECTORY,
@@ -101,6 +101,10 @@ from agilerl.byoc.provisioning.providers.base import (
     query_concurrently,
     refuse_destroy_while_job_vms,
     refuse_paid_leftovers,
+)
+from agilerl.byoc.provisioning.providers.volumes import (
+    release_deadline,
+    release_volumes,
 )
 from agilerl.byoc.provisioning.runtime_class import ensure_gpu_runtime_class
 from agilerl.byoc.provisioning.spec import ClusterSpec
@@ -587,7 +591,13 @@ class AwsProvider:
             )
         if job_vms:
             delete_load_balancer_service(kubeconfig_path, AGENT_RELEASE)
-        release_volumes(kubeconfig_path)
+        release_volumes(
+            kubeconfig_path,
+            EBS_CSI_DRIVER,
+            "Check EC2 for leftover EBS volumes and delete any you don't need.",
+            runner.run,
+            release_deadline(),
+        )
 
     def destroy_exclusions(self, query: DestroyExclusions) -> tuple[str, ...]:
         """Return Terraform addresses removed separately from the infrastructure."""

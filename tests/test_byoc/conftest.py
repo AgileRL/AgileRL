@@ -101,3 +101,13 @@ def subscription(world: World, monkeypatch: pytest.MonkeyPatch) -> AzureWorld:
 
     monkeypatch.setattr(subprocess, "Popen", Process)
     return azure
+
+
+@pytest.fixture
+def idle_hosts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cluster) -> None:
+    """Run the host CLIs against the volume test's cluster."""
+    for tool in ("aws", "gcloud", "kubectl"):
+        (tmp_path / tool).touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(subprocess, "Popen", process_class(cluster))
+    monkeypatch.setattr(time, "monotonic", lambda: cluster.elapsed)
