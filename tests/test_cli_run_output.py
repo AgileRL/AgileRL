@@ -31,6 +31,8 @@ from tests.arena_views import (
     RUN_DETAIL,
     RUN_QUOTE,
     RUN_VIEW,
+    SUITE_RUN,
+    SUITE_RUN_VIEW,
 )
 from tests.test_cli_account_output import FAULTS, Fault, printed
 from tests.test_cli_command_cleanup import ROOT, FakeArena, ctrl_c, page, serve
@@ -39,6 +41,7 @@ ON_AGENT = ("--agent", AGENT)
 RUNS = f"{ROOT}/training-runs"
 RUN_ROUTE = f"{RUNS}/{RUN}"
 METRICS = f"{RUN_ROUTE}/metrics"
+SUITE_RUNS = f"{ROOT}/eval-suite-runs"
 LOGS = f"{RUN_ROUTE}/logs"
 # What RUN_QUOTE prints, before and after a run starts.
 QUOTE_LINES = [
@@ -124,6 +127,7 @@ def arena() -> Iterator[FakeArena]:
         ("POST", f"{RUN_ROUTE}/archive"): RUN_VIEW,
         ("GET", METRICS): [],
         ("GET", LOGS): {"logs": "step 1", "truncated": False},
+        ("GET", SUITE_RUNS): [],
     }
     yield from serve(fake)
 
@@ -875,7 +879,7 @@ def test_runs_show_names_an_unlabelled_model_version_by_its_id(
         (
             "Running",
             "runs in suite run 01JABCDEFGHJKMNPQRSTVWXYZ0's job",
-            f"Running (eval run {EVAL_RUN})",
+            "Running",
         ),
         ("Running", "Waiting for machines.", "Running: Waiting for machines."),
         ("Pending", "Waiting for machines.", "Pending: Waiting for machines."),
@@ -895,6 +899,36 @@ def test_runs_show_eval_is_its_phase_and_why(
     }
 
     assert show(arena, afterRunEval=after)["eval"] == shown
+
+
+@pytest.mark.parametrize("phase", ["Pending", "Running", "Succeeded"])
+def test_runs_show_names_the_eval_run_that_eval_runs_stop_takes(
+    arena: FakeArena, phase: str
+) -> None:
+    # Newest first: a later training run's eval run reuses the same eval.
+    holding_the_eval = [
+        {
+            **SUITE_RUN_VIEW,
+            "id": "01JY0000000000000000000002",
+            "trainingRunId": "01JR0000000000000000000002",
+        },
+        {**SUITE_RUN_VIEW, "trigger": "after_run", "trainingRunId": RUN},
+    ]
+    arena.routes[("GET", SUITE_RUNS)] = lambda query: (
+        200,
+        holding_the_eval
+        if query == {"evalRunId": EVAL_RUN, "trigger": "after_run"}
+        else [],
+    )
+    after = {
+        "evalRunId": EVAL_RUN,
+        "heldOut": None,
+        "phase": phase,
+        "message": None,
+        "result": None,
+    }
+
+    assert show(arena, afterRunEval=after)["eval run"] == SUITE_RUN
 
 
 def test_a_runs_warnings_go_to_stderr(arena: FakeArena) -> None:
@@ -1170,8 +1204,32 @@ def test_checkpoints_list_prints_the_list_alone(arena: FakeArena) -> None:
 # runs stop, archive, rename and resume
 
 
-@pytest.mark.parametrize("phase", ["Running", "Stopping", "Pending"])
-def test_stopping_a_run_says_so(arena: FakeArena, phase: str) -> None:
+@pytest.mark.parametrize("phase", ["Starting", "Running", "Stopping", "Finishing"])
+def test_stopping_a_run_says_an_eval_follows_and_how_to_stop_it(
+    arena: FakeArena, phase: str
+) -> None:
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = {**RUN_VIEW, "phase": phase}
+    show_run = f"arena agent runs show {RUN} --agent {AGENT}"
+    stop_eval = f"arena agent eval-runs stop EVAL_RUN_ID --agent {AGENT}"
+
+    assert printed(arena, "agent", "runs", "stop", RUN, *ON_AGENT) == [
+        "Stopping support-cispo.",
+        (
+            "Arena then evaluates its best checkpoint and charges you for the eval, "
+            "unless it skips the eval, as when there is no checkpoint or the run was "
+            "started with --eval none."
+        ),
+        (
+            f"To stop the eval, run '{show_run}' for its eval run ID once it starts, "
+            f"then '{stop_eval}'."
+        ),
+    ]
+
+
+@pytest.mark.parametrize("phase", ["Pending", "Admitted", "Allocating"])
+def test_stopping_a_run_with_no_machines_yet_names_no_eval(
+    arena: FakeArena, phase: str
+) -> None:
     arena.routes[("POST", f"{RUN_ROUTE}/stop")] = {**RUN_VIEW, "phase": phase}
 
     assert printed(arena, "agent", "runs", "stop", RUN, *ON_AGENT) == [

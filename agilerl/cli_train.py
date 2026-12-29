@@ -524,13 +524,42 @@ def call_run(
 @agent_command
 @click.pass_obj
 def runs_show(settings: Settings, agent: str, run: str) -> None:
-    """Show details for RUN: status, training input, progress, cost and refunds, produced model version, after-run eval, and warnings."""
+    """Show details for RUN: status, training input, progress, cost and refunds, produced model version, after-run eval and its eval run, and warnings."""
     with arena(settings) as client:
         shown = client.request("GET", run_path(client, agent, run))
-    link = open_url(client, agent, "run", shown["id"])
-    emit_lines(shown, lambda: [*run_lines(shown), ("Open", link)])
+        link = open_url(client, agent, "run", shown["id"])
+        # --json skips the lambda, and so the eval run lookup.
+        emit_lines(
+            shown,
+            lambda: [
+                *run_lines(shown, after_run_eval_run(client, agent, shown)),
+                ("Open", link),
+            ],
+        )
     if not json_output_enabled():
         print_warnings(shown)
+
+
+def after_run_eval_run(client: ArenaClient, agent: str, run: dict) -> str | None:
+    """The eval run of *run*'s after-run eval: the id ``eval-runs show`` and ``stop`` take.
+
+    :param client: The client.
+    :param agent: The agent's id.
+    :param run: Arena's ``TrainingRunDetailView``.
+    :return: The id, or ``None`` when the run has no eval run.
+    """
+    evaluation = run["afterRunEval"]
+    if evaluation is None or evaluation["evalRunId"] is None:
+        return None
+    # ``evalRunId`` names one eval in an eval run, which a later run's can reuse.
+    holding = client.request(
+        "GET",
+        agent_path(agent, "eval-suite-runs"),
+        params={"evalRunId": evaluation["evalRunId"], "trigger": "after_run"},
+    )
+    return next(
+        (made["id"] for made in holding if made["trainingRunId"] == run["id"]), None
+    )
 
 
 class ListByDefault(click.Group):
@@ -670,12 +699,22 @@ def named_metrics(metrics: list[dict], names: tuple[str, ...], run: str) -> list
 @agent_command
 @click.pass_obj
 def runs_stop(settings: Settings, agent: str, run: str) -> None:
-    """Stop RUN, saving and evaluating a final checkpoint. On an ended run, cancels its pending resume."""
+    """Stop RUN, saving a final checkpoint. Unless skipped, an eval of its best checkpoint follows and is billed; stop that with 'eval-runs stop'. On an ended run, cancels its pending resume."""
     stopped = call_run(settings, "POST", agent, run, "stop")
     # Arena takes the stop of an ended run only to withdraw its pending resume.
     ended = stopped["phase"] in ENDED_PHASES
     said = "Canceled pending resume for" if ended else "Stopping"
-    emit_change(stopped, f"{said} {stopped['name']}.")
+    message = f"{said} {stopped['name']}."
+    # A run stopped before it has machines has nothing to evaluate.
+    if not ended and stopped["phase"] not in ("Pending", "Admitted", "Allocating"):
+        message += (
+            "\nArena then evaluates its best checkpoint and charges you for the eval, "
+            "unless it skips the eval, as when there is no checkpoint or the run was "
+            "started with --eval none."
+            f"\nTo stop the eval, run '{suggested('runs', 'show', run)}' for its eval run "
+            f"ID once it starts, then '{suggested('eval-runs', 'stop', 'EVAL_RUN_ID')}'."
+        )
+    emit_change(stopped, message)
 
 
 @runs_group.command("archive")

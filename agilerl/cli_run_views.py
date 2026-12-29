@@ -46,10 +46,11 @@ METRIC_COLUMNS: Columns = {
 }
 
 
-def run_lines(run: dict) -> Lines:
+def run_lines(run: dict, eval_run: str | None) -> Lines:
     """What ``arena agent runs show`` shows.
 
     :param run: Arena's ``TrainingRunDetailView``.
+    :param eval_run: The id of the eval run of its after-run eval, if it has one.
     :return: The lines.
     """
     compute = [run["compute"], (run["quote"] or {}).get("resourceClass")]
@@ -67,6 +68,7 @@ def run_lines(run: dict) -> Lines:
         ("Cost", cost_text(run)),
         ("Model version", result_text(run["result"])),
         ("Eval", after_run_eval_text(run["afterRunEval"])),
+        ("Eval run", eval_run),
         ("Created", moment(run["createdAt"])),
         ("ID", run["id"]),
     ]
@@ -248,13 +250,13 @@ def after_run_eval_text(evaluation: dict | None) -> str:
     if evaluation is None:
         return ""
     score = interval((evaluation["result"] or {}).get("score"))
-    # A running eval's message names Arena's job, not the eval run to look up.
-    job = "runs in suite run "
-    if evaluation["phase"] == "Running" and (evaluation["message"] or "").startswith(
-        job
+    message = evaluation["message"]
+    # A running eval's message only names Arena's job.
+    if evaluation["phase"] == "Running" and (message or "").startswith(
+        "runs in suite run "
     ):
-        return f"Running (eval run {evaluation['evalRunId']})"
-    return with_reason(evaluation["phase"], score or evaluation["message"])
+        message = None
+    return with_reason(evaluation["phase"], score or message)
 
 
 def metric_rows(metrics: list[dict]) -> list[dict]:
