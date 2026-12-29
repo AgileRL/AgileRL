@@ -160,6 +160,41 @@ class DestroyDeferred:
     delete_storage: bool
 
 
+class ManagedHost:
+    """GKE and AKS manage the host network and use the customer's own account."""
+
+    def install_cni(self, query: InstallCni) -> None:
+        """The service installs its own CNI."""
+
+    def has_old_access(self, _query: HandOver) -> bool:
+        """The module does not move access."""
+        return False
+
+    def hand_over(self, query: HandOver) -> bool:
+        """The module does not move access."""
+        return False
+
+    def cni_behind(self, cilium: Mapping[str, Any] | None) -> bool:
+        """The service upgrades its own CNI."""
+        return False
+
+    def upgrade_cni(
+        self, spec: ClusterSpec, work_dir: Path, confirm: Callable[[str], None]
+    ) -> None:
+        """The service upgrades its own CNI."""
+
+    def finish_create(self, _spec: ClusterSpec, _outputs: ClusterOutputs) -> None:
+        """No further setup is required."""
+
+    def ensure_gateway(self, query: EnsureGateway) -> list[dict[str, str]] | None:
+        """The agent host has no Gateway: job VMs serve through the tunnel."""
+        return None
+
+    def created_projects(self, query: CreatedProjectsQuery) -> tuple[bool, bool]:
+        """Provisioning does not create projects."""
+        return (False, False)
+
+
 class CloudProvider(Protocol):
     """One cloud that can provision an Arena Kubernetes cluster."""
 
@@ -175,6 +210,9 @@ class CloudProvider(Protocol):
     expected_deletions: frozenset[str]
     cluster_address: str
     provisioned_addresses: tuple[str, ...]
+
+    def check_account(self, spec: ClusterSpec, creating: bool = False) -> None:
+        """Check the caller before discovery or teardown can change Arena."""
 
     def validate(self, spec: ClusterSpec) -> None:
         """Reject a spec this provider cannot apply."""
@@ -251,6 +289,7 @@ class CloudProvider(Protocol):
         values: dict[str, object],
         output_dir: Path,
         run: object,
+        spec: ClusterSpec | None = None,
     ) -> ClusterOutputs:
         """Turn Terraform outputs into kubeconfig and storage credentials."""
 

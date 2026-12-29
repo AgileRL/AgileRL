@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,72 @@ def option(args: list[str], flag: str) -> str | None:
     return None
 
 
+# Exact options used by the provider, checked against Azure CLI 2.94.1.
+COMMAND_OPTIONS = {
+    "account show": "",
+    "account get-access-token": "resource",
+    "provider list": "query",
+    "provider register": "namespace",
+    "role definition list": "name",
+    "role definition create": "role-definition",
+    "role definition update": "role-definition",
+    "role assignment list": "scope assignee-object-id fill-principal-name role",
+    "role assignment create": "scope assignee-object-id assignee-principal-type role",
+    "aks get-credentials": "resource-group name format file",
+    "group exists": "name",
+    "group show": "name",
+    "group create": "name location tags",
+    "group delete": "name yes",
+    "resource list": "resource-group",
+    "storage account list": "",
+    "storage account check-name": "name",
+    "storage account create": "resource-group name location kind sku min-tls-version allow-shared-key-access allow-blob-public-access tags",
+    "storage container-rm list": "resource-group storage-account",
+    "storage container-rm create": "resource-group storage-account name",
+    "storage blob exists": "account-name container-name auth-mode name",
+    "storage blob list": "account-name container-name auth-mode num-results",
+    "capacity reservation group list": "resource-group",
+    "network vnet subnet show": "ids",
+    "network vnet subnet update": "ids nat-gateway",
+    "network nat gateway show": "ids",
+    "network nat gateway delete": "ids",
+    "network public-ip show": "ids",
+    "network public-ip delete": "ids",
+    "vm list-skus": "resource-type location all",
+    "vm list-usage": "location",
+}
+
+
+def check_options(operation: str, args: list[str]) -> None:
+    """Reject extra arguments, including options ignored with a complete ARM ID."""
+    assert operation in COMMAND_OPTIONS, operation
+    required = {"--" + flag for flag in COMMAND_OPTIONS[operation].split()}
+    required.add("--output")
+    if "--ids" in required:
+        assert (option(args, "--ids") or "").startswith(SCOPE + "/")
+    elif operation != "account show" or "--subscription" in args:
+        required.add("--subscription")
+        assert option(args, "--subscription") == SUB
+    assert option(args, "--output") == "json"
+    if operation == "network vnet subnet update":
+        assert option(args, "--nat-gateway") == "null"
+    i = len(operation.split())
+    while i < len(args):
+        flag = args[i]
+        assert flag in required, (operation, flag)
+        required.remove(flag)
+        i += 1
+        if flag in ("--yes", "--all"):
+            continue
+        assert i < len(args)
+        assert not args[i].startswith("-")
+        i += 1
+        if flag == "--tags":
+            while i < len(args) and not args[i].startswith("-"):
+                i += 1
+    assert not required, (operation, required)
+
+
 def role_document(args: list[str], stdin: str) -> dict[str, Any]:
     value = option(args, "--role-definition")
     assert value
@@ -72,12 +139,15 @@ class Subscription:
     ) -> tuple[int, str, str]:
         assert Path(argv[0]).name == "az", argv
         args = argv[1:]
-        operation = " ".join(args[:3] if args[0] == "role" else args[:2])
+        operation = " ".join(takewhile(lambda arg: not arg.startswith("-"), args))
         sub = option(args, "--subscription")
         self.calls.append((operation, sub))
-        if operation != "account show" or sub is not None:
-            assert sub == SUB, argv
-        wait = "--wait" in args or operation == "provider wait"
+        check_options(operation, args)
+        wait = "--wait" in args or operation in (
+            "provider wait",
+            "group delete",
+            "group wait",
+        )
         assert timeout is not None
         assert 0 < timeout <= (600 if wait else 60)
         if self.fault and operation.startswith(self.fault[0]):

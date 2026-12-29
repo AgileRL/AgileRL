@@ -13,7 +13,6 @@ import click
 
 from agilerl.byoc.provisioning.module_catalog import save_module
 from agilerl.byoc.provisioning.providers import get_provider
-from agilerl.byoc.provisioning.providers.azure.az import require_az_login
 from agilerl.byoc.provisioning.providers.base import (
     AdoptResources,
     BeforeDestroy,
@@ -86,13 +85,6 @@ def echo_imports_to_forget(
     )
 
 
-def _checked_provider(spec: ClusterSpec) -> CloudProvider:
-    """Check the active Azure account even for independent state reads."""
-    if spec.azure is not None:
-        require_az_login(spec.azure.tenant_id, spec.azure.subscription_id)
-    return get_provider(spec.provider)
-
-
 class ClusterProvisioner:
     """Provision cloud Kubernetes clusters with Terraform."""
 
@@ -101,7 +93,7 @@ class ClusterProvisioner:
 
     def cluster_exists(self, spec: ClusterSpec, state_dir: Path) -> bool:
         """Return whether Terraform state records a finished cluster."""
-        provider = _checked_provider(spec)
+        provider = get_provider(spec.provider)
         work_dir = provider.open_state(spec, runner=self.runner, state_dir=state_dir)
         if work_dir is None:
             return False
@@ -117,14 +109,14 @@ class ClusterProvisioner:
         self, spec: ClusterSpec, state_dir: Path, output_dir: Path
     ) -> Path:
         """Write the kubeconfig for a cluster already recorded in Terraform state."""
-        provider = _checked_provider(spec)
+        provider = get_provider(spec.provider)
         work_dir = provider.open_state(spec, runner=self.runner, state_dir=state_dir)
         if work_dir is None:
             msg = f"Terraform state for {spec.name!r} is not available."
             raise click.ClickException(msg)
         values = self.runner.terraform_outputs(work_dir)
         return provider.cluster_outputs(
-            values, output_dir=output_dir, run=self.runner.run
+            values, output_dir=output_dir, run=self.runner.run, spec=spec
         ).kubeconfig_path
 
     def plan(
@@ -132,7 +124,7 @@ class ClusterProvisioner:
     ) -> None:
         """Initialize and plan a cluster without changing infrastructure."""
         spec, work_dir = self._prepare(
-            _checked_provider(spec),
+            get_provider(spec.provider),
             spec,
             state_dir,
             create_state_bucket=create_state_bucket,
@@ -165,7 +157,7 @@ class ClusterProvisioner:
         # Resolve while getcwd() still works. Terraform can outlive the process directory.
         output_dir = absolute_path(output_dir)
         state_dir = absolute_path(state_dir)
-        provider = _checked_provider(spec)
+        provider = get_provider(spec.provider)
         if stop_on_delete:
             spec, work_dir, new_key = self._checked_upgrade(
                 spec, state_dir, provider, create_state_bucket, work_is_live
@@ -193,7 +185,7 @@ class ClusterProvisioner:
         self.runner.apply(work_dir)
         values = self.runner.terraform_outputs(work_dir)
         outputs = provider.cluster_outputs(
-            values, output_dir=output_dir, run=self.runner.run
+            values, output_dir=output_dir, run=self.runner.run, spec=spec
         )
         outputs = provider.post_apply(
             spec, replace(outputs, new_provisioner_key=new_key)
@@ -207,7 +199,7 @@ class ClusterProvisioner:
         state_dir: Path,
     ) -> dict[str, object]:
         """Return raw Terraform outputs for the configured cluster."""
-        spec, work_dir = self._prepare(_checked_provider(spec), spec, state_dir)
+        spec, work_dir = self._prepare(get_provider(spec.provider), spec, state_dir)
         self.runner.initialize(work_dir, spec)
         return self.runner.terraform_outputs(work_dir)
 
@@ -227,7 +219,7 @@ class ClusterProvisioner:
             before the provider or Terraform deletes anything.
         :return: Whether Terraform state was found, so the cluster was destroyed now.
         """
-        provider = _checked_provider(spec)
+        provider = get_provider(spec.provider)
         local_state = absolute_path(state_dir) / "terraform.tfstate"
         has_local_state = local_state.is_file() and local_terraform_state_has_resources(
             local_state

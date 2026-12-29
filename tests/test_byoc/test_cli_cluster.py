@@ -3304,6 +3304,22 @@ def test_create_requires_explicit_azure_bootstrap_before_discovery(
     assert {method for method, _ in azure_arena.paths()} == {"GET"}
 
 
+def test_fresh_runner_filters_arm_at_initialize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARM_CLIENT_SECRET", "synthetic")
+
+    def terraform(
+        args: list[str], env: dict[str, str], **_: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert env.get("ARM_CLIENT_SECRET") is None
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    TerraformRunner(run=terraform).initialize(
+        tmp_path, ClusterSpec.from_dict(azure_account_spec())
+    )
+
+
 @pytest.mark.parametrize("azure", [True, False])
 def test_only_azure_terraform_filters_inherited_arm_auth(
     world: World,

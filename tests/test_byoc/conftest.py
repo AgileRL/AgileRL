@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from .azure_cli import Subscription
+from .azure_world import AzureWorld
 from .nebius_world import World, process_class
 
 
@@ -73,12 +73,12 @@ def skip_waits(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def subscription(world: World, monkeypatch: pytest.MonkeyPatch) -> Subscription:
+def subscription(world: World, monkeypatch: pytest.MonkeyPatch) -> AzureWorld:
     """Use the isolated PATH, HTTP transport and clock from the cluster fixture."""
     programs = world.root / "bin"
     for tool in ("az", "kubelogin"):
         (programs / tool).touch(mode=0o755)
-    azure = Subscription(programs)
+    azure = AzureWorld(programs)
 
     class Process(process_class(world)):
         def __init__(self, args: list[str], **options: object) -> None:
@@ -90,7 +90,9 @@ def subscription(world: World, monkeypatch: pytest.MonkeyPatch) -> Subscription:
             self, input: str | bytes | None = None, timeout: float | None = None
         ) -> tuple[object, object]:
             text = input.decode() if isinstance(input, bytes) else input or ""
-            self.returncode, out, err = azure.answer(self.args, text, timeout)
+            self.returncode, out, err = azure.process(
+                self.args, text, timeout, self.options
+            )
             return self.shown("stdout", out), self.shown("stderr", err)
 
         def kill(self) -> None:

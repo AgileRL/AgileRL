@@ -52,8 +52,6 @@ from agilerl.byoc.provisioning.providers.aws.access import (
     require_cluster_cleanup_access,
 )
 from agilerl.byoc.provisioning.providers.aws.provisioner import require_caller_account
-from agilerl.byoc.provisioning.providers.azure.az import require_az_login
-from agilerl.byoc.provisioning.providers.azure.provisioner import require_azure_setup
 from agilerl.byoc.provisioning.providers.base import ProvisionerNotRunningError
 from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
@@ -398,8 +396,7 @@ def run_cluster_create(
     # itself is gone from Arena, so this refuses one before Terraform runs.
     cluster = api.cluster()
     spec = replace(api.spec(), role=cluster["role"])
-    if spec.azure is not None:
-        require_azure_setup(spec.azure)
+    get_provider(spec.provider).check_account(spec, creating=True)
     out = cluster_dir(spec.name, output_dir)
     state_dir = out / "terraform"
     floor = edge_floor(spec)
@@ -839,8 +836,7 @@ def run_cluster_destroy(
     if delete_storage and items.count:
         echo_stored_items(spec.name, items)
     state_dir = cluster_dir(spec.name, output_dir) / "terraform"
-    if spec.azure is not None:
-        require_az_login(spec.azure.tenant_id, spec.azure.subscription_id)
+    get_provider(spec.provider).check_account(spec)
     if confirm:
         click.confirm(destroy_prompt(spec, delete_storage, items.count), abort=True)
     if spec.aws is not None:

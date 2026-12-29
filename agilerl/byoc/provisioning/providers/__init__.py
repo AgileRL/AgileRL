@@ -24,6 +24,11 @@ def get_provider(name: str) -> CloudProvider:
         from agilerl.byoc.provisioning.providers.aws.provider import AWS
 
         return AWS
+    if name == "azure":
+        # Cycle: azure.provider imports terraform, which imports get_provider.
+        from agilerl.byoc.provisioning.providers.azure.provider import AZURE
+
+        return AZURE
     if name == "gcp":
         # Cycle: gcp.provider imports terraform, which imports get_provider.
         from agilerl.byoc.provisioning.providers.gcp.provider import GCP

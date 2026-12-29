@@ -385,6 +385,9 @@ class NebiusProvider:
     cluster_address = NEBIUS_MK8S_CLUSTER_RESOURCE
     provisioned_addresses = (NEBIUS_MK8S_CLUSTER_RESOURCE,)
 
+    def check_account(self, spec: ClusterSpec, creating: bool = False) -> None:
+        """The cloud commands check their own credentials."""
+
     def validate(self, spec: ClusterSpec) -> None:
         """Reject a spec this provider cannot apply."""
         validate_nebius_spec(spec)
@@ -486,6 +489,7 @@ class NebiusProvider:
         values: dict[str, object],
         output_dir: Path,
         run: Callable[..., subprocess.CompletedProcess[str]],
+        spec: ClusterSpec | None = None,
     ) -> ClusterOutputs:
         """Turn Terraform outputs into a kubeconfig and storage credentials."""
         required = (

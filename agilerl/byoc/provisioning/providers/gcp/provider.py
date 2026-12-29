@@ -11,9 +11,8 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import click
 
@@ -22,12 +21,9 @@ from agilerl.byoc.provisioning.module_catalog import GCP_STORAGE_RESOURCES, GCP_
 from agilerl.byoc.provisioning.providers.base import (
     AdoptResources,
     BeforeDestroy,
-    CreatedProjectsQuery,
     DestroyDeferred,
     DestroyExclusions,
-    EnsureGateway,
-    HandOver,
-    InstallCni,
+    ManagedHost,
     refuse_destroy_while_job_vms,
 )
 from agilerl.byoc.provisioning.providers.gcp.gcloud import (
@@ -80,7 +76,7 @@ LEGACY_ROUTERS = {
 }
 
 
-class GcpProvider:
+class GcpProvider(ManagedHost):
     """Provision Arena clusters on GCP."""
 
     name = "gcp"
@@ -91,6 +87,9 @@ class GcpProvider:
     expected_deletions: frozenset[str] = frozenset()
     cluster_address = GKE_CLUSTER_RESOURCE
     provisioned_addresses = (GKE_CLUSTER_RESOURCE, GKE_SYSTEM_NODE_POOL_RESOURCE)
+
+    def check_account(self, spec: ClusterSpec, creating: bool = False) -> None:
+        """The cloud commands check their own credentials."""
 
     def validate(self, spec: ClusterSpec) -> None:
         """Reject a spec this provider cannot apply."""
@@ -158,6 +157,7 @@ class GcpProvider:
         values: dict[str, object],
         output_dir: Path,
         run: Callable[..., subprocess.CompletedProcess[str]],
+        spec: ClusterSpec | None = None,
     ) -> ClusterOutputs:
         """Turn Terraform outputs into a kubeconfig, storage keys and the job network."""
         missing = sorted(
@@ -189,26 +189,6 @@ class GcpProvider:
             job_network=job_network,
         )
 
-    def install_cni(self, query: InstallCni) -> None:
-        """GKE runs its own CNI (Dataplane V2)."""
-
-    def has_old_access(self, _query: HandOver) -> bool:
-        """No GCP module release moves access."""
-        return False
-
-    def hand_over(self, query: HandOver) -> bool:
-        """No GCP module release moves access."""
-        return False
-
-    def cni_behind(self, cilium: Mapping[str, Any] | None) -> bool:
-        """GKE runs and upgrades its own CNI (Dataplane V2)."""
-        return False
-
-    def upgrade_cni(
-        self, spec: ClusterSpec, work_dir: Path, confirm: Callable[[str], None]
-    ) -> None:
-        """GKE runs and upgrades its own CNI (Dataplane V2)."""
-
     def post_apply(self, spec: ClusterSpec, outputs: ClusterOutputs) -> ClusterOutputs:
         """Write the storage Secret. The host serves no inference Gateway."""
         storage = spec.arena.storage
@@ -220,13 +200,6 @@ class GcpProvider:
             endpoint=storage.endpoint,
         )
         return outputs
-
-    def finish_create(self, _spec: ClusterSpec, _outputs: ClusterOutputs) -> None:
-        """GCP has nothing to check."""
-
-    def ensure_gateway(self, query: EnsureGateway) -> list[dict[str, str]] | None:
-        """The agent host has no Gateway: job VMs serve through the tunnel."""
-        return None
 
     def import_ids(self, query: AdoptResources) -> dict[str, str]:
         """Return the home region's router and NAT a module before 2.2.0 made.
@@ -249,10 +222,6 @@ class GcpProvider:
         require_gcloud_login(project_id)
         offered = [region.name for region in CLUSTER_DEFAULTS.providers["gcp"].regions]
         return regions_with_gpu_quota(project_id, offered)
-
-    def created_projects(self, query: CreatedProjectsQuery) -> tuple[bool, bool]:
-        """The project is the customer's own: provisioning never creates one."""
-        return (False, False)
 
     def refuse_while_job_vms(self, spec: ClusterSpec) -> None:
         """Refuse while the provisioner's job VMs or reservations remain in the project."""

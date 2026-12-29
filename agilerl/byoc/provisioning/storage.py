@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import click
+
 from agilerl.byoc.provisioning.kubectl import (
     KubectlRun,
     apply_manifests,
@@ -79,13 +81,16 @@ def build_storage_secret_manifest(
 def ensure_storage_secret(
     kubeconfig_path: Path,
     secret_name: str,
-    access_key_id: str,
-    secret_access_key: str,
+    access_key_id: str | None,
+    secret_access_key: str | None,
     endpoint: str,
     namespace: str = "arena",
     run: KubectlRun = subprocess.run,
 ) -> None:
     """Create or update the object storage credentials Secret in the cluster."""
+    if not access_key_id or not secret_access_key:
+        msg = "Object storage requires both an access key ID and a secret access key."
+        raise click.ClickException(msg)
     require_kubectl()
     env = kubeconfig_env(kubeconfig_path)
     ensure_namespace(namespace, env=env, run=run)

@@ -116,8 +116,8 @@ class ClusterOutputs:
     cluster_name: str
     context: str
     kubeconfig_path: Path
-    storage_access_key_id: str
-    storage_secret_access_key: str
+    storage_access_key_id: str | None
+    storage_secret_access_key: str | None
     worker_node_group_ids: dict[str, str]
     storage_class_name: str | None = None
     storage_endpoint: str | None = None
@@ -229,7 +229,7 @@ class TerraformRunner:
             self._azure_dirs.discard(directory)
 
     def initialize(self, work_dir: Path, spec: ClusterSpec) -> None:
-        """Initialize Terraform providers and the S3 state backend."""
+        """Initialize Terraform providers and the state backend."""
         get_provider(spec.provider).write_backend(work_dir, spec)
         self._record_provider(work_dir, spec)
         args = ["init", "-input=false"]
@@ -244,7 +244,7 @@ class TerraformRunner:
         """Initialize Terraform with local state only.
 
         Terraform refuses every later command while an uninitialized backend
-        block is on disk, so the S3 backend must not exist yet.
+        block is on disk, so the backend must not exist yet.
         """
         (work_dir / "backend.tf").unlink(missing_ok=True)
         self._run(work_dir, "init", "-input=false", "-backend=false")

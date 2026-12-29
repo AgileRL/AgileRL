@@ -194,6 +194,9 @@ class AwsProvider:
         AWS_EKS_SYSTEM_NODE_GROUP_RESOURCE,
     )
 
+    def check_account(self, spec: ClusterSpec, creating: bool = False) -> None:
+        """The cloud commands check their own credentials."""
+
     def validate(self, spec: ClusterSpec) -> None:
         """Reject a spec this provider cannot apply."""
         _aws_values(spec)
@@ -293,6 +296,7 @@ class AwsProvider:
         values: dict[str, object],
         output_dir: Path,
         run: Callable[..., subprocess.CompletedProcess[str]],
+        spec: ClusterSpec | None = None,
     ) -> ClusterOutputs:
         """Turn Terraform outputs into a kubeconfig and storage credentials."""
         required = (
