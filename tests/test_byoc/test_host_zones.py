@@ -14,12 +14,14 @@ from pathlib import Path
 import pytest
 
 from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
+from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform_modules import (
     __path__ as terraform_modules_path,
 )
 
 from .terraform_values import Module, Section
 from .test_module_catalog import azure_plan
+from .test_provisioned_cluster_spec import AZURE_SPEC
 
 AWS_MODULE = Path(terraform_modules_path[0]) / "aws"
 FIRST_ZONE, SECOND_ZONE, THIRD_ZONE = "eu-west-2a", "eu-west-2b", "eu-west-2c"
@@ -192,3 +194,28 @@ def test_the_defaults_name_the_azure_regions_without_zones() -> None:
         "northcentralus",
         "westus",
     }
+
+
+@pytest.mark.parametrize(
+    ("home", "flag", "zones"),
+    [
+        ("eastus2", True, ["1"]),
+        ("westus", False, None),
+        ("eastus2", False, None),
+        ("eastus2", None, None),
+    ],
+)
+def test_azure_host_zones_follow_the_saved_flag_only(
+    home: str, flag: bool | None, zones: list[str] | None
+) -> None:
+    block = {**AZURE_SPEC["azure"], "region": home, "regions": [home]}
+    if flag is None:
+        del block["system_single_zone"]
+    else:
+        block["system_single_zone"] = flag
+    values = ClusterSpec.from_dict({**AZURE_SPEC, "azure": block}).terraform_values()
+    if flag is True:
+        assert values["system_single_zone"] is True
+    else:
+        assert "system_single_zone" not in values
+    assert system_pool(azure_plan(**values)).get("zones") == zones

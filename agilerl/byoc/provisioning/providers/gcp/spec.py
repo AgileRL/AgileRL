@@ -7,13 +7,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS
+from agilerl.byoc.provisioning.defaults import CLUSTER_DEFAULTS, SystemNodeRange
 from agilerl.byoc.provisioning.records import (
     Record,
     checked,
     matching,
     optional_text,
-    positive,
     required_text,
 )
 
@@ -22,22 +21,10 @@ GCP_PROJECT_ID = r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$"
 
 
 @dataclass(frozen=True, kw_only=True)
-class GcpSystemSpec(Record):
+class GcpSystemSpec(SystemNodeRange):
     """The agent host's node pool."""
 
-    min_node_count: int = checked(
-        positive, default=CLUSTER_DEFAULTS.host_nodes.min_node_count
-    )
-    max_node_count: int = checked(
-        positive, default=CLUSTER_DEFAULTS.host_nodes.max_node_count
-    )
     machine_type: str = CLUSTER_DEFAULTS.providers["gcp"].host_machine
-
-    def __post_init__(self) -> None:
-        """Autoscaling min must not exceed max."""
-        if self.min_node_count > self.max_node_count:
-            msg = "system min_node_count must be less than or equal to max_node_count."
-            raise ValueError(msg)
 
 
 @dataclass(frozen=True, kw_only=True)

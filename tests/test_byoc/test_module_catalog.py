@@ -39,13 +39,14 @@ from agilerl.byoc.provisioning.module_catalog import (
     selected_module_version,
 )
 from agilerl.byoc.provisioning.spec import ClusterSpec
+from agilerl.byoc.provisioning.terraform import TerraformRunner
 from agilerl.byoc.provisioning.terraform_modules import (
     __path__ as terraform_modules_path,
 )
 
 from .nebius_world import World
 from .terraform_values import Module, Section, evaluate, statements
-from .test_provisioned_cluster_spec import NEBIUS_SPEC
+from .test_provisioned_cluster_spec import AZURE_SPEC, AZURE_TFVARS, NEBIUS_SPEC
 
 MODULES = Path(terraform_modules_path[0])
 
@@ -1897,3 +1898,13 @@ def test_azure_cluster_creator_stays_its_admin_when_someone_else_applies() -> No
         for name in statements(lifecycle.body.attributes["ignore_changes"].strip("[]"))
     ]
     assert "principal_id" in ignored or ignored == ["all"]
+
+
+def test_azure_runner_adds_the_cluster_name_to_the_module_input(world: World) -> None:
+    spec = ClusterSpec.from_dict(AZURE_SPEC)
+    work = TerraformRunner().prepare(spec, "azure", world.state_dir)
+    assert json.loads((work / "terraform.tfvars.json").read_text()) == {
+        **AZURE_TFVARS,
+        "system_single_zone": True,
+        "cluster_name": "acme-ab12cd34",
+    }

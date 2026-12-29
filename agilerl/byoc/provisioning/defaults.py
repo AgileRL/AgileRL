@@ -16,7 +16,7 @@ import json
 from dataclasses import dataclass
 from importlib.resources import files
 
-from agilerl.byoc.provisioning.records import Record
+from agilerl.byoc.provisioning.records import Record, checked, positive
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -111,6 +111,24 @@ MIN_KUBERNETES_VERSION = tuple(
 # The node groups the AWS and Nebius modules create themselves, which a worker
 # group can't share a name with.
 RESERVED_GROUP_NAMES = frozenset({"arena", "edge"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class SystemNodeRange(Record):
+    """Autoscaling limits for the agent host."""
+
+    min_node_count: int = checked(
+        positive, default=CLUSTER_DEFAULTS.host_nodes.min_node_count
+    )
+    max_node_count: int = checked(
+        positive, default=CLUSTER_DEFAULTS.host_nodes.max_node_count
+    )
+
+    def __post_init__(self) -> None:
+        """Autoscaling min must not exceed max."""
+        if self.min_node_count > self.max_node_count:
+            msg = "system min_node_count must be less than or equal to max_node_count."
+            raise ValueError(msg)
 
 
 def supported_kubernetes_version(value: str) -> str:

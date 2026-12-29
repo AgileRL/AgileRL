@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import re
+from dataclasses import FrozenInstanceError
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -472,3 +473,298 @@ def test_the_aws_module_numbers_every_region_arena_offers() -> None:
     offered = [region.name for region in CLUSTER_DEFAULTS.providers["aws"].regions]
 
     assert sorted(numbered) == sorted(offered)
+
+
+AZURE_SPEC: dict[str, Any] = {
+    "provider": "azure",
+    "name": "acme-ab12cd34",
+    "terraform_state": {"bucket": "acme-ab12cd34-tfstate", "create_bucket": True},
+    "values": {"placement": "ephemeral", "byoc_scope": "customer"},
+    "arena": {
+        "storage": {
+            "endpoint": "https://arenaab12cd34data.blob.core.windows.net",
+            "bucket": "acme-ab12cd34-data",
+            "secret_name": "storage",
+        },
+        "inference": {"domain": "acme.example.org"},
+        "gateway": {"enable": False},
+    },
+    "azure": {
+        "subscription_id": "11111111-1111-4111-8111-111111111111",
+        "tenant_id": "22222222-2222-4222-8222-222222222222",
+        "region": "eastus2",
+        "regions": ["eastus2"],
+        "storage_account": "arenaab12cd34data",
+        "name_prefix": "byoc-c1a2b",
+        "network_cidr": "10.128.0.0/12",
+        "system": {
+            "min_node_count": 2,
+            "max_node_count": 10,
+            "machine_type": "Standard_D4as_v7",
+        },
+        "workers": [],
+        "object_storage": {"size_gib": 1000},
+        "shared_filesystem": {"provision": False},
+        "system_single_zone": True,
+    },
+}
+
+AZURE_REQUIRED = (
+    "subscription_id",
+    "tenant_id",
+    "region",
+    "storage_account",
+    "name_prefix",
+    "network_cidr",
+)
+AZURE_TFVARS = {
+    "subscription_id": "11111111-1111-4111-8111-111111111111",
+    "tenant_id": "22222222-2222-4222-8222-222222222222",
+    "name_prefix": "byoc-c1a2b",
+    "region": "eastus2",
+    "regions": ["eastus2"],
+    "network_cidr": "10.128.0.0/12",
+    "machine_type": "Standard_D4as_v7",
+    "host_min_node_count": 2,
+    "host_max_node_count": 10,
+    "storage_account_name": "arenaab12cd34data",
+    "storage_bucket_name": "acme-ab12cd34-data",
+    "provision_shared_filesystem": False,
+    "kubernetes_version": "1.35",
+}
+
+
+def test_azure_api_spec_survives_yaml_and_saved_spec_round_trip(tmp_path: Path) -> None:
+    spec = ClusterSpec.from_dict(AZURE_SPEC)
+    assert spec.provider == "azure"
+    assert spec.name_prefix() == "byoc-c1a2b"
+    assert spec.azure_cloud().system_single_zone is True
+    assert spec.terraform_values() == {**AZURE_TFVARS, "system_single_zone": True}
+    path = tmp_path / "cluster.yaml"
+    for data in (AZURE_SPEC, spec.to_dict()):
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        assert load_cluster_spec(path) == spec
+
+
+@pytest.mark.parametrize(
+    "home", [r.name for r in CLUSTER_DEFAULTS.providers["azure"].regions]
+)
+def test_minimal_azure_spec_defaults_to_its_home_and_shared_sizes(home: str) -> None:
+    block = {key: AZURE_SPEC["azure"][key] for key in AZURE_REQUIRED}
+    block["region"] = home
+    spec = ClusterSpec.from_dict({**AZURE_SPEC, "azure": block})
+    azure = spec.azure_cloud()
+    assert azure.regions == [home]
+    assert azure.workers == []
+    assert azure.object_storage.size_gib == 1000
+    assert azure.shared_filesystem.size_gib is None
+    assert azure.system_single_zone is False
+    assert spec.terraform_values() == {
+        **AZURE_TFVARS,
+        "region": home,
+        "regions": [home],
+    }
+
+
+@pytest.mark.parametrize("role", ["both", "inference", "training"])
+def test_azure_tfvars_keep_stored_order_and_only_module_inputs(role: str) -> None:
+    regions = [f"future{i}" for i in reversed(range(53))]
+    ranges = [f"192.0.2.{i}/32" for i in reversed(range(25))]
+    raw = copy.deepcopy(AZURE_SPEC)
+    raw["role"] = role
+    raw["azure"].update(
+        region="future27",
+        regions=regions.copy(),
+        system_single_zone=False,
+        name_prefix="byoc-a12",
+        network_cidr="10.160.0.0/12",
+        system={
+            "min_node_count": 1,
+            "max_node_count": 1,
+            "machine_type": "Standard_D8as_v7",
+        },
+        object_storage={"size_gib": 2},
+        shared_filesystem={"provision": True, "size_gib": 100},
+        edge_source_ranges=ranges.copy(),
+        kubernetes_version="1.30",
+    )
+    spec = ClusterSpec.from_dict(raw)
+    expected = {
+        **AZURE_TFVARS,
+        "region": "future27",
+        "regions": regions,
+        "name_prefix": "byoc-a12",
+        "network_cidr": "10.160.0.0/12",
+        "machine_type": "Standard_D8as_v7",
+        "host_min_node_count": 1,
+        "host_max_node_count": 1,
+        "provision_shared_filesystem": True,
+        "filesystem_size_gib": 100,
+        "edge_source_ranges": ranges,
+        "kubernetes_version": "1.30",
+    }
+    assert spec.azure_cloud().terraform_values(storage_bucket_name="other") == {
+        **expected,
+        "storage_bucket_name": "other",
+    }
+    if role == "training":
+        expected["edge_node"] = False
+    assert spec.terraform_values() == expected
+
+
+def test_azure_edge_ranges_trim_and_drop_repeats_in_order() -> None:
+    raw = copy.deepcopy(AZURE_SPEC)
+    raw["azure"]["edge_source_ranges"] = [
+        " 203.0.113.0/24 ",
+        "192.0.2.0/24",
+        "203.0.113.0/24",
+    ]
+    assert ClusterSpec.from_dict(raw).terraform_values()["edge_source_ranges"] == [
+        "203.0.113.0/24",
+        "192.0.2.0/24",
+    ]
+
+
+@pytest.mark.parametrize("key", AZURE_REQUIRED)
+@pytest.mark.parametrize("fault", ["missing", "non-string", "blank"])
+def test_azure_requires_six_nonblank_strings(key: str, fault: str) -> None:
+    raw = copy.deepcopy(AZURE_SPEC)
+    if fault == "missing":
+        del raw["azure"][key]
+    else:
+        raw["azure"][key] = 123 if fault == "non-string" else "  "
+    with pytest.raises(ValueError, match=key):
+        ClusterSpec.from_dict(raw)
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("name", "acme"),
+        ("name", "acme-AB12CD34"),
+        ("name", "1acme-ab12cd34"),
+        ("name", "a" * 32 + "-ab12cd34"),
+        ("azure.subscription_id", "bad"),
+        ("azure.subscription_id", "AAAAAAAA-1111-4111-8111-111111111111"),
+        ("azure.tenant_id", "22222222222242228222222222222222"),
+        ("azure.tenant_id", "22222222-2222-4222-8222-22222222222B"),
+        ("azure.name_prefix", "byoc-12a"),
+        ("azure.name_prefix", "byoc-ab"),
+        ("azure.name_prefix", "byoc-abcdef"),
+        ("azure.name_prefix", "test-abc"),
+        ("azure.network_cidr", "10.128.0.0/16"),
+        ("azure.network_cidr", "10.129.0.0/12"),
+        ("azure.network_cidr", "2000::/12"),
+        ("azure.storage_account", "arenaabcd1234data"),
+        ("arena.storage.endpoint", "http://arenaab12cd34data.blob.core.windows.net"),
+        ("arena.storage.endpoint", "https://arenaabcd1234data.blob.core.windows.net"),
+        ("arena.storage.bucket", "other-ab12cd34-data"),
+        ("terraform_state.bucket", "other-ab12cd34-tfstate"),
+        ("terraform_state.endpoint", "https://example.org"),
+        ("terraform_state.key", "other"),
+        ("azure.regions", []),
+        ("azure.regions", ["westus"]),
+        ("azure.regions", ["eastus2", "eastus2"]),
+        ("azure.regions", ["eastus2", "  "]),
+        ("azure.regions", ["eastus2", 1]),
+        ("azure.regions", "eastus2"),
+        ("azure.regions", ["eastus2", *[f"future{i}" for i in range(53)]]),
+        ("azure.workers", [{"name": "pool"}]),
+        ("azure.system.machine_type", " "),
+        ("azure.system.min_node_count", 0),
+        ("azure.system.min_node_count", 11),
+        ("azure.system.min_node_count", True),
+        ("azure.system.max_node_count", 2.5),
+        ("azure.object_storage.size_gib", 0),
+        ("azure.object_storage.size_gib", True),
+        ("azure.object_storage.size_gib", 1.5),
+        ("azure.shared_filesystem.provision", "true"),
+        ("azure.shared_filesystem.size_gib", 99),
+        ("azure.shared_filesystem.size_gib", 100.5),
+        ("azure.extra", True),
+        ("azure.system.system_single_zone", True),
+        ("azure.object_storage.endpoint", "example"),
+        ("azure.shared_filesystem.extra", True),
+        *[("azure.system_single_zone", v) for v in ("true", "false", 0, 1, None)],
+        *[
+            ("azure.kubernetes_version", v)
+            for v in ("1.29", "2.30", "1.35.1", "1.x", 1.35)
+        ],
+        *[
+            ("azure.edge_source_ranges", v)
+            for v in ([], ["::/0"], ["192.0.2.0"], ["192.0.2.1/24"], ["0.0.0.0/0"] * 26)
+        ],
+    ],
+)
+def test_azure_rejects_invalid_fields_by_name(path: str, value: object) -> None:
+    raw = copy.deepcopy(AZURE_SPEC)
+    *parents, key = path.split(".")
+    block = raw
+    for parent in parents:
+        block = block[parent]
+    block[key] = value
+    field = (
+        "min_node_count|max_node_count"
+        if key == "min_node_count" and value == 11
+        else key
+    )
+    with pytest.raises(ValueError, match=field):
+        ClusterSpec.from_dict(raw)
+
+
+@pytest.mark.parametrize("other", [AWS_SPEC, GCP_SPEC, NEBIUS_SPEC])
+def test_azure_and_other_provider_blocks_are_mutually_exclusive(other: dict) -> None:
+    provider = other["provider"]
+    with pytest.raises(ValueError, match=provider):
+        ClusterSpec.from_dict({**AZURE_SPEC, provider: other[provider]})
+    with pytest.raises(ValueError, match="azure"):
+        ClusterSpec.from_dict({**other, "azure": AZURE_SPEC["azure"]})
+
+
+def test_azure_provider_requires_azure_block() -> None:
+    raw = copy.deepcopy(AZURE_SPEC)
+    del raw["azure"]
+    with pytest.raises(ValueError, match="azure"):
+        ClusterSpec.from_dict(raw)
+
+
+def test_azure_records_require_keywords_and_are_frozen() -> None:
+    azure = ClusterSpec.from_dict(AZURE_SPEC).azure_cloud()
+    for record in (azure, azure.system, azure.object_storage):
+        fields = record.to_dict()
+        with pytest.raises(TypeError, match="positional"):
+            type(record)(*fields.values())
+        with pytest.raises(FrozenInstanceError, match="assign"):
+            setattr(record, next(iter(fields)), None)
+
+
+def test_azure_data_account_must_match_the_cluster_even_if_the_endpoint_matches() -> (
+    None
+):
+    raw = copy.deepcopy(AZURE_SPEC)
+    raw["azure"]["storage_account"] = "arenazzzzzzzzdata"
+    raw["arena"]["storage"]["endpoint"] = (
+        "https://arenazzzzzzzzdata.blob.core.windows.net"
+    )
+    with pytest.raises(ValueError, match="storage_account"):
+        ClusterSpec.from_dict(raw)
+
+
+def test_another_azure_cluster_uses_its_own_names_and_account() -> None:
+    raw = copy.deepcopy(AZURE_SPEC)
+    raw["name"] = "other-z12xy345"
+    raw["terraform_state"]["bucket"] = "other-z12xy345-tfstate"
+    raw["arena"]["storage"].update(
+        bucket="other-z12xy345-data",
+        endpoint="https://arenaz12xy345data.blob.core.windows.net",
+    )
+    raw["azure"].update(
+        storage_account="arenaz12xy345data", shared_filesystem={"provision": True}
+    )
+    assert ClusterSpec.from_dict(raw).terraform_values() == {
+        **AZURE_TFVARS,
+        "system_single_zone": True,
+        "provision_shared_filesystem": True,
+        "storage_account_name": "arenaz12xy345data",
+        "storage_bucket_name": "other-z12xy345-data",
+    }

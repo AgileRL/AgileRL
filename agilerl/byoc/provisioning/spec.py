@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from agilerl.byoc.provisioning.inference import (
 )
 from agilerl.byoc.provisioning.module_catalog import MODULE_VERSION_RE
 from agilerl.byoc.provisioning.providers.aws.spec import AwsSpec
+from agilerl.byoc.provisioning.providers.azure.spec import AzureSpec
 from agilerl.byoc.provisioning.providers.gcp.spec import GcpSpec
 from agilerl.byoc.provisioning.providers.nebius.spec import NebiusSpec
 from agilerl.byoc.provisioning.records import (
@@ -43,7 +45,7 @@ def pinned_module_version(value: str) -> str:
 
 @dataclass(frozen=True, kw_only=True)
 class TerraformStateSpec(Record):
-    """Dedicated S3-compatible bucket for Terraform state."""
+    """Dedicated bucket or container for Terraform state."""
 
     bucket: str = checked(required_text)
     key: str | None = checked(optional_text, default=None)
@@ -144,7 +146,7 @@ class ArenaSpec(Record):
 class ClusterSpec(Record):
     """Cluster provisioning input: Arena settings plus one cloud block."""
 
-    provider: Literal["nebius", "aws", "gcp"]
+    provider: Literal["nebius", "aws", "gcp", "azure"]
     name: str = checked(not_empty)
     module_version: str | None = checked(pinned_module_version, default=None)
     terraform_state: TerraformStateSpec
@@ -156,6 +158,7 @@ class ClusterSpec(Record):
     nebius: NebiusSpec | None = None
     aws: AwsSpec | None = None
     gcp: GcpSpec | None = None
+    azure: AzureSpec | None = None
 
     @classmethod
     def prepare(cls, data: Mapping[str, object]) -> Mapping[str, object]:
@@ -165,15 +168,23 @@ class ClusterSpec(Record):
             isinstance(values, dict) and set(values) - {"placement", "byoc_scope"}
         ):
             msg = (
-                "Use an 'arena' block and a provider block (nebius, aws, or gcp). "
+                "Use an 'arena' block and a provider block (nebius, aws, gcp, or azure). "
                 "'values' and 'registration' are not accepted."
             )
             raise ValueError(msg)
         return data
 
+    def _blocks(self) -> dict[str, NebiusSpec | AwsSpec | GcpSpec | AzureSpec | None]:
+        return {
+            "nebius": self.nebius,
+            "aws": self.aws,
+            "gcp": self.gcp,
+            "azure": self.azure,
+        }
+
     def __post_init__(self) -> None:
         """Require the cloud block named by provider and no other cloud block."""
-        blocks = {"nebius": self.nebius, "aws": self.aws, "gcp": self.gcp}
+        blocks = self._blocks()
         if blocks[self.provider] is None:
             msg = f"{self.provider} block is required when provider is {self.provider}."
             raise ValueError(msg)
@@ -189,6 +200,41 @@ class ClusterSpec(Record):
                 f"{self.arena.storage.bucket!r}."
             )
             raise ValueError(msg)
+
+        if self.azure is not None:
+            self._validate_azure_storage(self.azure)
+
+    def _validate_azure_storage(self, azure: AzureSpec) -> None:
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}-[a-z0-9]{8}", self.name):
+            msg = "name must be a lowercase cluster slug ending in -<8 letters or digits>."
+            raise ValueError(msg)
+        if azure.storage_account != f"arena{self.name[-8:]}data":
+            msg = "azure.storage_account must match the cluster name."
+            raise ValueError(msg)
+        if (
+            self.arena.storage.endpoint
+            != f"https://{azure.storage_account}.blob.core.windows.net"
+        ):
+            msg = (
+                "arena.storage.endpoint must be the data account's HTTPS Blob endpoint."
+            )
+            raise ValueError(msg)
+        if self.arena.storage.bucket != f"{self.name}-data":
+            msg = "arena.storage.bucket must be the cluster data container."
+            raise ValueError(msg)
+        if self.terraform_state.bucket != f"{self.name}-tfstate":
+            msg = "terraform_state.bucket must be the cluster state container."
+            raise ValueError(msg)
+        if self.terraform_state.endpoint or self.terraform_state.key:
+            msg = "Azure does not allow terraform_state.endpoint or terraform_state.key overrides."
+            raise ValueError(msg)
+
+    def azure_cloud(self) -> AzureSpec:
+        """Return the Azure block."""
+        if self.azure is None:
+            msg = f"Cluster {self.name!r} has no azure block."
+            raise ValueError(msg)
+        return self.azure
 
     def nebius_cloud(self) -> NebiusSpec:
         """Return the Nebius block."""
@@ -206,7 +252,7 @@ class ClusterSpec(Record):
 
     def name_prefix(self) -> str:
         """Return the name prefix of the provisioner of a cluster with per-job VMs."""
-        block = {"nebius": self.nebius, "aws": self.aws, "gcp": self.gcp}[self.provider]
+        block = self._blocks()[self.provider]
         name_prefix = block.name_prefix if block is not None else None
         if name_prefix is None:
             msg = (
@@ -226,7 +272,11 @@ class ClusterSpec(Record):
     def terraform_values(self) -> dict[str, object]:
         """Return Terraform variables for this cluster."""
         storage = self.arena.storage
-        if self.provider == "gcp":
+        if self.provider == "azure":
+            values = self.azure_cloud().terraform_values(
+                storage_bucket_name=storage.bucket
+            )
+        elif self.provider == "gcp":
             values = self.gcp_cloud().terraform_values(
                 storage_bucket_name=storage.bucket
             )

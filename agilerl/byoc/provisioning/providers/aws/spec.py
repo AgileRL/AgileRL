@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from agilerl.byoc.provisioning.defaults import (
     CLUSTER_DEFAULTS,
     RESERVED_GROUP_NAMES,
+    SystemNodeRange,
     supported_kubernetes_version,
 )
 from agilerl.byoc.provisioning.records import (
@@ -27,22 +28,10 @@ AWS_ACCOUNT_ID_PATTERN = r"[0-9]{12}"
 
 
 @dataclass(frozen=True, kw_only=True)
-class AwsSystemNodeGroupSpec(Record):
+class AwsSystemNodeGroupSpec(SystemNodeRange):
     """EKS system node group settings."""
 
-    min_node_count: int = checked(
-        positive, default=CLUSTER_DEFAULTS.host_nodes.min_node_count
-    )
-    max_node_count: int = checked(
-        positive, default=CLUSTER_DEFAULTS.host_nodes.max_node_count
-    )
     instance_type: str = CLUSTER_DEFAULTS.providers["aws"].host_machine
-
-    def __post_init__(self) -> None:
-        """Autoscaling min must not exceed max."""
-        if self.min_node_count > self.max_node_count:
-            msg = "system min_node_count must be less than or equal to max_node_count."
-            raise ValueError(msg)
 
 
 @dataclass(frozen=True, kw_only=True)
