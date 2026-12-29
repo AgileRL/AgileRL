@@ -47,6 +47,9 @@ MANAGED_RESOURCES = {
         "publicIPAddresses",
     ),
 }
+# The Terraform provider also asks for storage account keys on every read. It carries
+# on when Azure refuses, and the module never uses the keys, so the role leaves
+# Microsoft.Storage/storageAccounts/listKeys/action out.
 INSTALLER_ACTIONS = {
     "Microsoft.ContainerService/managedClusters/listClusterUserCredential/action",
     "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",

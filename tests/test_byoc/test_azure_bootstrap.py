@@ -25,7 +25,7 @@ from .azure_cli import (
 )
 from .nebius_world import World
 from .terraform_values import evaluate
-from .test_module_catalog import azure_plan
+from .test_module_catalog import azure_plan, azure_tf_text
 
 WRITE_DELETE = {
     "Resources": ["subscriptions/resourceGroups"],
@@ -68,6 +68,12 @@ ACTIONS = (
         "Microsoft.Network/networkSecurityGroups/join/action",
         "Microsoft.Network/natGateways/join/action",
         "Microsoft.Network/publicIPAddresses/join/action",
+    }
+)
+# Calls azurerm makes on storage account reads whose 403 reply is harmless.
+EXPECTED_DENIED = frozenset(
+    {
+        "Microsoft.Storage/storageAccounts/listKeys/action",
     }
 )
 
@@ -363,3 +369,48 @@ def test_bootstrap_names_unregistering_provider(subscription: Subscription) -> N
 def test_register_accepts_whitespace_reply(subscription: Subscription) -> None:
     subscription.fault = ("provider register", "whitespace")
     assert run_az("provider register", SUB, "--namespace", "Microsoft.Compute") is None
+
+
+def test_the_role_leaves_out_calls_the_provider_can_do_without(
+    subscription: Subscription,
+) -> None:
+    bootstrap_provisioner(SUB, TENANT)
+    [(operation, document)] = subscription.writes
+    assert operation == "role definition create"
+    check_role(document)
+    assert EXPECTED_DENIED.isdisjoint(document["actions"])
+    assert document["notactions"] == []
+
+
+def test_module_storage_stays_on_management_plane_without_account_keys() -> None:
+    plan = azure_plan(
+        subscription_id=SUB,
+        tenant_id=TENANT,
+        provision_shared_filesystem=True,
+    )
+    (provider,) = [
+        block
+        for kind, labels, block in plan.body.blocks
+        if kind == "provider" and labels == ("azurerm",)
+    ]
+    (features,) = [block for kind, _, block in provider.blocks if kind == "features"]
+    (storage,) = [block for kind, _, block in features.blocks if kind == "storage"]
+    assert evaluate(storage.attributes["data_plane_available"], plan.scope) is False
+
+    for kind in ("azurerm_storage_container", "azurerm_storage_share"):
+        resources = plan.resources(kind)
+        assert resources
+        for resource in resources.values():
+            assert "storage_account_id" in resource.body.attributes
+            assert "storage_account_name" not in resource.body.attributes
+
+    text = azure_tf_text()
+    for attribute in (
+        "primary_access_key",
+        "secondary_access_key",
+        "primary_connection_string",
+        "secondary_connection_string",
+        "primary_blob_connection_string",
+        "secondary_blob_connection_string",
+    ):
+        assert attribute not in text
