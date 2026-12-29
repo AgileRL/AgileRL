@@ -1060,6 +1060,15 @@ def test_a_metric_the_run_does_not_report_exits_2_and_is_named(
     assert result.stdout == ""
 
 
+def test_a_named_metric_of_a_run_with_no_finished_step_prints_no_results(
+    arena: FakeArena,
+) -> None:
+    """AF14.1310: Arena reports no metric at all until a step finishes."""
+    arena.routes[("GET", METRICS)] = []
+
+    assert metrics(arena, "--metric", "loss") == ["No results."]
+
+
 def test_named_metrics_as_json_keep_only_their_series(arena: FakeArena) -> None:
     arena.routes[("GET", METRICS)] = [REWARD, LOSS_A, LOSS_B]
 

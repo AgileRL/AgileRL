@@ -634,7 +634,8 @@ def runs_metrics(
 ) -> None:
     """Print summary statistics (first, last, lowest, and highest values) for each metric of RUN, or per-step values with --metric."""
     metrics = call_run(settings, "GET", agent, run, "metrics")
-    if names:
+    # Arena reports no metric until a step finishes, so there is no name to check.
+    if names and metrics:
         metrics = named_metrics(metrics, names, run)
     if json_output_enabled():
         print_json(metrics)
