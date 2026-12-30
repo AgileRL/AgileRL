@@ -4706,3 +4706,41 @@ def test_provisioner_destroy_refuses_missing_state_with_errored_state_on_all_fou
     assert "errored.tfstate" in caught.value.message
     assert SECRET_SENTINEL not in caught.value.message
     assert errored.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("zone", "pv_name"),
+    [
+        pytest.param("eu-west-2b", "pvc-0a1b2c3d", id="aws"),
+        pytest.param("us-central1-a", "pvc-9f8e7d6c", id="gcp"),
+    ],
+)
+def test_health_displays_remembered_trace_zone_and_repair_instruction(
+    arena: FakeArena, zone: str, pv_name: str
+) -> None:
+    """MKT39aa promise 9: CLI shows the remembered trace zone and repair instruction from the API."""
+    message = f"Traces are not being saved. The trace database last used this disk in zone {zone}."
+    fix = (
+        f"Bring up or uncordon an eligible node in zone {zone} so the database "
+        f"reattaches without losing traces, or check `kubectl get pv {pv_name} "
+        "-o jsonpath='{.spec.nodeAffinity}'` for other affinity constraints."
+    )
+    arena.routes[("GET", f"clusters/{CLUSTER}/health")] = {
+        "checks": [
+            {
+                "id": "traces",
+                "title": "Trace storage",
+                "status": "failing",
+                "message": message,
+                "fix": fix,
+            }
+        ]
+    }
+
+    result = run("health", CLUSTER)
+
+    assert result.exit_code == 0, result.output
+    assert "Trace storage" in result.output
+    assert "failing" in result.output
+    assert message in result.output
+    assert fix in result.output
