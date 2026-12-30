@@ -155,6 +155,7 @@ def tiles_lines(tiles: dict) -> Lines:
         ("Calls today", calls_text(tiles["callsToday"])),
         ("Spend this month", money(tiles["spendThisMonthUsd"])),
         ("Credits", ", ".join(credit)),
+        ("Signup credit", (balance.get("signupCredit") or {}).get("message", "")),
         ("Runway", runway_text(balance)),
     ]
 

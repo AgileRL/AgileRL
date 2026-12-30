@@ -92,6 +92,15 @@ def retry_after(header: str | None) -> float:
     return min(max(0.0, seconds), longest)
 
 
+def response_detail(status: int, raw: str, body: dict | None) -> str:
+    """Keep the work error and any separate signup credit notice."""
+    detail = error_message(body) if body else (raw.strip()[:500] or "No details.")
+    notice = body.get("signupCredit") if body and status == 402 else None
+    if isinstance(notice, dict) and isinstance(message := notice.get("message"), str):
+        return f"{detail} {message}"
+    return detail
+
+
 def response_error(status: int, raw: str) -> ArenaAPIError:
     """The error a failed Arena response stands for.
 
@@ -100,7 +109,7 @@ def response_error(status: int, raw: str) -> ArenaAPIError:
     :return: The matching error.
     """
     body = error_body(raw)
-    detail = error_message(body) if body else (raw.strip()[:500] or "No details.")
+    detail = response_detail(status, raw, body)
     # A route Arena hasn't built yet: no such path, or the path takes other methods.
     # Arena answers an unknown path {"error": "not_found"} and nothing else.
     if status == 405 or (status == 404 and body in (None, {"error": "not_found"})):

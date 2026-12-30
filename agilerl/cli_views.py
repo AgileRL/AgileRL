@@ -65,6 +65,7 @@ def credits_lines(billing: dict) -> Lines:
         ),
         ("Auto top-up", auto),
         ("State", credit_state(billing)),
+        ("Signup credit", (billing.get("signupCredit") or {}).get("message", "")),
     ]
 
 
