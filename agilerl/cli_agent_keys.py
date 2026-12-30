@@ -207,7 +207,10 @@ def keys_list(settings: Settings, agent: str) -> None:
 @agent_command
 @click.pass_obj
 def keys_revoke(settings: Settings, agent: str, key: str, yes: bool) -> None:
-    """Revoke KEY (label or ID). Requests using it are rejected immediately."""
+    """Revoke KEY (label or ID).
+
+    New requests using it are refused at once; answers already being sent finish.
+    """
     with arena(settings) as client:
         path = agent_path(agent, "keys", key_id(client, agent, key))
         confirm(f"Revoke key {key}?", yes)
