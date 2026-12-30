@@ -1089,8 +1089,8 @@ def destroy_interrupted_message(command: str) -> str:
     return (
         "The deletion stopped before it finished, and your cloud may still be "
         "deleting resources.\n"
-        "If Terraform said above that it could not save its state, fix that first. "
-        "Then run it again to finish:\n"
+        "Arena checks whether it needs to save state first. "
+        "Run the same command again to finish:\n"
         f"  {command}\n"
         "Add any other options you used.\n"
         "If that reports a locked state, check that nobody else is changing this "

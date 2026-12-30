@@ -51,6 +51,7 @@ from agilerl.byoc.provisioning.providers.aws.cilium import (
 )
 from agilerl.byoc.provisioning.providers.base import refuse_destroy_while_job_vms
 from agilerl.byoc.provisioning.providers.gcp import gcloud
+from agilerl.byoc.provisioning.providers.gcp.provider import GcpProvider
 from agilerl.byoc.provisioning.providers.nebius.provider import NebiusProvider
 from agilerl.byoc.provisioning.provisioner import ClusterProvisioner
 from agilerl.byoc.provisioning.spec import ClusterSpec
@@ -87,6 +88,17 @@ from .test_aws_cilium_agents import NEW, OLD
 from .test_aws_cilium_upgrade import FakeHelmCluster
 from .test_module_catalog import MOST_REGIONS, catalogue
 from .test_provisioned_cluster_spec import AWS_SPEC, AZURE_SPEC, GCP_SPEC, NEBIUS_SPEC
+from .test_state_recovery import (
+    SECRET_SENTINEL,
+    FakeTerraform,
+    assert_push_failure_message,
+    assert_saved_notice,
+    assert_state_change_failure_message,
+    assert_state_push_args,
+    cloud_spec,
+    make_state,
+    write_errored_state,
+)
 
 CLUSTER = "01JF8Z5R2M3N4P5Q6R7S8T9V0W"
 UID = "6f1c2d3e-0000-4000-8000-000000000001"
@@ -4256,8 +4268,9 @@ def test_destroy_ctrl_c_explains_recovery_and_omits_urls_and_keys(
         "The deletion stopped before it finished, and your cloud may still be "
         "deleting resources." in result.output
     )
-    state = result.output.index("could not save its state, fix that first")
-    assert state < result.output.index("arena clusters destroy")
+    assert "fix that first" not in result.output.lower()
+    assert "state" in result.output.lower()
+    assert re.search(r"\bsave[sd]?\b.{0,40}\bfirst\b", result.output, re.IGNORECASE)
     assert "Add any other options you used." in result.output
     assert (
         "If that reports a locked state, check that nobody else is changing this "
@@ -4293,3 +4306,403 @@ def test_destroy_declining_confirmation_aborts_without_saying_cloud_is_deleting(
     assert result.exit_code == 1
     assert "Aborted!" in result.output
     assert "still be deleting" not in result.output.lower()
+
+
+def state_recovery_provider(
+    work_dir: Path, kubeconfig: Path, remote_state: bool = True
+) -> object:
+    """Provider using the real ``TerraformRunner`` while skipping cloud API calls."""
+
+    class Provider(GcpProvider):
+        def check_account(self, spec: ClusterSpec, creating: bool = False) -> None:
+            return None
+
+        def gpu_quota_regions(self, _spec: ClusterSpec) -> list[str]:
+            return []
+
+        def created_projects(self, _query: object) -> tuple[bool, bool]:
+            return (False, False)
+
+        def prepare(
+            self,
+            spec: ClusterSpec,
+            runner: TerraformRunner,
+            state_dir: Path,
+            **_: object,
+        ) -> tuple[ClusterSpec, Path]:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            return spec, work_dir
+
+        def open_state(
+            self, spec: ClusterSpec, runner: TerraformRunner, state_dir: Path
+        ) -> Path | None:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            runner.initialize(work_dir, spec)
+            return work_dir
+
+        def import_ids(self, _query: object) -> dict[str, str]:
+            return {}
+
+        def install_cni(self, _query: object) -> None:
+            return None
+
+        def has_old_access(self, _query: object) -> bool:
+            return False
+
+        def hand_over(self, _query: object) -> bool:
+            return False
+
+        def remote_state_available(self, _spec: ClusterSpec) -> bool:
+            return remote_state
+
+        def check_missing_state(self, _spec: ClusterSpec) -> None:
+            return None
+
+        def refuse_while_job_vms(self, _spec: ClusterSpec) -> None:
+            return None
+
+        def before_destroy(self, _query: object) -> None:
+            return None
+
+        def destroy_exclusions(self, _query: object) -> tuple[str, ...]:
+            return ()
+
+        def destroy_deferred(self, _query: object) -> None:
+            return None
+
+        def finish_destroy(self, *_args: object, **_kwargs: object) -> bool:
+            return False
+
+        def cluster_outputs(
+            self,
+            values: dict[str, object],
+            output_dir: Path,
+            run: object,
+            spec: ClusterSpec | None = None,
+        ) -> ClusterOutputs:
+            kubeconfig.parent.mkdir(parents=True, exist_ok=True)
+            kubeconfig.write_text("kubeconfig\n", encoding="utf-8")
+            return ClusterOutputs(
+                cluster_name=str(values.get("cluster_name", "acme-0a1b2c3d")),
+                context="ctx",
+                kubeconfig_path=kubeconfig,
+                storage_access_key_id="key",
+                storage_secret_access_key="secret",
+                worker_node_group_ids={},
+            )
+
+        def post_apply(
+            self, spec: ClusterSpec, outputs: ClusterOutputs
+        ) -> ClusterOutputs:
+            return outputs
+
+        def finish_create(self, spec: ClusterSpec, outputs: ClusterOutputs) -> None:
+            return None
+
+    return Provider()
+
+
+def wire_state_recovery_cli(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake: object,
+    remote_state: bool = True,
+) -> tuple[Path, Path]:
+    """Wire ``arena clusters`` commands to the real provisioner, runner, and *fake* terraform."""
+    out_dir = tmp_path / "out"
+    tf_dir = out_dir / "terraform"
+    tf_dir.mkdir(parents=True, exist_ok=True)
+    provider = state_recovery_provider(
+        tf_dir, out_dir / "kubeconfig", remote_state=remote_state
+    )
+    runner = TerraformRunner(run=fake)
+
+    monkeypatch.setattr(provisioner, "get_provider", lambda _name: provider)
+    monkeypatch.setattr(cloud, "get_provider", lambda _name: provider)
+    monkeypatch.setattr(
+        cloud,
+        "provisioner_for",
+        lambda _version, _modules: ClusterProvisioner(runner=runner),
+    )
+    monkeypatch.setattr(cloud, "require_install_tools", lambda: None)
+    serve_spec(arena, GCP_SPEC)
+    arena.routes[("GET", f"clusters/{CLUSTER}")] = {
+        **CLUSTER_VIEW,
+        "provider": "gcp",
+        "role": "training",
+        "status": "Connected",
+    }
+    arena.routes[("POST", f"clusters/{CLUSTER}/disable")] = {"status": "Disabled"}
+    arena.routes[("POST", f"clusters/{CLUSTER}/provision/destroyed")] = {}
+    return out_dir, tf_dir
+
+
+def test_cli_create_pushes_errored_state_before_plan_and_apply(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promises 1, 2 & 7: ``arena clusters create`` recovers errored.tfstate before plan/apply."""
+    fake = FakeTerraform()
+    out_dir, tf_dir = wire_state_recovery_cli(arena, tmp_path, monkeypatch, fake)
+    errored = write_errored_state(tf_dir, make_state(value=SECRET_SENTINEL))
+
+    result = run("create", CLUSTER, "--yes", "--output-dir", str(out_dir))
+
+    assert result.exit_code == 0, result.output
+    assert not errored.exists()
+    assert SECRET_SENTINEL not in result.output
+    assert_saved_notice(result.output, exact_lines=False)
+    verbs = [call.args[:2] for call in fake.calls]
+    assert verbs[:2] == [["init", "-input=false"], ["state", "pull"]]
+    assert_state_push_args(fake.calls[2].args)
+    assert verbs.index(["state", "push"]) < verbs.index(["plan", "-input=false"])
+    assert verbs.index(["plan", "-input=false"]) < verbs.index(
+        ["apply", "-input=false"]
+    )
+
+
+def test_cli_create_stops_when_errored_state_push_fails(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promises 3 & 7: ``arena clusters create`` exits 1 and runs no plan/apply on push failure."""
+    reason = "Failed to persist state: dial tcp: connection refused"
+    fake = FakeTerraform(push_rc=1, push_stderr=reason)
+    out_dir, tf_dir = wire_state_recovery_cli(arena, tmp_path, monkeypatch, fake)
+    errored = write_errored_state(tf_dir, make_state(value=SECRET_SENTINEL))
+    original = errored.read_text(encoding="utf-8")
+
+    result = run("create", CLUSTER, "--yes", "--output-dir", str(out_dir))
+
+    assert result.exit_code == 1
+    assert errored.read_text(encoding="utf-8") == original
+    assert SECRET_SENTINEL not in result.output
+    assert_push_failure_message(result.output, reason)
+    assert all(call.args[0] not in ("plan", "apply", "destroy") for call in fake.calls)
+
+
+def test_cli_create_failed_apply_leaving_errored_state_tells_user_repeating_saves_state_first(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promises 6 & 7: failed apply leaving errored.tfstate advises repeating create to save state first."""
+
+    def fail_apply(
+        args: list[str], cwd: Path
+    ) -> subprocess.CompletedProcess[str] | None:
+        if args[0] == "apply":
+            write_errored_state(cwd, make_state(value=SECRET_SENTINEL))
+            return subprocess.CompletedProcess(
+                ["terraform", *args], 1, "", "Failed to save state"
+            )
+        return None
+
+    fake = FakeTerraform(on_call=fail_apply)
+    out_dir, tf_dir = wire_state_recovery_cli(arena, tmp_path, monkeypatch, fake)
+
+    result = run("create", CLUSTER, "--yes", "--output-dir", str(out_dir))
+
+    assert result.exit_code == 1
+    assert (tf_dir / "errored.tfstate").is_file()
+    assert SECRET_SENTINEL not in result.output
+    assert f"arena clusters create {CLUSTER}" in result.output
+    assert_state_change_failure_message(result.output)
+
+
+def test_cli_destroy_pushes_errored_state_before_state_list_and_destroy(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promises 1, 2 & 7: ``arena clusters destroy`` recovers errored.tfstate before state list/destroy."""
+    fake = FakeTerraform()
+    out_dir, tf_dir = wire_state_recovery_cli(arena, tmp_path, monkeypatch, fake)
+    errored = write_errored_state(tf_dir, make_state(value=SECRET_SENTINEL))
+
+    result = run("destroy", CLUSTER, "--yes", "--output-dir", str(out_dir))
+
+    assert result.exit_code == 0, result.output
+    assert not errored.exists()
+    assert SECRET_SENTINEL not in result.output
+    assert_saved_notice(result.output, exact_lines=False)
+    verbs = [call.args[:2] for call in fake.calls]
+    assert verbs[:2] == [["init", "-input=false"], ["state", "pull"]]
+    assert_state_push_args(fake.calls[2].args)
+    assert verbs.index(["state", "push"]) < verbs.index(["state", "list"])
+    assert verbs.index(["state", "list"]) < verbs.index(["destroy", "-input=false"])
+
+
+def test_cli_destroy_stops_when_errored_state_push_fails(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promises 3 & 7: ``arena clusters destroy`` exits 1 and destroys nothing on push failure."""
+    reason = "Failed to persist state: HTTP error: 403"
+    fake = FakeTerraform(push_rc=1, push_stderr=reason)
+    out_dir, tf_dir = wire_state_recovery_cli(arena, tmp_path, monkeypatch, fake)
+    errored = write_errored_state(tf_dir, make_state(value=SECRET_SENTINEL))
+    original = errored.read_text(encoding="utf-8")
+
+    result = run("destroy", CLUSTER, "--yes", "--output-dir", str(out_dir))
+
+    assert result.exit_code == 1
+    assert errored.read_text(encoding="utf-8") == original
+    assert SECRET_SENTINEL not in result.output
+    assert_push_failure_message(result.output, reason)
+    assert all(call.args[0] != "destroy" for call in fake.calls)
+
+
+def test_cli_outputs_never_reads_old_state_while_errored_state_exists(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promises 1 & 7: read-only ``arena clusters outputs`` either pushes errored.tfstate first or refuses."""
+    fake = FakeTerraform()
+    _out_dir, tf_dir = wire_state_recovery_cli(arena, tmp_path, monkeypatch, fake)
+    errored = write_errored_state(tf_dir, make_state(value=SECRET_SENTINEL))
+    original = errored.read_text(encoding="utf-8")
+
+    result = run("outputs", CLUSTER, "--state-dir", str(tf_dir))
+
+    assert SECRET_SENTINEL not in result.output
+    verbs = [call.args[:2] for call in fake.calls]
+    if result.exit_code == 0:
+        assert ["state", "pull"] in verbs
+        assert ["state", "push"] in verbs
+        pull_idx = verbs.index(["state", "pull"])
+        push_idx = verbs.index(["state", "push"])
+        assert_state_push_args(fake.calls[push_idx].args)
+        assert (
+            verbs.index(["init", "-input=false"])
+            < pull_idx
+            < push_idx
+            < verbs.index(["output", "-json"])
+        )
+        assert not errored.exists()
+        assert_saved_notice(result.output, exact_lines=False)
+        assert "acme-0a1b2c3d" in result.output
+    else:
+        assert result.exit_code == 1
+        assert ["output", "-json"] not in verbs
+        assert errored.read_text(encoding="utf-8") == original
+        assert re.search(
+            r"errored\.tfstate|unsaved|state", result.output, re.IGNORECASE
+        )
+
+
+def test_cli_outputs_stops_without_reading_outputs_when_errored_state_push_fails(
+    arena: FakeArena, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promises 1, 3 & 7: ``arena clusters outputs`` never reads outputs if push fails."""
+    reason = "Failed to persist state: HTTP error: 500"
+    fake = FakeTerraform(push_rc=1, push_stderr=reason)
+    _out_dir, tf_dir = wire_state_recovery_cli(arena, tmp_path, monkeypatch, fake)
+    errored = write_errored_state(tf_dir, make_state(value=SECRET_SENTINEL))
+    original = errored.read_text(encoding="utf-8")
+
+    result = run("outputs", CLUSTER, "--state-dir", str(tf_dir))
+
+    assert result.exit_code == 1
+    assert errored.read_text(encoding="utf-8") == original
+    assert SECRET_SENTINEL not in result.output
+    assert all(call.args[0] != "output" for call in fake.calls)
+
+
+@pytest.mark.parametrize("method", ["plan", "cluster_exists", "write_kubeconfig"])
+def test_provisioner_other_state_commands_handle_errored_state_after_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """Promise 1: provisioner.plan, cluster_exists, and write_kubeconfig never read stale state."""
+    tf_dir = tmp_path / "terraform"
+    tf_dir.mkdir()
+    errored = write_errored_state(tf_dir, make_state())
+    original = errored.read_text(encoding="utf-8")
+    fake = FakeTerraform()
+    provider = state_recovery_provider(tf_dir, tmp_path / "kubeconfig")
+    monkeypatch.setattr(provisioner, "get_provider", lambda _name: provider)
+    prov = ClusterProvisioner(runner=TerraformRunner(run=fake))
+    spec = ClusterSpec.from_dict(GCP_SPEC)
+
+    if method == "plan":
+        prov.plan(spec, tf_dir)
+        verbs = [call.args[:2] for call in fake.calls]
+        assert verbs[:2] == [["init", "-input=false"], ["state", "pull"]]
+        assert_state_push_args(fake.calls[2].args)
+        assert not errored.exists()
+        return
+
+    refusal: str | None = None
+    try:
+        if method == "cluster_exists":
+            prov.cluster_exists(spec, tf_dir)
+        else:
+            prov.write_kubeconfig(spec, tf_dir, tmp_path)
+    except click.ClickException as caught:
+        refusal = caught.message
+
+    verbs = [call.args[:2] for call in fake.calls]
+    if refusal is not None:
+        assert ["state", "list"] not in verbs
+        assert ["output", "-json"] not in verbs
+        assert errored.read_text(encoding="utf-8") == original
+        assert re.search(r"errored\.tfstate|unsaved|state", refusal, re.IGNORECASE)
+    else:
+        assert verbs[:2] == [["init", "-input=false"], ["state", "pull"]]
+        assert_state_push_args(fake.calls[2].args)
+        assert not errored.exists()
+
+
+@pytest.mark.parametrize("delete_storage", [False, True])
+def test_cli_destroy_refuses_to_record_destroyed_when_state_missing_with_errored_state(
+    arena: FakeArena,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delete_storage: bool,
+) -> None:
+    """L3: destroy stops and never records destroyed while errored.tfstate exists and no saved state was found."""
+    fake = FakeTerraform()
+    out_dir, tf_dir = wire_state_recovery_cli(
+        arena, tmp_path, monkeypatch, fake, remote_state=False
+    )
+    arena.routes[("DELETE", f"clusters/{CLUSTER}")] = 204
+    errored = write_errored_state(tf_dir, make_state(value=SECRET_SENTINEL))
+    original = errored.read_bytes()
+
+    args = ["destroy", CLUSTER, "--yes", "--output-dir", str(out_dir)]
+    if delete_storage:
+        args.append("--delete-storage")
+    result = run(*args)
+
+    assert result.exit_code == 1
+    assert "errored.tfstate" in result.output
+    assert SECRET_SENTINEL not in result.output
+    assert errored.read_bytes() == original
+    assert ("POST", f"clusters/{CLUSTER}/provision/destroyed") not in arena.paths()
+    assert ("DELETE", f"clusters/{CLUSTER}") not in arena.paths()
+
+
+@pytest.mark.parametrize("cloud_name", ["aws", "gcp", "nebius", "azure"])
+@pytest.mark.parametrize("delete_storage", [False, True])
+def test_provisioner_destroy_refuses_missing_state_with_errored_state_on_all_four_clouds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cloud_name: str,
+    delete_storage: bool,
+) -> None:
+    """L3 + Promise 9: ClusterProvisioner.destroy stops naming errored.tfstate on all four clouds."""
+    tf_dir = tmp_path / "terraform"
+    tf_dir.mkdir()
+    errored = write_errored_state(tf_dir, make_state(value=SECRET_SENTINEL))
+    original = errored.read_bytes()
+    fake = FakeTerraform()
+    provider = state_recovery_provider(
+        tf_dir, tmp_path / "kubeconfig", remote_state=False
+    )
+    monkeypatch.setattr(provisioner, "get_provider", lambda _name: provider)
+    prov = ClusterProvisioner(runner=TerraformRunner(run=fake))
+
+    with pytest.raises(click.ClickException) as caught:
+        prov.destroy(
+            cloud_spec(cloud_name),
+            tf_dir,
+            before_teardown=lambda: None,
+            delete_storage=delete_storage,
+        )
+
+    assert "errored.tfstate" in caught.value.message
+    assert SECRET_SENTINEL not in caught.value.message
+    assert errored.read_bytes() == original

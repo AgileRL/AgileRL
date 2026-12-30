@@ -26,6 +26,7 @@ from agilerl.byoc.provisioning.providers.base import (
 from agilerl.byoc.provisioning.spec import ClusterSpec
 from agilerl.byoc.provisioning.terraform import (
     PLAN_FILE,
+    UNSAVED_STATE,
     ClusterOutputs,
     TerraformRunner,
     absolute_path,
@@ -236,6 +237,12 @@ class ClusterProvisioner:
                 self.runner.initialize_without_backend(work_dir)
             else:
                 self.runner.initialize(work_dir, spec)
+        elif (local_state.parent / UNSAVED_STATE).is_file():
+            msg = (
+                f"Arena found {local_state.parent / UNSAVED_STATE} but no saved "
+                "Terraform state. Keep the file and contact support before deleting the cluster."
+            )
+            raise click.ClickException(msg)
 
         before_teardown()
         provider.refuse_while_job_vms(spec)

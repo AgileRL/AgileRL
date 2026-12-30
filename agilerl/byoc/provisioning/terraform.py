@@ -31,6 +31,7 @@ from agilerl.byoc.provisioning.providers import get_provider
 from agilerl.byoc.provisioning.spec import ClusterSpec
 
 MISSING_STATE_MARKER = "no state file was found"
+UNSAVED_STATE = "errored.tfstate"
 PLAN_FILE = "arena.tfplan"
 NEBIUS_NODE_GROUP = "nebius_mk8s_v1_node_group."
 NODES_REPLACED = "updated; nodes may be replaced one at a time"
@@ -40,14 +41,16 @@ CHILD_MODULE_PREFIX = re.compile(r"^(module\.[^.\[]+(\[[^\]]*\])?\.)+")
 
 
 @contextmanager
-def _defer_sigint() -> Generator[None, None, None]:
+def _defer_sigint(
+    message: str = "Interrupt received; waiting for Terraform to stop safely. "
+    "Press Ctrl-C again to stop it at once.",
+) -> Generator[None, None, None]:
     """Wait for a state-changing Terraform call to exit on Ctrl-C before raising.
 
     A Python signal handler is not inherited by the child process, so Terraform
-    receives the terminal's own SIGINT directly (first stops it cleanly, second
-    stops it at once) while ``subprocess.run`` keeps waiting. If SIGINT is sent
-    only to this process, this waits until Terraform finishes, then raises
-    ``KeyboardInterrupt``.
+    receives the terminal's own SIGINT directly while ``subprocess.run``
+    keeps waiting. If SIGINT is sent only to this process, this waits until
+    Terraform finishes, then raises ``KeyboardInterrupt``.
     """
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -59,11 +62,7 @@ def _defer_sigint() -> Generator[None, None, None]:
         if not interrupted:
             interrupted = True
             with suppress(OSError):
-                click.echo(
-                    "Interrupt received; waiting for Terraform to stop safely. "
-                    "Press Ctrl-C again to stop it at once.",
-                    err=True,
-                )
+                click.echo(message, err=True)
 
     previous = signal.signal(signal.SIGINT, handle)
     try:
@@ -145,6 +144,107 @@ def local_terraform_state_has_resources(path: Path) -> bool:
     return isinstance(resources, list) and any(
         isinstance(item, dict) and item.get("mode") == "managed" for item in resources
     )
+
+
+def _state_locked(reason: str) -> bool:
+    return "error acquiring the state lock" in reason.lower()
+
+
+def _recovery_failure(reason: str) -> NoReturn:
+    """Keep Terraform's lock bypass hint out of the recovery instructions."""
+    if _state_locked(reason):
+        msg = (
+            "Terraform could not acquire the state lock. Another run may be using "
+            "this cluster. Wait for it to finish and repeat the same Arena command. "
+            "If nobody is running one, contact support."
+        )
+    else:
+        msg = (
+            f"Arena kept {UNSAVED_STATE}. {reason}\n"
+            "If the connection failed, restore it and repeat the same Arena command. "
+            "Otherwise, contact support."
+        )
+    raise click.ClickException(msg)
+
+
+def _instance_key(
+    resource: dict[str, Any], instance: object, source: str
+) -> tuple[str, str, object]:
+    """An uncertain cloud ID must never match one in the other snapshot."""
+    if (
+        not isinstance(instance, dict)
+        or not isinstance(instance.get("attributes"), dict)
+        or ("index_key" in instance and type(instance["index_key"]) not in (int, str))
+    ):
+        _recovery_failure(f"Arena could not read a resource instance in {source}.")
+    cloud_id = instance["attributes"].get("id")
+    if instance.get("deposed") or not isinstance(cloud_id, str) or not cloud_id.strip():
+        cloud_id = object()
+    return resource.get("module", ""), state_address(resource, instance), cloud_id
+
+
+def _recovery_state(text: str, source: str) -> dict[str, Any]:
+    """Read a Terraform snapshot without quoting its contents in an error."""
+    try:
+        state = json.loads(text)
+    except ValueError:
+        _recovery_failure(f"{source} is not valid JSON.")
+
+    if (
+        not isinstance(state, dict)
+        or state.get("version") != 4
+        or not isinstance(state.get("resources"), list)
+    ):
+        _recovery_failure(
+            f"Arena could not understand the Terraform state in {source}."
+        )
+    if type(state.get("serial")) is not int or state["serial"] < 0:
+        _recovery_failure(f"Arena could not read the state serial in {source}.")
+    return state
+
+
+def _managed_instances(
+    state: dict[str, Any], source: str
+) -> set[tuple[str, str, object]]:
+    """Identify managed instances by module, indexed address and cloud ID."""
+    invalid = f"Arena could not understand the Terraform state in {source}."
+    instances = set()
+    for resource in state["resources"]:
+        if not isinstance(resource, dict):
+            _recovery_failure(invalid)
+        if resource.get("mode") == "data":
+            continue
+        if (
+            resource.get("mode") != "managed"
+            or not isinstance(resource.get("module", ""), str)
+            or not isinstance(resource.get("type"), str)
+            or not isinstance(resource.get("name"), str)
+            or not isinstance(resource.get("instances"), list)
+        ):
+            _recovery_failure(invalid)
+        for instance in resource["instances"]:
+            instances.add(_instance_key(resource, instance, source))
+    return instances
+
+
+def _check_recovery_folder(work_dir: Path, cluster: str) -> None:
+    """Check the cluster name before replacing the working files."""
+    path = work_dir / UNSAVED_STATE
+    inputs = work_dir / "terraform.tfvars.json"
+    if not path.is_file() or not inputs.exists():
+        return
+    try:
+        previous = json.loads(inputs.read_text(encoding="utf-8"))["cluster_name"]
+    except (OSError, ValueError, KeyError, TypeError):
+        previous = None
+    if not isinstance(previous, str) or not previous:
+        _recovery_failure(f"Arena could not read the cluster name in {inputs}.")
+    if previous != cluster:
+        msg = (
+            f"{path} belongs to cluster {previous}. "
+            f"Use a separate output folder for cluster {cluster}."
+        )
+        raise click.ClickException(msg)
 
 
 class TerraformApplyError(click.ClickException):
@@ -253,6 +353,7 @@ class TerraformRunner:
             raise click.ClickException(msg)
         source = files(MODULES_PACKAGE).joinpath(module_name)
         work_dir = absolute_path(state_dir)
+        _check_recovery_folder(work_dir, spec.name)
         work_dir.mkdir(parents=True, exist_ok=True)
         with as_file(source) as packed:
             module_root = Path(packed)
@@ -341,10 +442,9 @@ class TerraformRunner:
 
         :raises TerraformApplyError: When the apply fails.
         """
-        try:
-            self._run_state_change(work_dir, "apply", "-input=false", PLAN_FILE)
-        except click.ClickException as exc:
-            raise TerraformApplyError(exc.message) from exc
+        self._run_state_change(
+            work_dir, "apply", "-input=false", PLAN_FILE, error_type=TerraformApplyError
+        )
 
     def planned_deletions(self, work_dir: Path) -> dict[str, str]:
         """The resources the saved plan deletes or replaces, including node rotations.
@@ -489,10 +589,22 @@ class TerraformRunner:
         return {name: item["value"] for name, item in raw.items()}
 
     def _run_state_change(
-        self, work_dir: Path, *args: str
+        self,
+        work_dir: Path,
+        *args: str,
+        error_type: type[click.ClickException] = click.ClickException,
     ) -> subprocess.CompletedProcess[str]:
         with _defer_sigint():
-            return self._run(work_dir, *args)
+            result = self._invoke(work_dir, *args)
+            if result.returncode:
+                msg = f"terraform {' '.join(args)} failed."
+                if (work_dir / UNSAVED_STATE).is_file():
+                    msg += (
+                        " Repeat the same Arena command in the same folder. "
+                        "Arena checks whether it needs to save state first."
+                    )
+                raise error_type(msg)
+            return result
 
     def _run(
         self,
@@ -511,6 +623,98 @@ class TerraformRunner:
         *args: str,
         capture_output: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        if args[0] != "init":
+            self._recover_state(work_dir)
+        result = self._execute(work_dir, *args, capture_output=capture_output)
+        if args[0] == "init" and not result.returncode:
+            self._recover_state(work_dir)
+        return result
+
+    def _recover_state(self, work_dir: Path) -> None:
+        """Save any interrupted run before another operation uses the backend."""
+        path = work_dir / UNSAVED_STATE
+        if not path.is_file():
+            return
+
+        for retry in (False, True):
+            payload = self._recovery_input(path)
+            with _defer_sigint(
+                "Interrupt received. Waiting for state recovery to finish."
+            ):
+                if payload is None:
+                    notice = "The saved state already covers the interrupted run."
+                else:
+                    push = self._execute(
+                        work_dir,
+                        "state",
+                        "push",
+                        "-no-color",
+                        "-",
+                        capture_output=True,
+                        stdin=payload,
+                    )
+                    if push.returncode:
+                        reason = (
+                            push.stderr.strip() or "Terraform could not save the state."
+                        )
+                        if not retry and not _state_locked(reason):
+                            continue
+                        _recovery_failure(reason)
+                    notice = "Arena saved the state of the interrupted run."
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    msg = f"Arena could not remove {path}. {exc}"
+                    raise click.ClickException(msg) from exc
+                click.echo(notice)
+                return
+
+    def _recovery_input(self, path: Path) -> str | None:
+        """Compare with a fresh snapshot and return the state to push, if needed."""
+        pull = self._execute(path.parent, "state", "pull", capture_output=True)
+        if pull.returncode and not is_missing_state_error(pull.stderr):
+            _recovery_failure(
+                pull.stderr.strip() or "Terraform could not read the saved state."
+            )
+        saved = set()
+        serial = 0
+        has_snapshot = not pull.returncode and bool(pull.stdout.strip())
+        if has_snapshot:
+            remote = _recovery_state(pull.stdout, "the saved state")
+            serial = remote["serial"]
+            saved = _managed_instances(remote, "the saved state")
+
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            _recovery_failure(f"Arena could not read {path}.")
+        local = _recovery_state(text, path.name)
+        interrupted = _managed_instances(local, path.name)
+        if has_snapshot and interrupted.issubset(saved):
+            return None
+        if not saved.issubset(interrupted):
+            msg = (
+                f"The saved state and {path} each list resources the other lacks. "
+                "Another run may have changed the cluster, or the interrupted run "
+                "may have replaced a resource. If you already saved the file with "
+                "Terraform's own command and used the cluster since, you can delete "
+                "errored.tfstate and repeat the same Arena command. Otherwise, "
+                "keep the file and contact support."
+            )
+            raise click.ClickException(msg)
+
+        # Under the lock, Terraform rejects a different snapshot with an equal
+        # or higher serial. Keep the file's lineage to guard the first save.
+        local["serial"] = serial + 1
+        return json.dumps(local)
+
+    def _execute(
+        self,
+        work_dir: Path,
+        *args: str,
+        capture_output: bool,
+        stdin: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, **self.extra_env}
         if absolute_path(work_dir) in self._azure_dirs:
             env = {k: v for k, v in env.items() if not k.startswith("ARM_")}
@@ -520,6 +724,7 @@ class TerraformRunner:
             check=False,
             capture_output=capture_output,
             text=True,
+            input=stdin,
             env=env,
         )
 
