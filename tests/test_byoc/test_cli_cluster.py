@@ -2004,6 +2004,43 @@ def test_delete_storage_stops_before_terraform_when_arena_still_needs_the_bucket
     assert destroys.calls == []
 
 
+@pytest.mark.parametrize("stage", ["disable", "record", "remove"])
+@pytest.mark.parametrize("stays_busy", [False, True])
+def test_destroy_retries_a_busy_cluster_before_continuing(
+    arena: FakeArena, destroys: Destroys, stage: str, stays_busy: bool
+) -> None:
+    disable = ("POST", f"clusters/{CLUSTER}/disable")
+    record = ("POST", f"clusters/{CLUSTER}/provision/destroyed")
+    remove = ("DELETE", f"clusters/{CLUSTER}")
+    busy = {"disable": disable, "record": record, "remove": remove}[stage]
+    arena.routes.update({disable: {}, record: {}, remove: {}})
+
+    def answer(_body: object) -> httpx.Response:
+        if stays_busy or arena.paths().count(busy) == 1:
+            return httpx.Response(
+                409, json={"error": "cluster_busy", "description": "Busy, try again."}
+            )
+        return httpx.Response(200, json={})
+
+    arena.routes[busy] = answer
+    result = run("destroy", CLUSTER, "--delete-storage", "--yes")
+
+    paths = arena.paths()
+    assert 1 < paths.count(busy) <= 5
+    if stays_busy:
+        assert result.exit_code == 1, result.output
+        assert "try again" in result.output
+        assert paths[-1] == busy
+        assert "Removed the cluster from Arena" not in result.output
+        if stage == "disable":
+            assert not destroys.calls
+    else:
+        assert result.exit_code == 0, result.output
+        assert paths[-1] == remove
+        assert len(destroys.calls) == 1
+        assert "Removed the cluster from Arena" in result.output
+
+
 def test_a_refused_destroy_record_is_printed_after_the_cloud_is_gone(
     arena: FakeArena, destroys: Destroys
 ) -> None:

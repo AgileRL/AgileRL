@@ -16,6 +16,7 @@ reads the spec from Arena by id and the state from the cluster's state bucket.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -260,8 +261,8 @@ class ProvisionedClusterApi:
     ) -> None:
         """Tell Arena what a finished destroy did, saying how it answered.
 
-        The cloud resources are gone either way, so a refusal is printed, not
-        raised, and a cluster already removed from Arena is left as it is.
+        Retry a busy cluster before continuing. Print other refusals and
+        leave a cluster already removed from Arena as it is.
 
         :param method: The HTTP method.
         :param path: The route.
@@ -270,7 +271,7 @@ class ProvisionedClusterApi:
         :param refused: What to print before Arena's reason when it refuses.
         """
         try:
-            self.client.request(method, path, json=body)
+            destroy_request(self.client, method, path, body)
         except ArenaNotFoundError:
             return
         except ArenaConflictError as exc:
@@ -786,6 +787,25 @@ def echo_stored_items(name: str, items: StoredItems) -> None:
         click.echo(f"  and {items.count - len(items.listed)} more")
 
 
+def destroy_request(
+    client: ArenaClient,
+    method: str,
+    path: str,
+    body: object = None,
+    retries: int = 2,
+) -> None:
+    """Retry a busy cluster before advancing to the next destroy step."""
+    try:
+        client.request(method, path, json=body)
+    except ArenaConflictError as exc:
+        if not exc.body or exc.body.get("error") != "cluster_busy":
+            raise
+        if retries <= 0:
+            raise click.ClickException(str(exc)) from exc
+        time.sleep(0.5)
+        destroy_request(client, method, path, body, retries=retries - 1)
+
+
 def disable_in_arena(client: ArenaClient, cluster_id: str) -> None:
     """Disable cluster *cluster_id* in Arena before its cloud resources go.
 
@@ -800,7 +820,7 @@ def disable_in_arena(client: ArenaClient, cluster_id: str) -> None:
     :raises ArenaConflictError: While work is live on the cluster.
     """
     try:
-        client.request("POST", cluster_path(cluster_id, "disable"))
+        destroy_request(client, "POST", cluster_path(cluster_id, "disable"))
     except ArenaNotFoundError:
         return
     except ArenaConflictError as exc:
