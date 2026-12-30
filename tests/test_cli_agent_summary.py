@@ -59,6 +59,7 @@ SUMMARY = {
             "invoiced": False,
             "runwayDays": None,
             "outOfCreditSince": None,
+            "servingStopsAt": None,
             "neverFundedReason": None,
             "autoTopUp": {
                 "enabled": False,
@@ -206,10 +207,6 @@ def test_what_needs_attention_is_in_words_or_as_sent_when_unknown(
 @pytest.mark.parametrize(
     ("change", "state"),
     [
-        (
-            {"creditState": "grace", "outOfCreditSince": "2026-12-22T09:25:41Z"},
-            "out of credit since 2026-12-22 09:25; serving stops 24 hours later",
-        ),
         ({"creditState": "exhausted"}, "out of credit"),
         (
             {"creditState": "never_funded", "neverFundedReason": "email_not_verified"},
@@ -220,7 +217,7 @@ def test_what_needs_attention_is_in_words_or_as_sent_when_unknown(
             "no credit yet",
         ),
     ],
-    ids=["grace", "exhausted", "email not verified", "no grant"],
+    ids=["exhausted", "email not verified", "no grant"],
 )
 def test_credits_that_are_not_ok_say_the_state_after_the_balance(
     arena: FakeArena, change: dict[str, str], state: str
@@ -230,6 +227,33 @@ def test_credits_that_are_not_ok_say_the_state_after_the_balance(
     lines = shown(arena, tiles={**SUMMARY["tiles"], "credits": tile})
 
     assert f"credits: $0.00, {state}" in lines
+
+
+def test_summary_credits_grace_shows_actual_serving_stops_at_and_exposes_it_in_json(
+    arena: FakeArena,
+) -> None:
+    tile = {
+        **SUMMARY["tiles"]["credits"],
+        "balanceUsd": 0.0,
+        "creditState": "grace",
+        "outOfCreditSince": "2026-12-22T09:25:41Z",
+        "servingStopsAt": "2026-12-22T10:25:41Z",
+    }
+
+    lines = shown(arena, tiles={**SUMMARY["tiles"], "credits": tile})
+    [credits_line] = [line for line in lines if line.startswith("credits: ")]
+
+    assert "$0.00" in credits_line
+    assert "2026-12-22 09:25" in credits_line
+    assert "2026-12-22 10:25" in credits_line
+    assert "24 hours" not in credits_line
+
+    as_json = arena.cli("--json", "agent", "summary")
+    assert as_json.exit_code == 0, as_json.output
+    assert (
+        json.loads(as_json.stdout)["tiles"]["credits"]["servingStopsAt"]
+        == "2026-12-22T10:25:41Z"
+    )
 
 
 def test_calls_arena_has_not_counted_say_so(arena: FakeArena) -> None:

@@ -377,6 +377,30 @@ class Page(TypedDict):
     hasMore: bool
 
 
+class SignupCredit(TypedDict):
+    """What the applicant is told while their sign-up credit is checked, or after it is declined."""
+
+    status: str
+    message: str
+    organizationId: str
+    billingUrl: str
+
+
+class CreditsTile(TypedDict):
+    """Credit balance, runway and UTC serving deadline during grace."""
+
+    invoiced: bool
+    runwayDays: float | None
+    balanceUsd: float
+    creditState: str
+    outOfCreditSince: str | None
+    servingStopsAt: str | None
+    neverFundedReason: str | None
+    # Absent unless the caller's own sign-up credit is being checked or was declined.
+    signupCredit: NotRequired[SignupCredit]
+    autoTopUp: dict[str, Any]
+
+
 class AgentsSummaryTiles(TypedDict):
     """The organization's tiles: agents by status, calls today, spend this month and credits."""
 
@@ -384,7 +408,7 @@ class AgentsSummaryTiles(TypedDict):
     # Null while calls are not counted.
     callsToday: int | None
     spendThisMonthUsd: float
-    credits: dict[str, Any]
+    credits: CreditsTile
 
 
 class AgentSummaryRow(TypedDict):

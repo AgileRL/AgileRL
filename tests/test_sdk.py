@@ -672,3 +672,44 @@ def test_deployments_get_returns_a_deployment_status() -> None:
     returned = get_type_hints(sdk.Deployments.get)["return"]
 
     assert returned is sdk.DeploymentStatus
+
+
+def test_agents_summary_types_and_returns_serving_stops_at() -> None:
+    """AF14.1260 MR 2: the SDK types and returns ``servingStopsAt`` on credits."""
+    credits_type = get_type_hints(sdk.AgentsSummaryTiles)["credits"]
+    assert isinstance(credits_type, type), (
+        f"AgentsSummaryTiles.credits must be a TypedDict exposing servingStopsAt, got {credits_type!r}"
+    )
+    credits_fields = get_type_hints(credits_type)
+    assert credits_fields["servingStopsAt"] == (str | None)
+
+    reply = {
+        "tiles": {
+            "agents": {"total": 1},
+            "callsToday": 0,
+            "spendThisMonthUsd": 0.0,
+            "credits": {
+                "balanceUsd": 0.0,
+                "creditState": "grace",
+                "invoiced": False,
+                "runwayDays": None,
+                "outOfCreditSince": "2026-12-22T09:25:41Z",
+                "servingStopsAt": "2026-12-22T10:25:41Z",
+                "neverFundedReason": None,
+                "autoTopUp": {
+                    "enabled": False,
+                    "thresholdUsd": 10.0,
+                    "amountUsd": 50.0,
+                    "disabledReason": None,
+                    "disabledAt": None,
+                },
+            },
+        },
+        "attention": {"items": [], "hasMore": False},
+        "agents": {"items": [], "nextCursor": None, "hasMore": False, "total": 0},
+    }
+    arena = arena_answering([], reply)
+
+    got = arena.agents.summary()
+
+    assert got["tiles"]["credits"]["servingStopsAt"] == "2026-12-22T10:25:41Z"

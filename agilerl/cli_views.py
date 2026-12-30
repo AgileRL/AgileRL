@@ -77,7 +77,10 @@ def credit_state(billing: dict) -> str:
     """
     if billing["creditState"] == "grace":
         since = moment(billing["outOfCreditSince"])
-        return f"out of credit since {since}; serving stops 24 hours later"
+        state = f"out of credit since {since}"
+        if stops_at := billing.get("servingStopsAt"):
+            return f"{state}, serving stops at {moment(stops_at)}"
+        return state
     if billing["neverFundedReason"] == "email_not_verified":
         return "no credit yet: verify your email"
     return {

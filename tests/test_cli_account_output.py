@@ -39,6 +39,7 @@ BALANCE = {
     "balanceUsd": 100.0,
     "creditState": "ok",
     "outOfCreditSince": None,
+    "servingStopsAt": None,
     "neverFundedReason": None,
     "autoTopUp": {
         "enabled": False,
@@ -309,10 +310,6 @@ def test_credits_show_the_auto_top_up(
 @pytest.mark.parametrize(
     ("change", "shown"),
     [
-        (
-            {"creditState": "grace", "outOfCreditSince": "2026-12-22T09:25:41Z"},
-            "out of credit since 2026-12-22 09:25; serving stops 24 hours later",
-        ),
         ({"creditState": "exhausted"}, "out of credit"),
         (
             {"creditState": "never_funded", "neverFundedReason": "email_not_verified"},
@@ -323,12 +320,41 @@ def test_credits_show_the_auto_top_up(
             "no credit yet",
         ),
     ],
-    ids=["grace", "exhausted", "email not verified", "no grant"],
+    ids=["exhausted", "email not verified", "no grant"],
 )
 def test_credits_show_a_state_that_is_not_ok(
     arena: FakeArena, change: dict[str, Any], shown: str
 ) -> None:
     assert credits_with(arena, **change)[-1] == f"state: {shown}"
+
+
+@pytest.mark.parametrize(
+    ("stops_at", "shown_stop"),
+    [
+        ("2026-12-22T10:25:41Z", "2026-12-22 10:25"),
+        ("2026-12-23T09:25:41Z", "2026-12-23 09:25"),
+    ],
+    ids=["one hour", "24 hours"],
+)
+def test_credits_grace_shows_actual_serving_stops_at_instead_of_fixed_24_hours(
+    arena: FakeArena, stops_at: str, shown_stop: str
+) -> None:
+    state = credits_with(
+        arena,
+        balanceUsd=0.0,
+        creditState="grace",
+        outOfCreditSince="2026-12-22T09:25:41Z",
+        servingStopsAt=stops_at,
+    )[-1]
+
+    assert state.startswith("state: ")
+    assert "2026-12-22 09:25" in state
+    assert shown_stop in state
+    assert "24 hours" not in state
+
+    as_json = arena.cli("--json", "credits")
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.stdout)["servingStopsAt"] == stops_at
 
 
 @pytest.mark.parametrize(
