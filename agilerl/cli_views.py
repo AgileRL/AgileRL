@@ -38,6 +38,9 @@ USES = {
 }
 
 
+INVOICED_MODES = frozenset({"invoice", "aws", "gcp", "snowflake"})
+
+
 def credits_lines(billing: dict) -> Lines:
     """What ``arena credits`` shows.
 
@@ -45,12 +48,15 @@ def credits_lines(billing: dict) -> Lines:
     :return: The lines.
     """
     mode = billing["billingMode"]
-    unused = {
-        "payg": "",
-        "invoice": " (not used: organization is invoiced)",
-    }.get(mode, f" (not used: billed through {BILLING[mode]})")
     name, email = billing["billedToName"], billing["billedToEmail"]
     billed_to = " ".join(filter(None, (name, f"<{email}>" if email else None)))
+    billing_line = (
+        "Billing",
+        BILLING[mode] + (f"; invoices to {billed_to}" if billed_to else ""),
+    )
+    if mode in INVOICED_MODES:
+        return [billing_line]
+    unused = "" if mode == "payg" else f" (not used: billed through {BILLING[mode]})"
     top_up = billing["autoTopUp"]
     if top_up["enabled"]:
         auto = f"{money(top_up['amountUsd'])} when the balance falls below {money(top_up['thresholdUsd'])}"
@@ -59,10 +65,7 @@ def credits_lines(billing: dict) -> Lines:
         auto = f"off ({reason})" if reason else "off"
     return [
         ("Balance", money(billing["balanceUsd"]) + unused),
-        (
-            "Billing",
-            BILLING[mode] + (f"; invoices to {billed_to}" if billed_to else ""),
-        ),
+        billing_line,
         ("Auto top-up", auto),
         ("State", credit_state(billing)),
         ("Signup credit", (billing.get("signupCredit") or {}).get("message", "")),

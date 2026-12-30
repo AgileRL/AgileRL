@@ -285,11 +285,19 @@ def test_a_serving_agent_callers_cannot_reach_says_so(arena: FakeArena) -> None:
 def test_an_invoiced_organization_s_credits_say_usage_is_invoiced(
     arena: FakeArena,
 ) -> None:
-    invoiced = {**SUMMARY["tiles"]["credits"], "invoiced": True}
+    """MKT39h promise 22. Invoiced summaries omit the old credit amount and state."""
+    invoiced = {
+        **SUMMARY["tiles"]["credits"],
+        "invoiced": True,
+        "creditState": "exhausted",
+    }
 
     lines = shown(arena, tiles={**SUMMARY["tiles"], "credits": invoiced})
 
     assert "runway: invoiced (not paid from credits)" in lines
+    assert not any(line.startswith("credits:") for line in lines)
+    assert "$12.50" not in "\n".join(lines)
+    assert "out of credit" not in "\n".join(lines)
 
 
 def test_a_draft_with_a_run_in_progress_is_training(arena: FakeArena) -> None:

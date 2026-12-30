@@ -256,21 +256,19 @@ def test_credits_of_an_organization_that_pays_as_it_goes(arena: FakeArena) -> No
     ]
 
 
-def test_credits_of_an_invoiced_organization_say_the_balance_is_not_used(
+def test_credits_of_an_invoiced_organization_show_only_billing(
     arena: FakeArena,
 ) -> None:
+    """MKT39h promise 22. A contract shows its invoice details alone."""
     lines = credits_with(
         arena,
         billingMode="invoice",
+        creditState="exhausted",
         billedToName="AgileRL",
         billedToEmail="nick@agilerl.com",
     )
 
-    assert lines == [
-        "balance: $100.00 (not used: organization is invoiced)",
-        "billing: invoice; invoices to AgileRL <nick@agilerl.com>",
-        "auto top-up: off",
-    ]
+    assert lines == ["billing: invoice; invoices to AgileRL <nick@agilerl.com>"]
 
 
 @pytest.mark.parametrize(
@@ -279,15 +277,22 @@ def test_credits_of_an_invoiced_organization_say_the_balance_is_not_used(
         ("aws", "AWS Marketplace"),
         ("gcp", "Google Cloud Marketplace"),
         ("snowflake", "Snowflake Marketplace"),
-        ("azure", "Azure Marketplace"),
     ],
 )
 def test_credits_name_the_marketplace_that_bills(
     arena: FakeArena, mode: str, marketplace: str
 ) -> None:
-    assert credits_with(arena, billingMode=mode)[:2] == [
-        f"balance: $100.00 (not used: billed through {marketplace})",
+    """MKT39h promise 22. An invoiced marketplace buyer sees the payer alone."""
+    assert credits_with(arena, billingMode=mode, creditState="exhausted") == [
         f"billing: {marketplace}",
+    ]
+
+
+def test_credits_keep_the_balance_for_azure(arena: FakeArena) -> None:
+    """MKT39h leaves Azure's credit display unchanged."""
+    assert credits_with(arena, billingMode="azure")[:2] == [
+        "balance: $100.00 (not used: billed through Azure Marketplace)",
+        "billing: Azure Marketplace",
     ]
 
 

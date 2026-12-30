@@ -10,8 +10,8 @@ import pytest
 
 from agilerl.client import ArenaClient
 from agilerl.exceptions import ArenaAPIError
-from tests.test_cli_account_output import BALANCE, printed
-from tests.test_cli_agent_summary import SUMMARY
+from tests.test_cli_account_output import BALANCE, credits_with, printed
+from tests.test_cli_agent_summary import SUMMARY, shown
 from tests.test_cli_command_cleanup import FakeArena, serve
 
 PENDING = (
@@ -50,6 +50,14 @@ def test_credits_after_a_purchase_show_the_notice_separately(
     assert notice["message"] in "\n".join(lines)
 
 
+def test_credits_hide_the_signup_notice_for_a_snowflake_buyer(
+    arena: FakeArena, notice: dict[str, str]
+) -> None:
+    lines = credits_with(arena, billingMode="snowflake", signupCredit=notice)
+    assert "billing: Snowflake Marketplace" in lines
+    assert notice["message"] not in "\n".join(lines)
+
+
 def test_agent_summary_explains_unavailable_signup_credit(
     arena: FakeArena, notice: dict[str, str]
 ) -> None:
@@ -60,6 +68,16 @@ def test_agent_summary_explains_unavailable_signup_credit(
         "tiles": {**tiles, "credits": tile},
     }
     assert notice["message"] in "\n".join(printed(arena, "agent", "summary"))
+
+
+def test_agent_summary_hides_the_signup_notice_for_an_invoiced_buyer(
+    arena: FakeArena, notice: dict[str, str]
+) -> None:
+    tiles = SUMMARY["tiles"]
+    tile = {**tiles["credits"], "invoiced": True, "signupCredit": notice}
+    lines = shown(arena, tiles={**tiles, "credits": tile})
+    assert "runway: invoiced (not paid from credits)" in lines
+    assert notice["message"] not in "\n".join(lines)
 
 
 @pytest.mark.usefixtures("arena_home")

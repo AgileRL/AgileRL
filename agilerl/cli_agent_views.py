@@ -149,15 +149,19 @@ def tiles_lines(tiles: dict) -> Lines:
         training += f", {queued} queued"
     balance = tiles["credits"]
     credit = filter(None, (money(balance["balanceUsd"]), credit_state(balance)))
-    return [
+    rows: Lines = [
         ("Agents", f"{agents['total']} ({states})" if states else agents["total"]),
         ("Training", training),
         ("Calls today", calls_text(tiles["callsToday"])),
         ("Spend this month", money(tiles["spendThisMonthUsd"])),
-        ("Credits", ", ".join(credit)),
-        ("Signup credit", (balance.get("signupCredit") or {}).get("message", "")),
-        ("Runway", runway_text(balance)),
     ]
+    if not balance["invoiced"]:
+        rows.append(("Credits", ", ".join(credit)))
+        rows.append(
+            ("Signup credit", (balance.get("signupCredit") or {}).get("message", ""))
+        )
+    rows.append(("Runway", runway_text(balance)))
+    return rows
 
 
 def runway_text(balance: dict) -> str:
