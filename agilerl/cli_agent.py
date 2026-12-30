@@ -977,6 +977,40 @@ def stop(settings: Settings, agent: str, yes: bool) -> None:
     )
 
 
+def start_text(client: ArenaClient, agent: str, deployment: dict) -> str:
+    """What a start set off, which a drain that has not ended changes.
+
+    :param client: The client.
+    :param agent: The agent's id.
+    :param deployment: The start's reply, Arena's ``DeploymentView``.
+    :return: The sentence.
+    """
+    revision = deployment["revision"]
+    starting = f"Starting revision {revision}."
+    if deployment["phase"] != "Draining":
+        return starting
+    restarts = f"Revision {revision} is still draining; it starts again once drained."
+    if not deployment["scaleToZero"]:
+        return restarts
+    # A start does not undo a scale to zero, and only the revision's own view says why it drains.
+    path = agent_path(agent, "deployments", deployment["id"])
+    # Arena has taken the start, so a failed read must not fail the command.
+    with suppress(ArenaError):
+        view = client.request("GET", path)
+        # The drain can end before this read, and only an idle one leaves the revision Idle.
+        if view["phase"] not in ("Draining", "Idle"):
+            return starting
+        # A scale to zero's drain doesn't read "serving stopped".
+        if any(
+            condition["type"] == "Ready"
+            and not condition["message"].startswith("serving stopped: ")
+            for condition in view["conditions"]
+        ):
+            return f"Revision {revision} is scaling to zero; the next call wakes it."
+        return restarts
+    return f"Revision {revision} is still draining."
+
+
 @agent_group.command("start")
 @yes_option
 @agent_command
@@ -986,18 +1020,7 @@ def start(settings: Settings, agent: str, yes: bool) -> None:
     path = agent_path(agent, "deployments", "current", "start")
     with arena(settings) as client:
         starting = post_confirming_price(client, path, {}, yes)
-    revision = starting["revision"]
-    if starting["phase"] != "Draining":
-        said = f"Starting revision {revision}."
-    # A start does not undo a scale to zero, whose drain doesn't read "serving stopped".
-    elif starting["scaleToZero"] and any(
-        condition["type"] == "Ready"
-        and not condition["message"].startswith("serving stopped: ")
-        for condition in starting["conditions"]
-    ):
-        said = f"Revision {revision} is scaling to zero; the next call wakes it."
-    else:
-        said = f"Revision {revision} is still draining; it starts again once drained."
+        said = start_text(client, agent, starting)
     emit_done(f"{said} {follow_deployment(starting['id'])}", **starting)
     print_open(client, agent)
 

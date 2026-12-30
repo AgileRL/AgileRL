@@ -17,6 +17,7 @@ from tests.arena_views import (
     CHANGE_VIEW,
     DEPLOYED_VIEW,
     DEPLOYMENT,
+    DEPLOYMENT_VIEW,
     ESCAPED,
     EVAL_RUN,
     LOSES_IMAGES,
@@ -642,32 +643,87 @@ def test_a_starting_server_says_what_it_is_doing(
     assert said in shown["reason"]
 
 
-def test_start_before_the_stop_drained_says_it_is_still_draining(
-    arena: FakeArena,
-) -> None:
-    arena.routes[("POST", f"{CURRENT}/start")] = {
-        **DEPLOYED_VIEW,
+SCALES_TO_ZERO = {"idleMinutes": 10}
+
+
+def revision_view(phase: str, message: str) -> dict[str, Any]:
+    """The revision as Arena shows it after the start, with its ``Ready`` condition."""
+    return {**SERVING_VIEW, "phase": phase, "conditions": [ready("False", message)]}
+
+
+def start_while_draining(arena: FakeArena, view: Any, **changes: Any) -> str:
+    """What ``start`` says of a draining revision, when reading it then answers ``view``."""
+    # A start replies with the DeploymentView from before it: Draining, no conditions.
+    reply = {
+        **DEPLOYMENT_VIEW,
+        "servingMode": "dedicated",
+        "servedBy": "hostedGpu",
+        "managedModel": None,
         "phase": "Draining",
+        "billedFrom": "2026-12-17T07:19:41Z",
+        "replicas": {"desired": 1, "ready": 1},
+        **changes,
     }
+    arena.routes[("POST", f"{CURRENT}/start")] = reply
+    arena.routes[("GET", SHOW_ROUTE)] = view
 
     [line, _] = printed(arena, "agent", "start", "--yes", *ON_AGENT)
 
-    assert "draining" in line
+    return line
 
 
+@pytest.mark.parametrize(
+    "scale_to_zero", [None, SCALES_TO_ZERO], ids=["always on", "scales to zero"]
+)
+def test_start_before_the_stop_drained_says_it_starts_again(
+    arena: FakeArena, scale_to_zero: dict[str, int] | None
+) -> None:
+    view = revision_view("Draining", "serving stopped: stopped_by_user")
+
+    line = start_while_draining(arena, view, scaleToZero=scale_to_zero)
+
+    assert "it starts again once drained" in line
+
+
+@pytest.mark.parametrize(
+    ("phase", "message"),
+    [
+        ("Draining", "no calls for 10 minutes"),
+        ("Idle", "scaled to zero; the next call wakes it"),
+    ],
+    ids=["draining", "drain ended before the read"],
+)
 def test_start_during_a_scale_to_zero_drain_does_not_promise_a_restart(
+    arena: FakeArena, phase: str, message: str
+) -> None:
+    view = revision_view(phase, message)
+
+    line = start_while_draining(arena, view, scaleToZero=SCALES_TO_ZERO)
+
+    assert "the next call wakes it" in line
+    assert "again" not in line
+
+
+def test_a_start_arena_took_succeeds_when_why_it_drains_cannot_be_read(
     arena: FakeArena,
 ) -> None:
-    arena.routes[("POST", f"{CURRENT}/start")] = {
-        **DEPLOYED_VIEW,
-        "phase": "Draining",
-        "scaleToZero": {"idleMinutes": 15},
-        "conditions": [ready("False", "no calls for 15 minutes")],
-    }
+    def fails(_query: dict[str, str]) -> tuple[int, dict[str, str]]:
+        return 500, {"error": "Internal"}
 
-    [line, _] = printed(arena, "agent", "start", "--yes", *ON_AGENT)
+    line = start_while_draining(arena, fails, scaleToZero=SCALES_TO_ZERO)
 
+    assert "still draining" in line
     assert "again" not in line
+
+
+def test_a_start_whose_drain_ended_before_the_read_says_it_is_starting(
+    arena: FakeArena,
+) -> None:
+    view = revision_view("Pending", "")
+
+    line = start_while_draining(arena, view, scaleToZero=SCALES_TO_ZERO)
+
+    assert line.startswith("Starting revision 1.")
 
 
 def test_rollback_given_a_revision_is_refused_and_rolls_nothing_back(
