@@ -46,8 +46,9 @@ from agilerl.cli_eval_views import (
     suite_lines,
     with_pass_if,
 )
+from agilerl.cli_run_views import training_rows
 from agilerl.client import ArenaClient
-from agilerl.exceptions import ArenaConfigError
+from agilerl.exceptions import ArenaConfigError, ArenaNotFoundError
 from agilerl.formatting import money
 from agilerl.output import (
     Columns,
@@ -299,7 +300,42 @@ def emit_eval_run(client: ArenaClient, agent: str, run: dict) -> None:
     """
     link = open_url(client, agent, "eval-run", run["id"])
     emit_with_evals(
-        run, lambda run: [*eval_run_lines(run), ("Open", link)], EVAL_COLUMNS
+        run,
+        lambda run: [
+            *eval_run_lines(run),
+            ("Scored", training_rows_note(client, agent, run)),
+            ("Open", link),
+        ],
+        EVAL_COLUMNS,
+    )
+
+
+def training_rows_note(client: ArenaClient, agent: str, run: dict) -> str | None:
+    """Which eval of an after-run eval run scored rows of the training dataset, not live traffic.
+
+    :param client: The client.
+    :param agent: The agent's id.
+    :param run: Arena's ``EvalSuiteRunView``.
+    :return: Such as ``traffic: the rows of support:v1 held out from training``, or ``None``.
+    """
+    if run["trigger"] != "after_run" or run["trainingRunId"] is None:
+        return None
+    path = agent_path(agent, "training-runs", run["trainingRunId"])
+    # Only the training run says where its eval's rows came from, and an archived one is not found.
+    try:
+        evaluation = client.request("GET", path)["afterRunEval"]
+    except ArenaNotFoundError:
+        return None
+    rows = training_rows(evaluation)
+    if rows is None:
+        return None
+    return next(
+        (
+            f"{line['name']}: {rows}"
+            for line in run["evals"]
+            if line["evalRunId"] == evaluation["evalRunId"]
+        ),
+        None,
     )
 
 

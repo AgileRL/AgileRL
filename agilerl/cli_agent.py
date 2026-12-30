@@ -89,10 +89,10 @@ from agilerl.cli_eval import (
 )
 from agilerl.cli_serving_views import (
     DEPLOYMENT_COLUMNS,
-    MODEL_VERSION_COLUMNS,
     compared_rows,
     deployment_lines,
     idle_time,
+    listed_columns,
     model_version_lines,
 )
 from agilerl.cli_train import runs_group, train
@@ -986,10 +986,19 @@ def start(settings: Settings, agent: str, yes: bool) -> None:
     path = agent_path(agent, "deployments", "current", "start")
     with arena(settings) as client:
         starting = post_confirming_price(client, path, {}, yes)
-    emit_done(
-        f"Starting revision {starting['revision']}. {follow_deployment(starting['id'])}",
-        **starting,
-    )
+    revision = starting["revision"]
+    if starting["phase"] != "Draining":
+        said = f"Starting revision {revision}."
+    # A start does not undo a scale to zero, whose drain doesn't read "serving stopped".
+    elif starting["scaleToZero"] and any(
+        condition["type"] == "Ready"
+        and not condition["message"].startswith("serving stopped: ")
+        for condition in starting["conditions"]
+    ):
+        said = f"Revision {revision} is scaling to zero; the next call wakes it."
+    else:
+        said = f"Revision {revision} is still draining; it starts again once drained."
+    emit_done(f"{said} {follow_deployment(starting['id'])}", **starting)
     print_open(client, agent)
 
 
@@ -1147,12 +1156,18 @@ def managed_usage(settings: Settings, agent: str, window: str | None) -> None:
     emit_lines(spent, lambda: managed_usage_lines(spent))
 
 
-@agent_group.command("rollback")
+@agent_group.command("rollback", context_settings={"allow_extra_args": True})
 @yes_option
 @agent_command
 @click.pass_obj
 def rollback(settings: Settings, agent: str, yes: bool) -> None:
     """Roll back to the previous deployment revision, restoring its model and system prompt."""
+    if click.get_current_context().args:
+        msg = (
+            "rollback takes no revision: it restores the previous one. To serve a "
+            "given model version, run 'arena agent deploy --version VERSION'."
+        )
+        raise click.UsageError(msg)
     confirm(f"Roll back agent {agent_shown()}?", yes)
     with arena(settings) as client:
         path = agent_path(agent, "rollback")
@@ -1260,7 +1275,7 @@ def model_versions_list(
     }
     with arena(settings) as client:
         page = client.request("GET", agent_path(agent, "model-versions"), params=params)
-    emit_page_rows(page, MODEL_VERSION_COLUMNS)
+    emit_page_rows(page, listed_columns(page["items"]))
 
 
 @model_versions_group.command("add")

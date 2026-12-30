@@ -16,7 +16,7 @@ from agilerl.formatting import (
     status,
     window,
 )
-from agilerl.output import Columns, Lines, one_line
+from agilerl.output import Columns, Lines, one_line, without_empty
 
 PASS_IF = {"not-degraded": "not degraded"}
 
@@ -88,9 +88,7 @@ def with_pass_if(columns: Columns, evals: list[dict]) -> Columns:
     :param evals: The evals.
     :return: The columns to print.
     """
-    if any(line["passIf"] for line in evals):
-        return columns
-    return {name: show for name, show in columns.items() if name != "Pass if"}
+    return without_empty(columns, evals, "Pass if")
 
 
 def eval_note(line: dict) -> str | None:
@@ -219,9 +217,7 @@ def answer_columns(answers: list[dict]) -> Columns:
     :param answers: Arena's ``EvalAnswer`` rows.
     :return: The columns to print.
     """
-    if any(answer["endReason"] for answer in answers):
-        return ANSWER_COLUMNS
-    return {name: show for name, show in ANSWER_COLUMNS.items() if name != "End"}
+    return without_empty(ANSWER_COLUMNS, answers, "End")
 
 
 def answer_lines(answer: dict) -> Lines:

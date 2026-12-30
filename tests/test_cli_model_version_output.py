@@ -292,7 +292,9 @@ def test_compare_names_everything_a_version_loses(arena: FakeArena) -> None:
         },
     }
 
-    assert compared(arena, loses_both)[-1] == "Feature check\tloses images, context"
+    assert compared(arena, loses_both)[-1] == (
+        "Feature check\tloses images, context (8,192 tokens, was 262,144)"
+    )
 
 
 def test_compare_says_why_there_is_no_feature_check(arena: FakeArena) -> None:
@@ -350,3 +352,24 @@ def test_json_is_arenas_reply_from_one_request(
     assert json.loads(result.stdout) == reply
     assert result.stderr == ""
     assert arena.paths() == [route]
+
+
+# AF14.1390: what the list marks
+
+
+def test_model_versions_list_names_suites_and_marks_what_left_the_registry(
+    arena: FakeArena,
+) -> None:
+    suited = {**EVAL_RESULT, "suite": {"name": "release", "version": 1}}
+    arena.routes[("GET", VERSIONS)] = page(
+        {**VERSION_ITEM, "inRegistry": False},
+        {**LABELLED, "latestEval": suited},
+    )
+
+    header, removed, kept = printed(
+        arena, "agent", "model-versions", "list", "--all", *ON_AGENT
+    )
+
+    assert header.split("\t")[-3:] == ["From suite", "ID", "In registry"]
+    assert removed.split("\t")[-1] == "no"
+    assert kept.split("\t")[-3:] == ["release:v1", "", "yes"]

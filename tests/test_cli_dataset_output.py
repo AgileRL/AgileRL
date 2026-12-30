@@ -1163,3 +1163,16 @@ def test_json_is_arenas_reply_from_one_request(
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == arena.routes[route]
     assert arena.paths() == [route]
+
+
+# AF14.1390: a copy Arena named itself
+
+
+def test_a_copy_arena_had_to_rename_says_how_to_choose_the_name(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("POST", f"{ONE}/copy")] = {**COPIED, "name": "faq 2"}
+
+    lines = datasets(arena, "copy", DATASET, "--to", OTHER_AGENT)
+
+    assert any("faq 2" in line and "--as" in line for line in lines)

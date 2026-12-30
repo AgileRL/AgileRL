@@ -147,8 +147,8 @@ def test_metrics_print_the_window_then_the_buckets_with_a_request(
         "tokens in: 48,000",
         "tokens out: 30,000",
         "mean response tokens: 25",
-        "spend today: $1.25",
-        "spend this month: $40.50",
+        "spend today (serving, training, evals): $1.25",
+        "spend this month (serving, training, evals): $40.50",
         BUCKET_HEADER,
         "2026-12-01 00:00\t1,200\t2\t312\t741\t48,000\t30,000\t25",
     ]
@@ -160,7 +160,7 @@ def test_metrics_without_a_request_print_no_list(arena: FakeArena) -> None:
     lines = metrics(arena, totals=quiet, buckets=[quiet])
 
     assert lines[0] == "window: 2026-12-01 00:00 to 2026-12-01 02:00"
-    assert "spend this month: $40.50" in lines
+    assert "spend this month (serving, training, evals): $40.50" in lines
     assert not [line for line in lines if "\t" in line or line == "No results."]
 
 

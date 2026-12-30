@@ -46,6 +46,7 @@ from agilerl.cli_run_views import (
     run_lines,
     step_rows,
 )
+from agilerl.cli_views import HOSTED_PRICE_NOTE
 from agilerl.client import ArenaClient, JsonValue
 from agilerl.exceptions import ArenaResumeNotConfirmedError
 from agilerl.formatting import money, printable
@@ -61,6 +62,7 @@ from agilerl.output import (
     output_mode,
     print_json,
     print_text,
+    without_empty,
 )
 from agilerl.web_links import open_url, print_open
 
@@ -452,6 +454,8 @@ def print_fit(compute: list[dict]) -> None:
     if fitting and others:
         said = "class does not" if others == 1 else "classes do not"
         print_text(f"{others} other {said} fit this run.")
+    if any(cls["compute"] == HOSTED for cls in fitting):
+        print_text(HOSTED_PRICE_NOTE, err=True)
 
 
 @click.group("runs")
@@ -607,7 +611,9 @@ def runs_checkpoints(settings: Settings, agent: str, run: str) -> None:
         shown = client.request("GET", run_path(client, agent, run))
     checkpoints = shown["checkpoints"]
     reply = {"bestEvalLoss": shown.get("bestEvalLoss"), "checkpoints": checkpoints}
-    emit_rows(reply, checkpoints, CHECKPOINT_COLUMNS)
+    # Only supervised runs measure an eval loss.
+    columns = without_empty(CHECKPOINT_COLUMNS, checkpoints, "Eval loss")
+    emit_rows(reply, checkpoints, columns)
 
 
 @checkpoints_group.command("delete")

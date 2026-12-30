@@ -593,7 +593,7 @@ def test_runs_show_prints_every_line_of_a_run_that_has_them_all(
         "compute: hosted, l40sx4",
         "cost: $27.53 of ~$49.98",
         "model version: v3, from step 2",
-        "eval: Succeeded: 0.82 (0.79 to 0.85)",
+        "eval: Succeeded: 0.82 (0.79 to 0.85), on the rows of faq:v2 held out from training",
         "created: 2026-12-17 07:19",
         f"id: {RUN}",
         f"open: {arena.open_url(AGENT, 'run', RUN)}",
@@ -1500,3 +1500,17 @@ def test_train_quote_as_json_keeps_arenas_harness_fields(
 
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["quote"] == reply
+
+
+# AF14.1390: a run that measures no eval loss
+
+
+def test_checkpoints_without_an_eval_loss_have_no_column_for_it(
+    arena: FakeArena,
+) -> None:
+    unmeasured = {**CHECKPOINT_VIEW, "evalLoss": None}
+    arena.routes[("GET", RUN_ROUTE)] = {**RUN_DETAIL, "checkpoints": [unmeasured]}
+
+    [header, _] = printed(arena, "agent", "runs", "checkpoints", "list", RUN, *ON_AGENT)
+
+    assert header.split("\t") == ["Step", "Best", "Last", "Model version", "ID"]

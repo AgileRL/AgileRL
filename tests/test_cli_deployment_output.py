@@ -614,3 +614,67 @@ def test_json_of_the_history_is_arenas_reply(
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == reply
     assert result.stderr == ""
+
+
+# AF14.1390: a start's reason, and a start before the stop has drained
+
+
+@pytest.mark.parametrize(
+    ("operator", "said"),
+    [
+        ('is waiting in init container "prefetch-model"', "Downloading the model."),
+        (
+            "'s readiness probe is failing: dial tcp: connect: connection refused",
+            "Loading the model.",
+        ),
+        ("is downloading the trainer: unpacking 7.8 GB", "server image"),
+        ("keeps crashing (CrashLoopBackOff)", "keeps crashing"),
+    ],
+)
+def test_a_starting_server_says_what_it_is_doing(
+    arena: FakeArena, operator: str, said: str
+) -> None:
+    space = "" if operator.startswith("'") else " "
+    message = f"the inference server{space}{operator}"
+
+    shown = show(arena, phase="Starting", conditions=[ready("False", message)])
+
+    assert said in shown["reason"]
+
+
+def test_start_before_the_stop_drained_says_it_is_still_draining(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("POST", f"{CURRENT}/start")] = {
+        **DEPLOYED_VIEW,
+        "phase": "Draining",
+    }
+
+    [line, _] = printed(arena, "agent", "start", "--yes", *ON_AGENT)
+
+    assert "draining" in line
+
+
+def test_start_during_a_scale_to_zero_drain_does_not_promise_a_restart(
+    arena: FakeArena,
+) -> None:
+    arena.routes[("POST", f"{CURRENT}/start")] = {
+        **DEPLOYED_VIEW,
+        "phase": "Draining",
+        "scaleToZero": {"idleMinutes": 15},
+        "conditions": [ready("False", "no calls for 15 minutes")],
+    }
+
+    [line, _] = printed(arena, "agent", "start", "--yes", *ON_AGENT)
+
+    assert "again" not in line
+
+
+def test_rollback_given_a_revision_is_refused_and_rolls_nothing_back(
+    arena: FakeArena,
+) -> None:
+    result = arena.agent("rollback", "1", "--yes")
+
+    assert result.exit_code == 2, result.output
+    assert "agent deploy --version" in result.stderr
+    assert arena.writes() == []

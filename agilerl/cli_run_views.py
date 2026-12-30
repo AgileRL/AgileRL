@@ -256,7 +256,21 @@ def after_run_eval_text(evaluation: dict | None) -> str:
         "runs in suite run "
     ):
         message = None
-    return with_reason(evaluation["phase"], score or message)
+    text = with_reason(evaluation["phase"], score or message)
+    rows = training_rows(evaluation)
+    return f"{text}, on {rows}" if rows else text
+
+
+def training_rows(evaluation: dict | None) -> str | None:
+    """The rows an after-run eval scored in place of live traffic.
+
+    :param evaluation: Arena's ``AfterRunEval``, or ``None``.
+    :return: Such as ``the rows of support:v1 held out from training``, or ``None``.
+    """
+    held = evaluation and evaluation.get("heldOut")
+    if not held or held["source"] != "trainingDataset":
+        return None
+    return f"the rows of {held['dataset']} held out from training"
 
 
 def metric_rows(metrics: list[dict]) -> list[dict]:

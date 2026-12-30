@@ -73,6 +73,7 @@ from agilerl.exceptions import ArenaError
 from agilerl.formatting import moment, printable, yes
 from agilerl.manifest_flags import merge
 from agilerl.output import (
+    Columns,
     emit_change,
     emit_done,
     emit_lines,
@@ -80,6 +81,7 @@ from agilerl.output import (
     emit_rows,
     json_output_enabled,
     print_text,
+    without_empty,
 )
 from agilerl.web_links import print_open
 
@@ -260,14 +262,13 @@ def cluster_providers(settings: Settings) -> None:
     """List supported cloud providers and regions for Arena-provisioned clusters."""
     with arena(settings) as client:
         providers = client.request("GET", "clusters/providers")
+    columns: Columns = {
+        "Cloud": lambda option: option["provider"],
+        "Regions": lambda option: ", ".join(r["name"] for r in option["regions"]),
+        "Default machine": lambda option: option["defaultGpuInstanceType"],
+    }
     emit_rows(
-        providers,
-        providers,
-        {
-            "Cloud": lambda option: option["provider"],
-            "Regions": lambda option: ", ".join(r["name"] for r in option["regions"]),
-            "Default machine": lambda option: option["defaultGpuInstanceType"],
-        },
+        providers, providers, without_empty(columns, providers, "Default machine")
     )
 
 

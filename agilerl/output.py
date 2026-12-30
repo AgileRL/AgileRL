@@ -198,6 +198,21 @@ def print_json(reply: object) -> None:
     click.echo(json.dumps(reply, default=str))
 
 
+def without_empty(
+    columns: Columns, rows: list[dict[str, Any]], heading: str
+) -> Columns:
+    """*columns*, without *heading* when no row has anything under it.
+
+    :param columns: The headings, and what each shows.
+    :param rows: The rows.
+    :param heading: The column that may be empty.
+    :return: The columns to print.
+    """
+    if not rows or any(cell(columns[heading](row)) for row in rows):
+        return columns
+    return {name: show for name, show in columns.items() if name != heading}
+
+
 def emit_rows(reply: object, rows: list[dict[str, Any]], columns: Columns) -> None:
     """Print a list: *reply* as JSON, otherwise *columns* of *rows*.
 

@@ -1094,3 +1094,32 @@ def test_eval_as_json_names_the_harness_and_warns_before_it_starts(
     before, refusal, _ = result.stderr.partition("Not allowed here.")
     assert refusal
     assert {HARNESS_LINE, f"Warning: {ARCHIVED}"} <= set(before.splitlines())
+
+
+# AF14.1390: an after-run eval scored on the training dataset
+
+TRAINING_RUN = "01JR0000000000000000000001"
+TRAINING_ROWS = {
+    "evalRunId": EVAL_RUN,
+    "heldOut": {"source": "trainingDataset", "dataset": "faq:v2"},
+}
+
+
+@pytest.mark.parametrize(
+    ("answer", "says"),
+    [
+        ((200, {"afterRunEval": TRAINING_ROWS}), True),
+        ((404, {"error": "not_found", "description": "No training run."}), False),
+    ],
+    ids=["training run kept", "training run archived"],
+)
+def test_an_after_run_eval_says_it_scored_the_training_datasets_rows(
+    arena: FakeArena, answer: tuple[int, dict], says: bool
+) -> None:
+    arena.routes[("GET", f"{ROOT}/training-runs/{TRAINING_RUN}")] = lambda _: answer
+
+    lines = shown(
+        arena, "show", SUITE_RUN, trigger="after_run", trainingRunId=TRAINING_RUN
+    )
+
+    assert any("faq:v2" in line for line in lines) is says

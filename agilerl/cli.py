@@ -21,7 +21,7 @@ from click.core import ParameterSource
 
 from agilerl import console, error_console
 from agilerl.auth import KEYCLOAK_URL_ENV, browser_sign_in, login_server
-from agilerl.choices import find_row, given, usage_period
+from agilerl.choices import HOSTED, find_row, given, usage_period
 from agilerl.cli_agent import agent_group, base_model_option, served_model
 from agilerl.cli_cluster import clusters_group
 from agilerl.cli_common import (
@@ -44,6 +44,7 @@ from agilerl.cli_status import print_status, welcome
 from agilerl.cli_views import (
     CLASS_COLUMNS,
     COMPUTE_COLUMNS,
+    HOSTED_PRICE_NOTE,
     MODEL_COLUMNS,
     PLANS,
     SERVING_FIT_COLUMNS,
@@ -398,6 +399,8 @@ def compute_show(settings: Settings, name: str) -> None:
     emit_rows(
         [class_row(cls) for cls in entry["classes"]], entry["classes"], CLASS_COLUMNS
     )
+    if entry["name"] == HOSTED:
+        print_text(HOSTED_PRICE_NOTE, err=True)
 
 
 def class_row(cls: dict) -> dict:

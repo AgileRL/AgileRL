@@ -657,10 +657,15 @@ def save(settings: Settings, path: str, body: dict[str, object]) -> None:
     :param body: The request body.
     """
     with arena(settings) as client:
-        saved = client.request("POST", path, json=body)
+        response = client.send("POST", path, json=body)
+    saved = response.json()
     entrypoint = saved["metadata"].get("entrypoint")
     scorer = f", scoring with {entrypoint}" if entrypoint else ""
-    said = f"Saved {file_heading(saved)}{scorer}."
+    # Arena answers 200, not 201, when the body matches the current version.
+    if response.status_code == 200:
+        said = f"No change: {file_heading(saved)} already holds this{scorer}."
+    else:
+        said = f"Saved {file_heading(saved)}{scorer}."
     if awaits_check(saved):
         watch = suggested("rubrics", "versions", saved["name"])
         said += f"\nNext: {watch}"

@@ -243,8 +243,12 @@ def metrics_lines(view: dict) -> Lines:
         ("Tokens in", count(totals["inputTokens"])),
         ("Tokens out", count(totals["outputTokens"])),
         ("Mean response tokens", whole(totals["responseTokens"])),
-        ("Spend today", money(view["spend"]["todayUsd"])),
-        ("Spend this month", money(view["spend"]["thisMonthUsd"])),
+        # Unlike ``managed-usage``, all of the agent's work.
+        ("Spend today (serving, training, evals)", money(view["spend"]["todayUsd"])),
+        (
+            "Spend this month (serving, training, evals)",
+            money(view["spend"]["thisMonthUsd"]),
+        ),
         ("Not reporting", ", ".join(silent)),
     ]
 

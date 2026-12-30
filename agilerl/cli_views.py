@@ -134,6 +134,8 @@ def class_capacity(cls: dict) -> str:
     return room if cls["available"] or room == "none" else "unavailable"
 
 
+# A training quote's price on Hosted adds the head node, which no class table's "$/h" does.
+HOSTED_PRICE_NOTE = "Hosted $/h leaves out the head node; a training quote includes it."
 CLASS_COLUMNS: Columns = {
     "Class": lambda cls: cls["shape"],
     "Hardware": lambda cls: cls["displayName"],

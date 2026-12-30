@@ -17,7 +17,7 @@ from agilerl.formatting import (
     status,
     yes,
 )
-from agilerl.output import Columns, Lines
+from agilerl.output import Columns, Lines, without_empty
 
 SERVING = {
     "managed": "managed",
@@ -41,8 +41,24 @@ MODEL_VERSION_COLUMNS: Columns = {
     "Base model": lambda version: version["baseModel"],
     "Live": lambda version: yes(version["live"]),
     "Latest eval": lambda version: score_text(version["latestEval"]),
+    "From suite": lambda version: suite_text(version["latestEval"]),
     "ID": lambda version: "" if version["label"] else version["id"],
 }
+
+
+def listed_columns(versions: list[dict]) -> Columns:
+    """The columns of ``model-versions list``: a suite's when a result has one, and registry membership when a version is outside it.
+
+    :param versions: Arena's ``ModelVersionListItem`` list.
+    :return: The columns.
+    """
+    columns = without_empty(MODEL_VERSION_COLUMNS, versions, "From suite")
+    if all(version["inRegistry"] for version in versions):
+        return columns
+    registry: Columns = {
+        "In registry": lambda version: "yes" if version["inRegistry"] else "no"
+    }
+    return {**columns, **registry}
 
 
 def model_version_lines(version: dict) -> Lines:
@@ -64,9 +80,18 @@ def feature_check_text(check: dict) -> str:
     """A feature check: ok, or what callers lose.
 
     :param check: Arena's ``FeatureCheck``.
-    :return: ``ok``, or such as ``loses images``.
+    :return: ``ok``, or such as ``loses context (8,192 tokens, was 262,144)``.
     """
-    return "ok" if check["ok"] else f"loses {', '.join(check['warnings'])}"
+    if check["ok"]:
+        return "ok"
+    lost = [
+        f"context ({count(check['candidate']['contextTokens'])} tokens, "
+        f"was {count(check['current']['contextTokens'])})"
+        if warning == "context"
+        else warning
+        for warning in check["warnings"]
+    ]
+    return f"loses {', '.join(lost)}"
 
 
 def compared_check(compared: dict) -> str | None:
@@ -212,8 +237,32 @@ def not_ready_reason(deployment: dict) -> str | None:
             message = condition["message"]
             # Restarting clears ``suspendedBy`` before the ``Ready`` message is updated.
             user_stop = message == "serving stopped: stopped_by_user"
-            return None if user_stop else message or None
+            return None if user_stop or not message else starting_reason(message)
     return None
+
+
+def starting_reason(message: str) -> str:
+    """What a starting inference server is doing, where the operator's words read as a fault.
+
+    :param message: The ``Ready`` condition's message.
+    :return: Plain words, else *message* as it is.
+    """
+    server = "the inference server"
+    prefetches = ("prefetch-model", "prefetch-checkpoint")
+    if message in {
+        f'{server} is waiting in init container "{name}"' for name in prefetches
+    }:
+        return "Downloading the model."
+    # A server still loading its model refuses the probe's connection.
+    if message.startswith(
+        f"{server}'s readiness probe is failing"
+    ) and message.endswith("connection refused"):
+        return "Loading the model."
+    # The operator calls every image a job VM downloads "the trainer".
+    download = f"{server} is downloading the trainer: "
+    if message.startswith(download):
+        return f"Downloading the server image: {message.removeprefix(download)}."
+    return message
 
 
 def serving_text(deployment: dict) -> str:

@@ -950,12 +950,23 @@ def datasets_copy(
     does not grow.
     """
     with arena(settings) as client:
-        path = dataset_path(client, agent, dataset, "copy")
+        source = dataset_path(client, agent, dataset)
         body = given(toAgentId=agent_id(client, to_agent), name=as_name, window=window)
+        # Read first: a failed read must not hide a made copy, which Arena may have renamed.
+        source_name = None
+        if as_name is None and not json_output_enabled():
+            source_name = (
+                client.request("GET", source)["name"] if is_ulid(dataset) else dataset
+            )
         copied = client.request(
-            "POST", path, json=body, min_timeout=COPY_TIMEOUT_SECONDS
+            "POST", f"{source}/copy", json=body, min_timeout=COPY_TIMEOUT_SECONDS
         )
     emit_changed_dataset(copied, to_agent)
+    if source_name is not None and copied["name"] != source_name:
+        print_text(
+            f"The copy is named {copied['name']}, not {source_name}; "
+            "--as chooses its name."
+        )
     print_open(client, body["toAgentId"], "dataset", copied["id"])
 
 

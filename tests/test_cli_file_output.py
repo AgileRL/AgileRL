@@ -32,6 +32,11 @@ CHECK_REFUSAL = "No cluster on Google Cloud can check it."
 NOT_CHECKED = {"state": "notChecked", "verdict": None, "details": None}
 
 
+def created(view: dict[str, Any]) -> Any:
+    """A route answering *view* as a new version: Arena sends 201 for one, 200 for none."""
+    return lambda query: (201, view)
+
+
 @pytest.fixture
 def arena() -> Iterator[FakeArena]:
     fake = FakeArena()
@@ -40,11 +45,11 @@ def arena() -> Iterator[FakeArena]:
         one = f"{files}/support"
         fake.routes |= {
             ("GET", files): [FILE_VIEW],
-            ("POST", files): FILE_DETAIL,
+            ("POST", files): created(FILE_DETAIL),
             ("GET", one): FILE_DETAIL,
             ("PATCH", one): FILE_VIEW,
             ("GET", f"{one}/versions"): [FILE_VERSION_VIEW],
-            ("POST", f"{one}/versions"): FILE_DETAIL,
+            ("POST", f"{one}/versions"): created(FILE_DETAIL),
             ("PUT", f"{one}/current"): FILE_VIEW,
             ("POST", f"{one}/versions/2/archive"): FILE_VERSION_VIEW,
         }
@@ -186,18 +191,31 @@ def test_a_saved_file_prints_its_new_version(
     ]
 
 
+@EACH_KIND
+def test_pushing_the_current_body_again_says_nothing_changed(
+    arena: FakeArena, body_file: str, kind: str
+) -> None:
+    arena.routes[("POST", f"{ROOT}/{kind}/support/versions")] = FILE_DETAIL
+
+    assert on_agent(arena, kind, "push", "support", "-f", body_file) == [
+        "No change: support:v2 (current) already holds this."
+    ]
+
+
 @pytest.mark.parametrize(
     ("verb", "path"), [("create", "rubrics"), ("push", "rubrics/support/versions")]
 )
 def test_a_saved_rubric_names_what_it_scores_with(
     arena: FakeArena, body_file: str, verb: str, path: str
 ) -> None:
-    arena.routes[("POST", f"{ROOT}/{path}")] = {
-        **FILE_DETAIL,
-        "metadata": {"entrypoint": "SupportRubric", "judge": None},
-        "checkRefusal": None,
-        "trainingRefusal": None,
-    }
+    arena.routes[("POST", f"{ROOT}/{path}")] = created(
+        {
+            **FILE_DETAIL,
+            "metadata": {"entrypoint": "SupportRubric", "judge": None},
+            "checkRefusal": None,
+            "trainingRefusal": None,
+        }
+    )
 
     assert on_agent(arena, "rubrics", verb, "support", "-f", body_file) == [
         "Saved support:v2 (current), scoring with SupportRubric."
@@ -213,12 +231,14 @@ def answer_a_save(
 ) -> None:
     """Arena's ``SavedRubricVersionView`` for a save through ``path``."""
     verdict = state if state in ("passed", "failed") else None
-    arena.routes[("POST", f"{ROOT}/{path}")] = {
-        **FILE_DETAIL,
-        "check": {"state": state, "verdict": verdict, "details": None},
-        "trainingRefusal": training_refusal,
-        "checkRefusal": check_refusal,
-    }
+    arena.routes[("POST", f"{ROOT}/{path}")] = created(
+        {
+            **FILE_DETAIL,
+            "check": {"state": state, "verdict": verdict, "details": None},
+            "trainingRefusal": training_refusal,
+            "checkRefusal": check_refusal,
+        }
+    )
 
 
 SAVES = pytest.mark.parametrize(
