@@ -26,6 +26,7 @@ from click.testing import CliRunner, Result
 
 from agilerl.cli import main
 from agilerl.config import store_key, stored_key
+from agilerl.manifest_flags import bundled_schema
 from tests.arena_views import (
     ANY_WRITE,
     DATASET_VERSION_VIEW,
@@ -39,6 +40,7 @@ from tests.arena_views import (
     SUITE_RUN_VIEW,
     VERSION_ITEM,
 )
+from tests.test_cli_train import QUOTE as TRAINING_QUOTE
 
 AGENT = "01JA0000000000000000000001"
 VERSION = "01JV0000000000000000000001"
@@ -1737,3 +1739,39 @@ def test_agent_chat_and_connect_keep_default_connect_and_read_limits(
     assert all(
         limits["connect"] == 30 and limits["read"] == 75 for _, limits in seen
     ), seen
+
+
+@pytest.mark.usefixtures("terminal")
+@pytest.mark.parametrize(
+    ("agents", "organizations"), [("lab", "hosted"), ("hosted", "lab")]
+)
+def test_train_offers_the_compute_arena_marks_for_the_agent(
+    arena: FakeArena, tmp_path: Path, agents: str, organizations: str
+) -> None:
+    """AF4.8b: Enter at the Compute prompt takes the place the web starts on."""
+
+    def compute(query: dict[str, str]) -> tuple[int, Any]:
+        default = agents if query.get("agentId") == AGENT else organizations
+        return 200, [
+            {
+                "name": name,
+                "workloads": ["training"],
+                "availability": {"status": "online", "reason": None},
+                "trainingDefault": name == default,
+            }
+            for name in ("hosted", "lab")
+        ]
+
+    arena.routes[("GET", "schemas/training")] = bundled_schema("training")
+    arena.routes[("GET", "compute")] = compute
+    arena.routes[("POST", f"{ROOT}/training-runs/quote")] = TRAINING_QUOTE
+    run = tmp_path / "run.yaml"
+    run.write_text(
+        "training_type: reinforcement\nenvironment: support-env\n", encoding="utf-8"
+    )
+
+    result = arena.agent("train", "-f", str(run), "--yes", terminal_input="\n")
+
+    assert result.exit_code == 0, result.output
+    [started] = [b for _, path, b in arena.writes() if path == f"{ROOT}/training-runs"]
+    assert started["compute"] == agents

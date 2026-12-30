@@ -50,6 +50,25 @@ def target_choices(compute: list[dict[str, Any]], workload: str) -> list[str]:
     return sorted(names, key=lambda name: name != HOSTED)
 
 
+def default_target_choice(
+    compute: list[dict[str, Any]], choices: list[str]
+) -> str | None:
+    """The online choice Arena marks ``trainingDefault``, or ``None``.
+
+    :param compute: Arena's compute.
+    :param choices: The offered choices from :func:`target_choices`.
+    :return: The marked choice, or ``None``.
+    """
+    return next(
+        (
+            entry["name"]
+            for entry in compute
+            if entry.get("trainingDefault") and entry["name"] in choices
+        ),
+        None,
+    )
+
+
 def pick_target(
     flag: str | None, compute: list[dict[str, Any]], workload: str, interactive: bool
 ) -> str | None:

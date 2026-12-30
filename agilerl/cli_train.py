@@ -69,20 +69,26 @@ COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def training_manifest(
-    client: ArenaClient, file: Path | None, fields: dict[str, Any]
+    client: ArenaClient,
+    file: Path | None,
+    fields: dict[str, Any],
+    agent_id: str | None = None,
 ) -> dict[str, Any]:
     """The run's manifest: -f's fields, then the field flags over them, then its compute.
 
     :param client: The client, to read Arena's compute.
     :param file: ``-f``, a YAML or JSON manifest.
     :param fields: The field flags given.
+    :param agent_id: The agent's id, so Arena marks that agent's default compute.
     :return: The manifest, with ``compute`` set unless ``gpus`` leaves it to Arena.
     """
     manifest = merge(read_manifest(file) if file else {}, fields)
     # Arena puts --gpus on the cheapest compute that has them when none is named;
     # otherwise it wants compute whenever the organization has a cluster, so a quote picks it too.
     if manifest.get("gpus") is None or manifest.get("compute") is not None:
-        manifest["compute"] = choose_target(client, manifest.get("compute"), "training")
+        manifest["compute"] = choose_target(
+            client, manifest.get("compute"), "training", agent_id=agent_id
+        )
     return manifest
 
 
@@ -156,7 +162,7 @@ def train(
     if eval_suite is not None:
         fields["eval"] = eval_field(eval_suite)
     with arena(settings) as client:
-        manifest = training_manifest(client, file, fields)
+        manifest = training_manifest(client, file, fields, agent_id=agent)
         if window is not None:
             manifest["dataset"] = dataset_in_range(manifest.get("dataset"), window)
         if quote_only:

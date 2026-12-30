@@ -24,6 +24,7 @@ from rich.markup import escape
 
 from agilerl import error_console
 from agilerl.choices import (
+    default_target_choice,
     find_row,
     is_ulid,
     live_keys,
@@ -497,21 +498,33 @@ def emit_deployment(
     print_open(client, agent)
 
 
-def choose_target(client: ArenaClient, flag: str | None, workload: str) -> str:
+def choose_target(
+    client: ArenaClient,
+    flag: str | None,
+    workload: str,
+    agent_id: str | None = None,
+) -> str:
     """The compute to run *workload* on: ``--compute``, else the only one, else the user's pick.
 
     :param client: The client, to read Arena's compute.
     :param flag: ``--compute``.
     :param workload: ``deploy`` or ``training``.
+    :param agent_id: The agent's id, so Arena marks that agent's default compute.
     :return: The compute's name.
     """
     if flag:
         return flag
-    compute = client.request("GET", "compute")
+    compute = client.request("GET", "compute", params={"agentId": agent_id})
     name = pick_target(None, compute, workload, is_interactive())
     if name is None:
+        choices = target_choices(compute, workload)
+        default = (
+            default_target_choice(compute, choices) if workload == "training" else None
+        )
         name = click.prompt(
-            "Compute", type=click.Choice(target_choices(compute, workload))
+            "Compute",
+            type=click.Choice(choices),
+            default=default,
         )
     return name
 
