@@ -449,6 +449,14 @@ R_MOD_B_ROLE = managed_resource(
 )
 R_ROOT_ROLE = managed_resource("aws_iam_role", "node", cloud_id="role-1")
 
+R_ADDON = managed_resource(
+    "aws_eks_addon", "pod_identity", "arena:eks-pod-identity-agent"
+)
+R_ADDON_OLD = managed_resource(
+    "aws_eks_addon", "pod_identity", "arena:eks-pod-identity-agent", index_key=0
+)
+
+
 R_DATA_A = managed_resource(
     "aws_caller_identity", "current", cloud_id="123456789012", mode="data"
 )
@@ -536,6 +544,22 @@ CASES_A_TO_D: list[tuple[str, RecoveryCase]] = [
             pull_stdout=json.dumps(make_state(serial=9, resources=[R_NET])),
         ),
     ),
+    (
+        "A-moved-addon-and-new-resource",
+        RecoveryCase(
+            case="A",
+            errored=make_state(resources=[R_ADDON, R_AFTER_A]),
+            pull_stdout=json.dumps(make_state(resources=[R_ADDON_OLD])),
+        ),
+    ),
+    (
+        "A-duplicate-id-adds-one-address",
+        RecoveryCase(
+            case="A",
+            errored=make_state(resources=[R_MOD_A_ROLE, R_MOD_B_ROLE]),
+            pull_stdout=json.dumps(make_state(resources=[R_MOD_A_ROLE])),
+        ),
+    ),
     # --- Case B: do NOT push, remove file, say saved state already covers it ---
     (
         "B-identical-same-lineage",
@@ -605,6 +629,46 @@ CASES_A_TO_D: list[tuple[str, RecoveryCase]] = [
             pull_stdout=json.dumps(make_state(serial=4, resources=[R_NET])),
         ),
     ),
+    (
+        "B-indexed-resource-int-vs-str-key",
+        RecoveryCase(
+            case="B",
+            errored=make_state(serial=3, resources=[R_IDX_INT_0]),
+            pull_stdout=json.dumps(make_state(serial=2, resources=[R_IDX_STR_0])),
+        ),
+    ),
+    (
+        "B-module-resource-different-module-path",
+        RecoveryCase(
+            case="B",
+            errored=make_state(serial=3, resources=[R_MOD_A_ROLE]),
+            pull_stdout=json.dumps(make_state(serial=2, resources=[R_MOD_B_ROLE])),
+        ),
+    ),
+    (
+        "B-module-vs-root-same-address-and-id",
+        RecoveryCase(
+            case="B",
+            errored=make_state(serial=3, resources=[R_MOD_A_ROLE]),
+            pull_stdout=json.dumps(make_state(serial=2, resources=[R_ROOT_ROLE])),
+        ),
+    ),
+    (
+        "B-moved-addon-only",
+        RecoveryCase(
+            case="B",
+            errored=make_state(resources=[R_ADDON]),
+            pull_stdout=json.dumps(make_state(resources=[R_ADDON_OLD])),
+        ),
+    ),
+    (
+        "B-duplicate-id-in-saved-state-covers-one-address",
+        RecoveryCase(
+            case="B",
+            errored=make_state(resources=[R_MOD_B_ROLE]),
+            pull_stdout=json.dumps(make_state(resources=[R_MOD_A_ROLE, R_MOD_B_ROLE])),
+        ),
+    ),
     # --- Case C: each has something the other lacks -> stop, keep file, do not push ---
     (
         "C-H1-two-folders-file-higher-serial-would-drop-colleague-resource",
@@ -637,27 +701,67 @@ CASES_A_TO_D: list[tuple[str, RecoveryCase]] = [
         ),
     ),
     (
-        "C-indexed-resource-int-vs-str-key",
+        "C-same-id-under-two-resource-types",
         RecoveryCase(
             case="C",
-            errored=make_state(serial=3, resources=[R_IDX_INT_0]),
-            pull_stdout=json.dumps(make_state(serial=2, resources=[R_IDX_STR_0])),
+            errored=make_state(resources=[R_ROOT_ROLE, R_AFTER_A]),
+            pull_stdout=json.dumps(
+                make_state(
+                    resources=[managed_resource("aws_iam_user", "node", "role-1")]
+                )
+            ),
         ),
     ),
     (
-        "C-module-resource-different-module-path",
+        "C-duplicate-id-only-in-file-no-shared-address",
         RecoveryCase(
             case="C",
-            errored=make_state(serial=3, resources=[R_MOD_A_ROLE]),
-            pull_stdout=json.dumps(make_state(serial=2, resources=[R_MOD_B_ROLE])),
+            errored=make_state(resources=[R_MOD_A_ROLE, R_MOD_B_ROLE]),
+            pull_stdout=json.dumps(make_state(resources=[R_ROOT_ROLE])),
         ),
     ),
     (
-        "C-module-vs-root-same-address-and-id",
+        "C-duplicate-id-only-in-saved-state-no-shared-address",
         RecoveryCase(
             case="C",
-            errored=make_state(serial=3, resources=[R_MOD_A_ROLE]),
-            pull_stdout=json.dumps(make_state(serial=2, resources=[R_ROOT_ROLE])),
+            errored=make_state(resources=[R_ROOT_ROLE, R_AFTER_A]),
+            pull_stdout=json.dumps(make_state(resources=[R_MOD_A_ROLE, R_MOD_B_ROLE])),
+        ),
+    ),
+    (
+        "C-duplicate-id-both-sides-distinct-typed-indices",
+        RecoveryCase(
+            case="C",
+            errored=make_state(
+                resources=[
+                    R_IDX_INT_0,
+                    managed_resource("aws_subnet", "other", "sub-0"),
+                ]
+            ),
+            pull_stdout=json.dumps(
+                make_state(
+                    resources=[
+                        R_IDX_STR_0,
+                        managed_resource("aws_subnet", "other", "sub-0"),
+                    ]
+                )
+            ),
+        ),
+    ),
+    (
+        "C-removed-router-and-new-resource",
+        RecoveryCase(
+            case="C",
+            errored=make_state(
+                resources=[managed_resource("google_compute_network", "jobs", "net")]
+            ),
+            pull_stdout=json.dumps(
+                make_state(
+                    resources=[
+                        managed_resource("google_compute_router", "nat", "router")
+                    ]
+                )
+            ),
         ),
     ),
     (
@@ -811,6 +915,152 @@ CASES_A_TO_D: list[tuple[str, RecoveryCase]] = [
         ),
     ),
 ]
+
+
+@pytest.mark.parametrize(
+    ("moved", "before", "after"),
+    [
+        pytest.param(
+            False, {"arn": "arn-old"}, {"arn": "arn-rebuilt"}, id="rebuilt-node-group"
+        ),
+        pytest.param(False, {}, {"region": "us-east-1"}, id="added-region"),
+        pytest.param(False, {"arn": ""}, {"arn": "arn-ready"}, id="filled-arn"),
+        pytest.param(
+            False,
+            {"provider": "aws.old"},
+            {"provider": "aws.new"},
+            id="changed-provider",
+        ),
+        pytest.param(True, {}, {"region": "us-east-1"}, id="move-added-region"),
+        pytest.param(True, {"arn": ""}, {"arn": "arn-ready"}, id="move-filled-arn"),
+        pytest.param(True, {"region": "us-east-1"}, {}, id="move-dropped-region"),
+        pytest.param(True, {"arn": "arn-ready"}, {"arn": ""}, id="move-cleared-arn"),
+    ],
+)
+def test_recovery_accepts_scope_changes_at_the_same_address_and_partial_scope_on_moves(
+    tmp_path: Path, moved: bool, before: dict[str, str], after: dict[str, str]
+) -> None:
+    """A repeated create can rebuild the same node group and add another resource."""
+
+    def node_group(name: str, fields: dict[str, str]) -> dict[str, Any]:
+        resource = managed_resource(
+            "aws_eks_node_group",
+            name,
+            "cluster:workers",
+            index_key=0,
+            extra_attrs={k: v for k, v in fields.items() if k != "provider"},
+        )
+        if "provider" in fields:
+            resource["provider"] = fields["provider"]
+        return resource
+
+    saved = make_state(serial=1, resources=[node_group("workers", before)])
+    current = node_group("nodes" if moved else "workers", after)
+    local = make_state(serial=2, resources=[current, R_AFTER_A])
+    path = write_errored_state(tmp_path, local)
+    fake = FakeTerraform(pull_stdout=json.dumps(saved))
+
+    TerraformRunner(run=fake).state_list(tmp_path)
+
+    assert [call.args[:2] for call in fake.calls] == [
+        ["state", "pull"],
+        ["state", "push"],
+        ["state", "list"],
+    ]
+    sent = fake.calls[1].stdin
+    assert isinstance(sent, str)
+    assert json.loads(sent) == local
+    assert not path.exists()
+
+
+def test_duplicate_ids_match_by_full_address_despite_changed_scope(
+    tmp_path: Path,
+) -> None:
+    """Both exact addresses still match when a shared ID rules out moves."""
+    updated = managed_resource(
+        "aws_iam_role",
+        "node",
+        "role-1",
+        module="module.a",
+        extra_attrs={"unique_id": "replacement"},
+    )
+    fake = FakeTerraform(
+        pull_stdout=json.dumps(make_state(resources=[R_MOD_A_ROLE, R_MOD_B_ROLE]))
+    )
+    path = write_errored_state(tmp_path, make_state(resources=[R_MOD_B_ROLE, updated]))
+    TerraformRunner(run=fake).state_list(tmp_path)
+    assert [call.args[:2] for call in fake.calls] == [
+        ["state", "pull"],
+        ["state", "list"],
+    ]
+    assert not path.exists()
+
+
+def test_moved_resource_with_one_missing_field_still_checks_shared_scope(
+    tmp_path: Path,
+) -> None:
+    """An added region cannot mask conflicting ARNs at different addresses."""
+    old = managed_resource(
+        "aws_eks_addon", "old", "cluster:addon", extra_attrs={"arn": "arn-old"}
+    )
+    new = managed_resource(
+        "aws_eks_addon",
+        "new",
+        "cluster:addon",
+        extra_attrs={"arn": "arn-new", "region": "us-east-1"},
+    )
+    fake = FakeTerraform(pull_stdout=json.dumps(make_state(resources=[old])))
+    path = write_errored_state(tmp_path, make_state(resources=[new, R_AFTER_A]))
+    original = path.read_bytes()
+    with pytest.raises(click.ClickException) as caught:
+        TerraformRunner(run=fake).state_list(tmp_path)
+    assert_diverged_message(caught.value.message)
+    assert [call.args[:2] for call in fake.calls] == [["state", "pull"]]
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("kind", "field", "old", "new"),
+    [
+        (
+            "aws_eks_addon",
+            "arn",
+            "arn:aws:eks:us-east-1:111:addon/demo/a/1",
+            "arn:aws:eks:us-east-1:222:addon/demo/a/1",
+        ),
+        ("aws_eks_cluster", "region", "us-east-1", "us-west-2"),
+        ("azurerm_subnet_nat_gateway_association", "nat_gateway_id", "nat-a", "nat-b"),
+        (
+            "azurerm_subnet_network_security_group_association",
+            "network_security_group_id",
+            "nsg-a",
+            "nsg-b",
+        ),
+        ("aws_iam_role", "provider", "aws.primary", "aws.secondary"),
+    ],
+)
+def test_same_id_under_different_scope_or_association_is_not_a_move(
+    tmp_path: Path, kind: str, field: str, old: str, new: str
+) -> None:
+    """An ID shared by distinct targets must not authorize dropping the old address."""
+
+    def resource(name: str, value: str) -> dict[str, Any]:
+        if field == "provider":
+            return {**managed_resource(kind, name), "provider": value}
+        return managed_resource(kind, name, extra_attrs={field: value})
+
+    fake = FakeTerraform(
+        pull_stdout=json.dumps(make_state(resources=[resource("old", old)]))
+    )
+    path = write_errored_state(
+        tmp_path, make_state(resources=[resource("new", new), R_AFTER_A])
+    )
+    original = path.read_bytes()
+    with pytest.raises(click.ClickException) as caught:
+        TerraformRunner(run=fake).state_list(tmp_path)
+    assert_diverged_message(caught.value.message)
+    assert [call.args[:2] for call in fake.calls] == [["state", "pull"]]
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize(

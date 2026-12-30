@@ -167,20 +167,76 @@ def _recovery_failure(reason: str) -> NoReturn:
     raise click.ClickException(msg)
 
 
-def _instance_key(
+@dataclass(frozen=True)
+class StateInstance:
+    """Where Terraform tracks a cloud object and which provider manages it."""
+
+    module: str
+    address: str
+    scope: tuple[object, ...] | None
+
+    def matches(self, other: StateInstance, allow_move: bool) -> bool:
+        """Compare instances with the same resource type and cloud ID."""
+        if self.scope is None or other.scope is None:
+            return False
+        if self.module == other.module and self.address == other.address:
+            return True
+        return allow_move and all(
+            left == right
+            for left, right in zip(self.scope, other.scope, strict=True)
+            if left not in (None, "") and right not in (None, "")
+        )
+
+
+StateInstances = dict[tuple[str, str], list[StateInstance]]
+
+
+def _state_instance(
     resource: dict[str, Any], instance: object, source: str
-) -> tuple[str, str, object]:
-    """An uncertain cloud ID must never match one in the other snapshot."""
+) -> tuple[str, StateInstance]:
+    """Keep ambiguous IDs distinct even if the Terraform addresses agree."""
     if (
         not isinstance(instance, dict)
         or not isinstance(instance.get("attributes"), dict)
         or ("index_key" in instance and type(instance["index_key"]) not in (int, str))
     ):
         _recovery_failure(f"Arena could not read a resource instance in {source}.")
-    cloud_id = instance["attributes"].get("id")
-    if instance.get("deposed") or not isinstance(cloud_id, str) or not cloud_id.strip():
-        cloud_id = object()
-    return resource.get("module", ""), state_address(resource, instance), cloud_id
+    attributes = instance["attributes"]
+    cloud_id = attributes.get("id")
+    # AWS names can repeat across accounts and regions. Azure subnet
+    # associations use the subnet ID even when the target changes.
+    scope: tuple[object, ...] | None = (
+        resource.get("provider"),
+        attributes.get("arn"),
+        attributes.get("unique_id"),
+        attributes.get("region"),
+        attributes.get("project"),
+        attributes.get("parent_id"),
+        attributes.get("nat_gateway_id"),
+        attributes.get("network_security_group_id"),
+    )
+    if not isinstance(cloud_id, str) or not cloud_id.strip():
+        cloud_id = ""
+    if instance.get("deposed") or not cloud_id:
+        scope = None
+    return cloud_id, StateInstance(
+        resource.get("module", ""), state_address(resource, instance), scope
+    )
+
+
+def _covers(available: StateInstances, required: StateInstances) -> bool:
+    """Allow an address move only for a unique type and ID in both snapshots."""
+    for key, instances in required.items():
+        remaining = available.get(key, []).copy()
+        allow_move = len(instances) == len(remaining) == 1
+        for instance in instances:
+            for index, candidate in enumerate(remaining):
+                if instance.matches(candidate, allow_move=allow_move):
+                    remaining.pop(index)
+                    break
+            else:
+                return False
+    return True
 
 
 def _recovery_state(text: str, source: str) -> dict[str, Any]:
@@ -203,12 +259,10 @@ def _recovery_state(text: str, source: str) -> dict[str, Any]:
     return state
 
 
-def _managed_instances(
-    state: dict[str, Any], source: str
-) -> set[tuple[str, str, object]]:
-    """Identify managed instances by module, indexed address and cloud ID."""
+def _managed_instances(state: dict[str, Any], source: str) -> StateInstances:
+    """Group all managed instances by Terraform type and cloud ID."""
     invalid = f"Arena could not understand the Terraform state in {source}."
-    instances = set()
+    instances: StateInstances = {}
     for resource in state["resources"]:
         if not isinstance(resource, dict):
             _recovery_failure(invalid)
@@ -223,7 +277,8 @@ def _managed_instances(
         ):
             _recovery_failure(invalid)
         for instance in resource["instances"]:
-            instances.add(_instance_key(resource, instance, source))
+            cloud_id, member = _state_instance(resource, instance, source)
+            instances.setdefault((resource["type"], cloud_id), []).append(member)
     return instances
 
 
@@ -676,7 +731,7 @@ class TerraformRunner:
             _recovery_failure(
                 pull.stderr.strip() or "Terraform could not read the saved state."
             )
-        saved = set()
+        saved: StateInstances = {}
         serial = 0
         has_snapshot = not pull.returncode and bool(pull.stdout.strip())
         if has_snapshot:
@@ -690,9 +745,9 @@ class TerraformRunner:
             _recovery_failure(f"Arena could not read {path}.")
         local = _recovery_state(text, path.name)
         interrupted = _managed_instances(local, path.name)
-        if has_snapshot and interrupted.issubset(saved):
+        if has_snapshot and _covers(saved, interrupted):
             return None
-        if not saved.issubset(interrupted):
+        if not _covers(interrupted, saved):
             msg = (
                 f"The saved state and {path} each list resources the other lacks. "
                 "Another run may have changed the cluster, or the interrupted run "
