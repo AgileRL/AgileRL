@@ -1861,7 +1861,7 @@ def test_azure_destroy_prints_region_progress_while_cleaning_job_egress(
 
 
 @pytest.mark.parametrize("mode", ["exclude", "only", "all"])
-def test_staged_terraform_destroy_explains_targeting_warning_before_running(
+def test_staged_terraform_destroy_explains_targeting_before_and_after_success(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str
 ) -> None:
     seen_before_destroy: list[str] = []
@@ -1883,11 +1883,31 @@ def test_staged_terraform_destroy_explains_targeting_warning_before_running(
         runner.destroy(tmp_path)
 
     assert len(seen_before_destroy) == 1
+    after = capsys.readouterr().out.splitlines()
     if mode == "all":
         assert "Deleting in stages." not in seen_before_destroy[0]
+        assert not after
     else:
         assert "Deleting in stages." in seen_before_destroy[0]
         assert "resource targeting is in effect" in seen_before_destroy[0].lower()
+        assert after == [
+            "The two targeting warnings above are expected. No action needed."
+        ]
+
+
+def test_failed_targeted_destroy_does_not_reassure_the_user(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def terraform(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:3] == ["state", "list"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="aws_iam_role.node\n")
+        capsys.readouterr()
+        return subprocess.CompletedProcess(argv, 1, stderr="destroy failed")
+
+    with pytest.raises(click.ClickException, match="destroy"):
+        TerraformRunner(run=terraform).destroy(tmp_path, only=("aws_iam_role.node",))
+
+    assert not capsys.readouterr().out
 
 
 def test_injected_terraform_executor_receives_every_state_changing_call(

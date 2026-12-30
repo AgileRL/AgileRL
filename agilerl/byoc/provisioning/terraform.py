@@ -426,11 +426,11 @@ class TerraformRunner:
         if not targets:
             return
         click.echo(
-            "Deleting in stages. Terraform will warn that resource targeting is in "
-            "effect; that is expected and needs no action."
+            "Deleting in stages. Terraform will warn that resource targeting is in effect."
         )
         args.extend(f"-target={address}" for address in targets)
         self._run_state_change(work_dir, *args)
+        click.echo("The two targeting warnings above are expected. No action needed.")
 
     def state_list(self, work_dir: Path) -> tuple[str, ...]:
         """Return resource addresses recorded in the Terraform state.
