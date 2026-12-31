@@ -318,3 +318,27 @@ def idle_time(minutes: int) -> str:
     :return: ``10 minutes idle``.
     """
     return "1 minute idle" if minutes == 1 else f"{minutes} minutes idle"
+
+
+def gpu_count_note(target: dict, gpu_type: str, picked: str) -> str | None:
+    """Say why ``--gpu-type`` got a class with several GPUs.
+
+    :param target: The deploy's compute, from ``POST compute/serving-fit``.
+    :param gpu_type: ``--gpu-type``.
+    :param picked: The class the quote names.
+    :return: The line; ``None`` for one GPU.
+    """
+    classes = [cls for cls in target["classes"] if cls["gpuType"] == gpu_type]
+    chosen = next((cls for cls in classes if cls["shape"] == picked), None)
+    picks = {row["shape"] for row in target["gpuTypes"]}
+    if chosen is None or picked not in picks or chosen["gpusPerNode"] == 1:
+        return None
+    smallest = min(classes, key=lambda cls: cls["gpusPerNode"])
+    if smallest["gpusPerNode"] == chosen["gpusPerNode"]:
+        return f"{picked} is the smallest {gpu_type} class on {target['name']}."
+    reason = (smallest["reason"] or "Arena gives no reason").rstrip(".")
+    note = f"{smallest['shape']} doesn't fit: {reason}."
+    # Only the sizer's KV cache refusal depends on the context.
+    if "KV cache" in reason:
+        note += " A lower --max-context-length may let it fit."
+    return note

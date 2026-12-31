@@ -16,7 +16,7 @@ from agilerl.formatting import (
     status,
     window,
 )
-from agilerl.output import Columns, Lines, one_line, without_empty
+from agilerl.output import Columns, Lines, short, without_empty
 
 PASS_IF = {"not-degraded": "not degraded"}
 
@@ -148,20 +148,7 @@ CHECK_COLUMNS: Columns = {
     "Not answered": lambda check: count(check.get("notAnswered", 0)),
 }
 
-CELL_CHARACTERS = 80
 OMITTED = {"not_stored": "not stored", "too_large": "too large"}
-
-
-def short(text: str) -> str:
-    """*text* on one line, cut to fit a table cell.
-
-    :param text: The text.
-    :return: At most 80 characters, ending in ``…`` when cut.
-    """
-    text = one_line(text)
-    if len(text) <= CELL_CHARACTERS:
-        return text
-    return text[: CELL_CHARACTERS - 1] + "…"
 
 
 def answer_score(answer: dict) -> str:

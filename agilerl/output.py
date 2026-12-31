@@ -85,6 +85,16 @@ def one_line(text: str) -> str:
     return re.sub(r"[\t\r\n]+", " ", text)
 
 
+def short(text: str) -> str:
+    """*text* on one line, cut to fit a table cell.
+
+    :param text: The text.
+    :return: At most 80 characters, ending in ``…`` when cut.
+    """
+    text = one_line(text)
+    return text if len(text) <= 80 else f"{text[:79]}…"
+
+
 def column_widths(columns: list[list[str]], available: int) -> list[int]:
     """How wide each column prints: whole words, and as much of each line as fits.
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 
 import pytest
@@ -235,3 +236,70 @@ def test_a_conversation_cell_is_its_first_user_message_and_turn_count() -> None:
     )
     assert display_cell("Held out") == "Held out"
     assert display_cell([]) == []
+
+
+REPLY = "Step one. " * 40
+QUESTION = "How much? " * 40
+LONG_ROW = {
+    **ROW,
+    "conversation": [{"role": "user", "content": QUESTION}],
+    "response": REPLY,
+}
+
+
+def found(row: dict) -> dict:
+    """A rows page holding ``row`` alone."""
+    return {
+        "columns": COLUMNS,
+        "rows": [
+            {
+                "file": "segments.parquet",
+                "rowInFile": 0,
+                "row": row,
+                "rowKey": "key-1",
+                "side": "train",
+                "pinned": False,
+                "state": None,
+            }
+        ],
+        "total": 1,
+        "scanned": 1,
+        "nextCursor": None,
+    }
+
+
+def cells(output: str) -> dict[str, str]:
+    """The one row's cells, by heading."""
+    headings, row = [line.split("\t") for line in output.splitlines()]
+    return dict(zip(headings, row, strict=True))
+
+
+@pytest.mark.parametrize("command", ["preview", "rows"])
+def test_a_long_cell_is_cut_to_80_characters_and_marked(
+    arena: FakeArena, command: str
+) -> None:
+    preview = {"columns": COLUMNS, "file": "live", "rows": [LONG_ROW], "split": []}
+
+    result = run(arena, command, preview if command == "preview" else found(LONG_ROW))
+
+    shown = cells(result.stdout)
+    assert shown["Response"] == f"{REPLY[:79]}…"
+    assert shown["Conversation"] == f"{QUESTION[:79]}… (1 turn)"
+
+
+def test_show_row_prints_the_whole_response(arena: FakeArena) -> None:
+    result = run(arena, "rows", found(LONG_ROW), args=("show-row", "calls", "key-1"))
+
+    assert cells(result.stdout)["Response"] == REPLY
+
+
+def test_show_row_prints_the_whole_first_message(arena: FakeArena) -> None:
+    result = run(arena, "rows", found(LONG_ROW), args=("show-row", "calls", "key-1"))
+
+    assert cells(result.stdout)["Conversation"] == f"{QUESTION} (1 turn)"
+
+
+def test_rows_as_json_keep_the_whole_response(arena: FakeArena) -> None:
+    result = run(arena, "rows", found(LONG_ROW), "--json")
+
+    assert json.loads(result.stdout)["rows"][0]["row"]["response"] == REPLY

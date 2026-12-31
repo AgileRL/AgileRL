@@ -10,7 +10,7 @@ from collections.abc import Iterable
 
 from agilerl.cli_run_views import with_reason
 from agilerl.formatting import count, moment, per_mtok, status, whole, yes
-from agilerl.output import Columns, Lines, cell
+from agilerl.output import Columns, Lines, cell, short
 
 
 def dataset_status(dataset: dict) -> str:
@@ -488,3 +488,29 @@ def stored_row_columns(roles: dict[str, str | None]) -> Columns:
     if answer is not None:
         columns["Answer"] = lambda found: cell(found["row"].get(answer))[:80]
     return columns
+
+
+def display_cell(value: object, clip: bool = True) -> object:
+    """A display row's cell as a table shows it: a conversation as its first user message and its turn count.
+
+    :param value: The cell, as the API gives it.
+    :param clip: Cut long text, a conversation's first message included.
+    :return: What the table shows.
+    """
+    if clip and isinstance(value, str):
+        return short(value)
+    if not (
+        isinstance(value, list) and value and all(isinstance(m, dict) for m in value)
+    ):
+        return value
+    first = next((m for m in value if m.get("role") == "user"), value[0])
+    content = first.get("content")
+    if isinstance(content, list):
+        content = " ".join(
+            part["text"]
+            for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    text = content if isinstance(content, str) else ""
+    turns = "1 turn" if len(value) == 1 else f"{len(value)} turns"
+    return f"{short(text) if clip else text} ({turns})"

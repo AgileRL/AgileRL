@@ -21,8 +21,13 @@ from click.core import ParameterSource
 
 from agilerl import console, error_console
 from agilerl.auth import KEYCLOAK_URL_ENV, browser_sign_in, login_server
-from agilerl.choices import HOSTED, find_row, given, usage_period
-from agilerl.cli_agent import agent_group, base_model_option, served_model
+from agilerl.choices import HOSTED, find_row, usage_period
+from agilerl.cli_agent import (
+    agent_group,
+    base_model_option,
+    served_model,
+    serving_fit_body,
+)
 from agilerl.cli_cluster import clusters_group
 from agilerl.cli_common import (
     DATE_FORMATS,
@@ -446,11 +451,8 @@ def compute_serving_fit(
     # A catalog model belongs to no agent.
     agent = None if model_version is None else chosen_agent(agent_flag)
     with arena(settings) as client:
-        body = {
-            **given(agentId=agent),
-            **served_model(client, agent, model_version, base_model),
-            **given(compute=compute, maxModelLen=max_context_length),
-        }
+        model = served_model(client, agent, model_version, base_model)
+        body = serving_fit_body(model, agent, compute, max_context_length)
         rows = serving_fit_rows(
             client.request("POST", "compute/serving-fit", json=body)
         )

@@ -11,6 +11,7 @@ import socket
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 import httpx
@@ -92,6 +93,7 @@ from agilerl.cli_serving_views import (
     DEPLOYMENT_COLUMNS,
     compared_rows,
     deployment_lines,
+    gpu_count_note,
     idle_time,
     listed_columns,
     model_version_lines,
@@ -134,6 +136,9 @@ from agilerl.output import (
     print_text,
 )
 from agilerl.web_links import print_open
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 AGENT_KEY_PREFIX = "arena_agt_"
 
@@ -797,6 +802,27 @@ def deploy_body(
     }
 
 
+def serving_fit_body(
+    model: dict, agent: str | None, compute: str | None, max_context_length: int | None
+) -> dict:
+    """``POST compute/serving-fit``'s body.
+
+    :param model: From :func:`served_model`.
+    :param agent: The agent's id; sent only with a model version.
+    :param compute: The compute target's name, or ``None`` for all.
+    :param max_context_length: ``--max-context-length``.
+    :return: The body.
+    """
+    return {
+        **model,
+        **given(
+            agentId=agent if "modelVersionId" in model else None,
+            compute=compute,
+            maxModelLen=max_context_length,
+        ),
+    }
+
+
 def served_model(
     client: ArenaClient, agent: str, model_version: str | None, base_model: str | None
 ) -> dict:
@@ -907,8 +933,9 @@ def deploy(
     with arena(settings) as client:
         # Only a cluster's name needs the compute list, to find its id.
         listed = [] if compute in (None, HOSTED) else client.request("GET", "compute")
+        served = served_model(client, agent, model_version, base_model)
         body = deploy_body(
-            served_model(client, agent, model_version, base_model),
+            served,
             deploy_target(compute, listed),
             resource_class,
             max_context_length,
@@ -921,13 +948,33 @@ def deploy(
         if scale_to_zero is not None:
             body["scaleToZero"] = {"idleMinutes": scale_to_zero}
         path = agent_path(agent, "deployments")
+
+        def explain_gpus(quote: dict) -> None:
+            if gpu_type is None or quote["resourceClassName"] is None:
+                return
+            # The note is extra: a failed read must not stop the quote or the question.
+            with suppress(ArenaError):
+                where = compute
+                if where is None:
+                    view = client.request("GET", agent_path(agent))
+                    # A deploy stays on the compute it swaps: current, not user-stopped.
+                    swaps = view.get("currentDeploymentId") is not None
+                    swaps = swaps and view.get("suspendedBy") != "user"
+                    where = view["deployment"]["compute"] if swaps else HOSTED
+                sized = serving_fit_body(served, agent, where, max_context_length)
+                [target] = client.request("POST", "compute/serving-fit", json=sized)
+                note = gpu_count_note(target, gpu_type, quote["resourceClassName"])
+                if note is not None:
+                    print_text(note, err=True)
+
         if quote_only:
             quote = client.request("POST", f"{path}/quote", json=body)
             emit_done(f"Estimated deployment cost: {billed(quote)}.", **quote)
+            explain_gpus(quote)
             return
         if not yes:
             deploy = f"Deploy {model_version or base_model} on {agent_shown()}"
-            body = confirm_deploy(client, path, body, deploy)
+            body = confirm_deploy(client, path, body, deploy, explain_gpus)
         reply = post_confirming_price(client, path, body, yes)
     emit_deployment(client, agent, reply)
 
@@ -944,13 +991,20 @@ def billed(quote: dict) -> str:
     return f"{money(price)}/hour on {quote['resourceClassName']}"
 
 
-def confirm_deploy(client: ArenaClient, path: str, body: dict, deploy: str) -> dict:
+def confirm_deploy(
+    client: ArenaClient,
+    path: str,
+    body: dict,
+    deploy: str,
+    explain: Callable[[dict], None],
+) -> dict:
     """Ask to go ahead with a deploy, naming its hourly price when Arena can quote it.
 
     :param client: The client.
     :param path: The agent's ``deployments`` route.
     :param body: The deploy's body.
     :param deploy: What it does, for the question.
+    :param explain: Prints what the quoted class needs saying, before the question.
     :return: The body, confirming the price the user agreed to.
     """
     try:
@@ -959,6 +1013,7 @@ def confirm_deploy(client: ArenaClient, path: str, body: dict, deploy: str) -> d
         # An Arena server without the route names the price when the deploy is sent.
         confirm(f"{deploy}?", yes=False)
         return body
+    explain(quote)
     confirm(f"{deploy}? Estimated cost: {billed(quote)}.", yes=False)
     price = quote["pricePerHourUsd"]
     return body if price is None else confirmed(body, price)

@@ -50,6 +50,7 @@ from agilerl.cli_data_views import (
     column_roles,
     dataset_columns,
     dataset_lines,
+    display_cell,
     file_heading,
     shared_with,
     stored_row_columns,
@@ -852,7 +853,11 @@ def datasets_update(
 def datasets_preview(
     settings: Settings, agent: str, dataset: str, limit: int | None
 ) -> None:
-    """Show the first rows of a ready DATASET."""
+    """Show the first rows of a ready DATASET.
+
+    Long cells of a traces dataset are cut to 80 characters; --json has them
+    in full.
+    """
     with arena(settings) as client:
         path = dataset_path(client, agent, dataset)
         preview = client.request("GET", f"{path}/preview", params={"limit": limit})
@@ -1140,44 +1145,25 @@ def version_rows(
         query["cursor"] = next_cursor
 
 
-def display_cell(value: object) -> object:
-    """A display row's cell as a table shows it: a conversation as its first user message and its turn count.
-
-    :param value: The cell, as the API gives it.
-    :return: What the table shows.
-    """
-    if not (
-        isinstance(value, list) and value and all(isinstance(m, dict) for m in value)
-    ):
-        return value
-    first = next((m for m in value if m.get("role") == "user"), value[0])
-    content = first.get("content")
-    if isinstance(content, list):
-        content = " ".join(
-            part["text"]
-            for part in content
-            if isinstance(part, dict) and isinstance(part.get("text"), str)
-        )
-    text = content if isinstance(content, str) else ""
-    turns = "1 turn" if len(value) == 1 else f"{len(value)} turns"
-    return f"{text[:80]} ({turns})"
-
-
 def emit_display(
-    columns: list[dict], rows: list[dict], extra: dict[str, list] | None = None
+    columns: list[dict],
+    rows: list[dict],
+    extra: dict[str, list] | None = None,
+    clip: bool = True,
 ) -> None:
     """Print rows in the display columns Arena gives a traces dataset, under its headings and in its order.
 
     :param columns: The reply's ``columns``: each ``key`` and ``heading``.
     :param rows: The rows, keyed by the columns' keys.
     :param extra: Columns after them, by heading, a value per row.
+    :param clip: Cut long cells.
     """
     extra = extra or {}
     headings = [column["heading"] for column in columns]
     table = [
         {
             **{
-                column["heading"]: display_cell(row.get(column["key"]))
+                column["heading"]: display_cell(row.get(column["key"]), clip)
                 for column in columns
             },
             **{heading: values[index] for heading, values in extra.items()},
@@ -1232,6 +1218,7 @@ def datasets_rows(
 
     Traces datasets display the same columns as the web app: Received,
     Conversation, Response, Model, Session, Split, and Score (when scored).
+    Long cells are cut to 80 characters; show-row or --json has them in full.
 
     Rows in live traces not yet saved to a file include a state: open while
     the conversation is active, or closed once it has ended. Open rows are
@@ -1294,7 +1281,8 @@ def datasets_show_row(settings: Settings, agent: str, name: str, key: str) -> No
     raw = json_output_enabled()
     if page.get("columns") and not raw:
         pinned = {"Pinned": [yes(row["pinned"]) for row in page["rows"]]}
-        emit_display(page["columns"], [row["row"] for row in page["rows"]], pinned)
+        shown = [row["row"] for row in page["rows"]]
+        emit_display(page["columns"], shown, pinned, clip=False)
         return
     emit_result(
         [
