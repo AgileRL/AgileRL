@@ -21,6 +21,7 @@ from typing import Any, NoReturn
 
 import click
 
+from agilerl.byoc.provisioning.environment import access_key_environ
 from agilerl.byoc.provisioning.module_catalog import (
     RESOURCE_ADDRESSES,
     ModuleCatalog,
@@ -391,6 +392,7 @@ class TerraformRunner:
     ) -> None:
         self.terraform = terraform
         self.run = run
+        # The state bucket's access key, where the backend reads one from the environment.
         self.extra_env = dict(extra_env or {})
         self.module_version = module_version
         self.catalog = catalog
@@ -770,7 +772,7 @@ class TerraformRunner:
         capture_output: bool,
         stdin: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        env = {**os.environ, **self.extra_env}
+        env = access_key_environ(self.extra_env) if self.extra_env else {**os.environ}
         if absolute_path(work_dir) in self._azure_dirs:
             env = {k: v for k, v in env.items() if not k.startswith("ARM_")}
         return self.run(

@@ -47,6 +47,7 @@ IAM_PREFIXES = {
 # Commands whose IAM actions are not their own name. ``configure`` only edits
 # the local AWS config.
 IAM_ACTIONS_OF = {
+    ("configure", "--profile"): (),
     ("configure", "get"): (),
     ("configure", "set"): (),
     ("ec2", "wait"): ("ec2:DescribeNatGateways",),

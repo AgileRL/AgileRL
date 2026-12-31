@@ -10,6 +10,7 @@ import json
 import re
 import subprocess
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -668,9 +669,12 @@ def test_regions_are_read_at_the_same_time_and_answered_in_order() -> None:
     assert found == ["sa-east-1", "us-east-1", "eu-west-2"]
 
 
-def test_a_refused_quota_read_names_the_region() -> None:
+def test_a_refused_quota_read_names_the_region_and_is_not_tried_again() -> None:
+    read = []
+
     def refused(argv: list[str], **_: object) -> subprocess.CompletedProcess:
         region = argv[argv.index("--region") + 1]
+        read.append(region)
         if region == "eu-west-2":
             return subprocess.CompletedProcess(
                 argv,
@@ -689,6 +693,61 @@ def test_a_refused_quota_read_names_the_region() -> None:
         ),
     ):
         regions_with_gpu_quota(["us-east-1", "eu-west-2"], refused)
+
+    assert sorted(read) == ["eu-west-2", "us-east-1"]
+
+
+class FlakyQuotas(FakeQuotas):
+    """Service Quotas that times out on the first *timeouts* tries of *command* in ap-south-1."""
+
+    def __init__(self, command: str, timeouts: int) -> None:
+        super().__init__(
+            applied={("us-east-1", code): 8.0 for code in GPU_QUOTA_CODES},
+            defaults={("ap-south-1", code): 8.0 for code in GPU_QUOTA_CODES},
+        )
+        self.command = command
+        self.timeouts = timeouts
+
+    def __call__(
+        self, argv: list[str], **options: object
+    ) -> subprocess.CompletedProcess:
+        answer = super().__call__(argv, **options)
+        slow = (self.command, "ap-south-1")
+        if self.calls[-1] != slow or self.calls.count(slow) > self.timeouts:
+            return answer
+        return subprocess.CompletedProcess(
+            argv, 254, "", f"An error occurred (408) when calling {self.command}:"
+        )
+
+
+QUOTA_READS = ("list-service-quotas", "get-aws-default-service-quota")
+
+
+@pytest.mark.parametrize("command", QUOTA_READS)
+def test_a_quota_read_that_times_out_is_tried_again(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    found = regions_with_gpu_quota(["ap-south-1"], FlakyQuotas(command, timeouts=2))
+
+    assert found == ["ap-south-1"]
+
+
+@pytest.mark.parametrize("command", QUOTA_READS)
+def test_a_region_whose_quotas_stay_unreadable_stops_the_create_by_name(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    run = FlakyQuotas(command, timeouts=1000)
+
+    with pytest.raises(
+        click.ClickException,
+        match=r"Could not read EC2 quotas .* in ap-south-1\. .*408",
+    ):
+        regions_with_gpu_quota(["us-east-1", "ap-south-1"], run)
+
+    assert run.calls.count((command, "ap-south-1")) == 3
 
 
 class FakeClusterApi:

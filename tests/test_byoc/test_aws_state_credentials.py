@@ -3,12 +3,16 @@
 
 """The AWS Terraform state user keeps one access key, however many folders run
 ``arena clusters create`` or ``destroy`` for the cluster, and a new key is used
-only once AWS accepts it steadily in the cluster's region.
+only once AWS accepts it steadily in the cluster's region, whatever AWS sign-in the
+shell holds. Nebius state opens with a key in the same variables. The provisioner's
+key, in the ``byoc`` profile, has no old session token beside it either.
 """
 
 from __future__ import annotations
 
+import configparser
 import json
+import os
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -18,13 +22,16 @@ from pathlib import Path
 import click
 import pytest
 
+from agilerl.byoc.provisioning.environment import access_key_environ
 from agilerl.byoc.provisioning.providers.aws import terraform as aws_terraform
+from agilerl.byoc.provisioning.providers.aws.provisioner import bootstrap_provisioner
 from agilerl.byoc.provisioning.providers.aws.terraform import (
     ensure_terraform_state_credentials,
     provision_tfstate_user,
 )
 from agilerl.byoc.provisioning.spec import ClusterSpec
 
+from .nebius_world import World
 from .test_provisioned_cluster_spec import AWS_SPEC
 
 SPEC = ClusterSpec.from_dict(AWS_SPEC)
@@ -33,6 +40,13 @@ REFUSED = (
     "An error occurred (InvalidClientTokenId) when calling the GetCallerIdentity "
     "operation: The security token included in the request is invalid."
 )
+# What the AWS CLI reads a temporary sign-in's session from: its token, by the name of
+# today and an older one, and when it ends. This one has ended.
+CALLER_SESSION = {
+    "AWS_SESSION_TOKEN": "caller-token",
+    "AWS_SECURITY_TOKEN": "caller-token",
+    "AWS_CREDENTIAL_EXPIRATION": "2020-01-01T00:00:00Z",
+}
 
 
 @dataclass(frozen=True)
@@ -67,9 +81,13 @@ class FakeIam:
         user = options.get("--user-name", "")
         command = args[:2]
         if command == ["sts", "get-caller-identity"]:
-            key = (env or {}).get("AWS_ACCESS_KEY_ID")
+            signed = os.environ if env is None else env
+            key = signed.get("AWS_ACCESS_KEY_ID")
             self.checks.append(KeyCheck(key, options.get("--region"), self.now))
-            if len(self.checks) in self.refused:
+            # A user's own key has no session, so AWS refuses it with one.
+            if len(self.checks) in self.refused or any(
+                signed.get(name) for name in CALLER_SESSION
+            ):
                 return self._fail(REFUSED)
             return self._ok({"Arn": f"arn:aws:iam::123456789012:user/{USER}"})
         if command == ["iam", "get-user"]:
@@ -88,6 +106,7 @@ class FakeIam:
                         # Listed newest first, so order comes from CreateDate.
                         {
                             "AccessKeyId": key,
+                            "Status": "Active",
                             "CreateDate": f"2026-12-08T00:00:{key[4:]:0>2}Z",
                         }
                         for key in reversed(self.keys[user])
@@ -106,7 +125,12 @@ class FakeIam:
             key_id = f"AKIA{self.minted}"
             self.keys[user].append(key_id)
             return self._ok(
-                {"AccessKey": {"AccessKeyId": key_id, "SecretAccessKey": "secret"}}
+                {
+                    "AccessKey": {
+                        "AccessKeyId": key_id,
+                        "SecretAccessKey": f"hidden-{key_id}",
+                    }
+                }
             )
         msg = f"unexpected aws call: {args}"
         raise AssertionError(msg)
@@ -124,6 +148,8 @@ class FakeIam:
 def aws_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(aws_terraform, "resolve_aws_executable", lambda: "aws")
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    for name in CALLER_SESSION:
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -244,6 +270,21 @@ def test_a_new_key_aws_does_not_accept_in_45_checks_stops_with_awss_words(
     assert len(iam.checks) == 45
 
 
+@pytest.mark.parametrize("variable", CALLER_SESSION)
+def test_a_new_key_is_accepted_while_the_shell_holds_temporary_credentials(
+    iam: FakeIam, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ASIACALLER")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "caller-secret")
+    monkeypatch.setenv(variable, CALLER_SESSION[variable])
+
+    credentials = ensure_terraform_state_credentials(
+        SPEC, tmp_path / "terraform", run=iam
+    )
+
+    assert iam.keys[USER] == [credentials.access_key_id]
+
+
 def test_a_saved_key_is_used_without_a_check(iam: FakeIam, tmp_path: Path) -> None:
     ensure_terraform_state_credentials(SPEC, tmp_path / "terraform", run=iam)
     iam.checks.clear()
@@ -251,3 +292,193 @@ def test_a_saved_key_is_used_without_a_check(iam: FakeIam, tmp_path: Path) -> No
     ensure_terraform_state_credentials(SPEC, tmp_path / "terraform", run=iam)
 
     assert iam.checks == []
+
+
+def test_a_nebius_cluster_is_created_while_the_shell_holds_an_aws_session_token(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_SESSION_TOKEN", CALLER_SESSION["AWS_SESSION_TOKEN"])
+
+    result = world.create()
+
+    assert result.exit_code == 0, result.output
+
+
+ACCOUNT = "123456789012"
+PROVISIONER = "byoc-provisioner"
+OTHER_PROFILE = {
+    "aws_access_key_id": "ASIAOTHER",
+    "aws_secret_access_key": "other-secret",
+    "aws_session_token": "other-token",
+}
+
+
+class FakeAccount(FakeIam):
+    """IAM, with the caller's profiles in a credentials file of its own."""
+
+    def __init__(self, path: Path, byoc: dict[str, str]) -> None:
+        super().__init__()
+        self.path = path
+        self.commands: list[str] = []
+        file = self.profiles()
+        file.read_dict({"other": OTHER_PROFILE, "byoc": byoc})
+        self.save(file)
+
+    def profiles(self) -> configparser.RawConfigParser:
+        file = configparser.RawConfigParser()
+        file.read(self.path)
+        return file
+
+    def save(self, file: configparser.RawConfigParser) -> None:
+        with self.path.open("w") as stream:
+            file.write(stream)
+
+    def __call__(
+        self, argv: list[str], **options: object
+    ) -> subprocess.CompletedProcess:
+        args = argv[1:]
+        self.commands.append(" ".join(argv))
+        file = self.profiles()
+        if args[:2] == ["configure", "--profile"]:
+            answers = str(options["input"]).splitlines()
+            names = ("aws_access_key_id", "aws_secret_access_key", "region", "output")
+            profile = args[2]
+            for name, answer in zip(names, answers, strict=True):
+                if answer:
+                    file.set(profile, name, answer)
+            self.save(file)
+            return self._ok({})
+        if args[0] == "configure":
+            _, verb, name, *value, _, profile = args
+            if verb == "get":
+                saved = file.get(profile, name, fallback="")
+                return subprocess.CompletedProcess(argv, not saved, f"{saved}\n", "")
+            file.set(profile, name, value[0])
+            self.save(file)
+            return self._ok({})
+        if args[:2] == ["sts", "get-caller-identity"] and "--profile" in args:
+            profile = file[args[-1]]
+            signs = profile["aws_access_key_id"] in self.keys[PROVISIONER]
+            tokens = ("aws_session_token", "aws_security_token")
+            if signs and not any(profile.get(token) for token in tokens):
+                return self._ok({})
+            return self._fail(REFUSED)
+        if args[:2] == ["sts", "get-caller-identity"]:
+            arn = f"arn:aws:iam::{ACCOUNT}:user/admin"
+            return self._ok({"Account": ACCOUNT, "Arn": arn})
+        answer = super().__call__(argv, **options)
+        if args[1] in ("get-user", "create-user") and answer.returncode == 0:
+            return self._ok(
+                {"User": {"Arn": f"arn:aws:iam::{ACCOUNT}:user/{PROVISIONER}"}}
+            )
+        return answer
+
+
+@pytest.fixture
+def admin(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_PROFILE", "admin")
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["new key", "key kept"])
+@pytest.mark.usefixtures("admin")
+def test_the_provisioner_profile_signs_in_after_holding_temporary_credentials(
+    tmp_path: Path, kept: bool
+) -> None:
+    aws = FakeAccount(
+        tmp_path / "credentials",
+        {
+            "aws_access_key_id": "AKIAKEPT" if kept else "ASIAOLD",
+            "aws_secret_access_key": "old-secret",
+            "aws_session_token": "old-token",
+        },
+    )
+    aws.keys[PROVISIONER] = ["AKIAKEPT"] if kept else []
+
+    bootstrap_provisioner(ACCOUNT, "eu-west-2", run=aws)
+
+    signed_in = aws(["aws", "sts", "get-caller-identity", "--profile", "byoc"])
+    assert signed_in.returncode == 0
+    assert dict(aws.profiles()["other"]) == OTHER_PROFILE
+
+
+@pytest.mark.usefixtures("admin")
+def test_a_token_aws_configure_cannot_remove_stops_bootstrap_before_a_key_is_made(
+    tmp_path: Path,
+) -> None:
+    aws = FakeAccount(
+        tmp_path / "credentials",
+        {"aws_access_key_id": "ASIAOLD", "aws_security_token": "old-token"},
+    )
+
+    with pytest.raises(
+        click.ClickException, match=r"aws_security_token line under \[byoc\]"
+    ):
+        bootstrap_provisioner(ACCOUNT, "eu-west-2", run=aws)
+
+    assert aws.minted == 0
+
+
+@pytest.mark.usefixtures("admin")
+def test_bootstrap_stops_when_aws_refuses_the_profile_it_keeps(tmp_path: Path) -> None:
+    """A profile in the AWS config file keeps a session token that ``aws configure set``
+    empties only in the credentials file.
+    """
+    aws = FakeAccount(tmp_path / "credentials", {"aws_access_key_id": "AKIAKEPT"})
+    aws.keys[PROVISIONER] = ["AKIAKEPT"]
+
+    def refusing(argv: list[str], **options: object) -> subprocess.CompletedProcess:
+        if argv[1] == "sts" and "--profile" in argv:
+            return subprocess.CompletedProcess(argv, 254, "", REFUSED)
+        return aws(argv, **options)
+
+    with pytest.raises(click.ClickException) as stopped:
+        bootstrap_provisioner(ACCOUNT, "eu-west-2", run=refusing)
+
+    assert "InvalidClientTokenId" in stopped.value.message
+    assert "under [profile byoc] in ~/.aws/config" in stopped.value.message
+
+
+@pytest.mark.usefixtures("admin")
+def test_the_provisioners_new_secret_is_in_its_profile_and_no_command_line(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    aws = FakeAccount(tmp_path / "credentials", {"output": "yaml"})
+
+    bootstrap_provisioner(ACCOUNT, "eu-west-2", run=aws)
+
+    saved = dict(aws.profiles()["byoc"])
+    secret = saved.pop("aws_secret_access_key")
+    assert saved == {
+        "aws_access_key_id": aws.keys[PROVISIONER][0],
+        "region": "eu-west-2",
+        "output": "yaml",
+    }
+    # Other users of the machine can read a running command's arguments.
+    assert not [command for command in aws.commands if secret in command]
+    assert secret not in "".join(capfd.readouterr())
+
+
+def test_a_command_given_a_key_keeps_the_callers_settings_but_no_other_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = {"AWS_CONFIG_FILE": "/caller/config", "AWS_REGION": "eu-west-2"}
+    identity = {
+        **CALLER_SESSION,
+        "AWS_ACCESS_KEY_ID": "ASIACALLER",
+        "AWS_SECRET_ACCESS_KEY": "caller-secret",
+        "AWS_PROFILE": "caller",
+        "AWS_DEFAULT_PROFILE": "caller",
+    }
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        monkeypatch.delenv(name)
+    for name, value in {**settings, **identity}.items():
+        monkeypatch.setenv(name, value)
+    key = {"AWS_ACCESS_KEY_ID": "AKIAOURS", "AWS_SECRET_ACCESS_KEY": "our-secret"}
+
+    environ = access_key_environ(key)
+
+    aws = {name: value for name, value in environ.items() if name.startswith("AWS_")}
+    assert aws == {**settings, **key}
+    assert environ["PATH"] == os.environ["PATH"]

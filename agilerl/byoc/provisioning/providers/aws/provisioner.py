@@ -16,6 +16,7 @@ import click
 from agilerl.byoc.provisioning.providers.aws.spec import AWS_ACCOUNT_ID_PATTERN
 from agilerl.byoc.provisioning.providers.aws.terraform import (
     AwsRun,
+    create_access_key,
     run_aws,
     run_aws_json,
     run_aws_ok,
@@ -24,6 +25,7 @@ from agilerl.byoc.provisioning.providers.aws.terraform import (
 PROVISIONER_USER = "byoc-provisioner"
 PROVISIONER_POLICY = "byoc-provision"
 PROVISIONER_PROFILE = "byoc"
+PROFILE_NOT_WRITTEN = f"Could not write AWS profile {PROVISIONER_PROFILE!r}."
 PROVISIONER_IAM_ACTIONS = (
     "iam:AddRoleToInstanceProfile",
     "iam:AttachRolePolicy",
@@ -122,6 +124,68 @@ CALLER_STATE_BUCKET_ACTIONS = (
     "s3:ListBucket",
 )
 
+CLUSTER_RESOURCE_ACTIONS = (
+    "autoscaling:*",
+    "ec2:*",
+    "eks:*",
+    "elasticfilesystem:*",
+    "elasticloadbalancing:*",
+)
+# IAM a cluster's own identity reads anywhere in the account, and changes only on
+# names that start with the cluster's.
+CLUSTER_IAM_READ_ACTIONS = (
+    "iam:GetInstanceProfile",
+    "iam:GetPolicy",
+    "iam:GetPolicyVersion",
+    "iam:GetRole",
+    "iam:GetRolePolicy",
+    "iam:GetServiceLinkedRoleDeletionStatus",
+    "iam:GetUser",
+    "iam:GetUserPolicy",
+    "iam:ListAccessKeys",
+    "iam:ListAttachedRolePolicies",
+    "iam:ListGroupsForUser",
+    "iam:ListInstanceProfilesForRole",
+    "iam:ListPolicies",
+    "iam:ListPolicyVersions",
+    "iam:ListRolePolicies",
+    "iam:ListRoleTags",
+    "iam:ListRoles",
+    "iam:ListUserPolicies",
+    "iam:ListUserTags",
+)
+CLUSTER_IAM_WRITE_ACTIONS = (
+    "iam:AddRoleToInstanceProfile",
+    "iam:AttachRolePolicy",
+    "iam:CreateAccessKey",
+    "iam:CreateInstanceProfile",
+    "iam:CreatePolicy",
+    "iam:CreatePolicyVersion",
+    "iam:CreateRole",
+    "iam:CreateUser",
+    "iam:DeleteAccessKey",
+    "iam:DeleteInstanceProfile",
+    "iam:DeletePolicy",
+    "iam:DeletePolicyVersion",
+    "iam:DeleteRole",
+    "iam:DeleteRolePolicy",
+    "iam:DeleteUser",
+    "iam:DeleteUserPolicy",
+    "iam:DetachRolePolicy",
+    "iam:PassRole",
+    "iam:PutRolePolicy",
+    "iam:PutUserPolicy",
+    "iam:RemoveRoleFromInstanceProfile",
+    "iam:TagInstanceProfile",
+    "iam:TagPolicy",
+    "iam:TagRole",
+    "iam:TagUser",
+    "iam:UntagRole",
+    "iam:UntagUser",
+    "iam:UpdateAssumeRolePolicy",
+    "iam:UpdateRole",
+)
+
 
 def provisioner_policy(user_arn: str) -> dict[str, object]:
     """Return the inline policy for the provisioner user.
@@ -138,14 +202,7 @@ def provisioner_policy(user_arn: str) -> dict[str, object]:
             {
                 "Sid": "ClusterResources",
                 "Effect": "Allow",
-                "Action": [
-                    "autoscaling:*",
-                    "ec2:*",
-                    "eks:*",
-                    "elasticfilesystem:*",
-                    "elasticloadbalancing:*",
-                    "s3:*",
-                ],
+                "Action": [*CLUSTER_RESOURCE_ACTIONS, "s3:*"],
                 "Resource": "*",
             },
             {
@@ -179,6 +236,70 @@ def provisioner_policy(user_arn: str) -> dict[str, object]:
                     "iam:PutUserPolicy",
                 ],
                 "Resource": user_arn,
+            },
+        ],
+    }
+
+
+def cluster_policy(account_id: str, cluster_name: str) -> dict[str, object]:
+    """Return the policy of a customer identity that creates and destroys one cluster.
+
+    It reads all IAM, but changes only roles, users, policies and instance
+    profiles named after the cluster, as Terraform and the CLI name them.
+
+    :param account_id: The AWS account the cluster is in.
+    :param cluster_name: The cluster's name in that account.
+    :return: IAM policy document.
+    """
+    iam = f"arn:aws:iam::{account_id}"
+    bucket = f"arn:aws:s3:::{cluster_name}-*"
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "CallerIdentity",
+                "Effect": "Allow",
+                "Action": "sts:GetCallerIdentity",
+                "Resource": "*",
+            },
+            {
+                "Sid": "GpuQuota",
+                "Effect": "Allow",
+                "Action": list(GPU_QUOTA_ACTIONS),
+                "Resource": "*",
+            },
+            {
+                "Sid": "ClusterResources",
+                "Effect": "Allow",
+                "Action": list(CLUSTER_RESOURCE_ACTIONS),
+                "Resource": "*",
+            },
+            {
+                "Sid": "ClusterBuckets",
+                "Effect": "Allow",
+                "Action": "s3:*",
+                "Resource": [bucket, f"{bucket}/*"],
+            },
+            {
+                "Sid": "ClusterIamRead",
+                "Effect": "Allow",
+                "Action": list(CLUSTER_IAM_READ_ACTIONS),
+                "Resource": "*",
+            },
+            {
+                "Sid": "ClusterIamWrite",
+                "Effect": "Allow",
+                "Action": list(CLUSTER_IAM_WRITE_ACTIONS),
+                "Resource": [
+                    f"{iam}:{kind}/{cluster_name}-*"
+                    for kind in ("role", "user", "policy", "instance-profile")
+                ],
+            },
+            {
+                "Sid": "ServiceLinkedRoles",
+                "Effect": "Allow",
+                "Action": "iam:CreateServiceLinkedRole",
+                "Resource": f"{iam}:role/aws-service-role/*",
             },
         ],
     }
@@ -336,11 +457,17 @@ def _ensure_user(run: AwsRun) -> str:
 
 def _ensure_profile_key(region: str, run: AwsRun) -> None:
     """Keep the profile key when it belongs to the user, otherwise create one."""
-    saved = run_aws(
-        ["configure", "get", "aws_access_key_id", "--profile", PROVISIONER_PROFILE],
-        run=run,
-    )
-    saved_key_id = saved.stdout.strip() if saved.returncode == 0 else ""
+    # AWS still signs with the token under this older name, which other sign-in
+    # tools write and ``aws configure set`` can't change.
+    if _profile_value("aws_security_token", run):
+        msg = (
+            f"AWS profile {PROVISIONER_PROFILE!r} holds temporary credentials. In "
+            "~/.aws/credentials, or the file AWS_SHARED_CREDENTIALS_FILE names, "
+            f"delete the aws_security_token line under [{PROVISIONER_PROFILE}]. "
+            "Then run this command again."
+        )
+        raise click.ClickException(msg)
+    saved_key_id = _profile_value("aws_access_key_id", run)
     listed = run_aws_json(
         ["iam", "list-access-keys", "--user-name", PROVISIONER_USER], run=run
     )
@@ -353,33 +480,58 @@ def _ensure_profile_key(region: str, run: AwsRun) -> None:
         for item in metadata
         if isinstance(item, dict) and item.get("Status") == "Active"
     }
-    if saved_key_id and saved_key_id in active:
-        return
-    if len(metadata) >= 2:
+    if saved_key_id not in active:
+        _write_new_key(len(metadata), region, run)
+    _clear_session_token(run)
+    _wait_for_profile(run)
+
+
+def _write_new_key(existing: int, region: str, run: AwsRun) -> None:
+    """Make the user an access key and save it in the profile, with *region*.
+
+    :param existing: How many keys the user has; IAM allows two.
+    """
+    if existing >= 2:
         msg = (
             f"IAM user {PROVISIONER_USER!r} already has two access keys, and neither "
             f"matches AWS profile {PROVISIONER_PROFILE!r}. Delete an unused key and "
             "retry."
         )
         raise click.ClickException(msg)
-    created = run_aws_json(
-        ["iam", "create-access-key", "--user-name", PROVISIONER_USER], run=run
+    key = create_access_key(PROVISIONER_USER, run=run)
+    # ``aws configure`` asks for the key, its secret, the region and the output
+    # format. An empty answer keeps the profile's own.
+    answers = (key.access_key_id, key.secret_access_key, region, "")
+    run_aws_ok(
+        ["configure", "--profile", PROVISIONER_PROFILE],
+        run=run,
+        failure=PROFILE_NOT_WRITTEN,
+        stdin="".join(f"{answer}\n" for answer in answers),
     )
-    access_key = created.get("AccessKey")
-    if not isinstance(access_key, dict):
-        msg = f"IAM did not return an access key for user {PROVISIONER_USER!r}."
-        raise click.ClickException(msg)
-    for name, value in (
-        ("aws_access_key_id", access_key.get("AccessKeyId")),
-        ("aws_secret_access_key", access_key.get("SecretAccessKey")),
-        ("region", region),
-    ):
+
+
+def _profile_value(name: str, run: AwsRun) -> str:
+    saved = run_aws(
+        ["configure", "get", name, "--profile", PROVISIONER_PROFILE], run=run
+    )
+    return saved.stdout.strip() if saved.returncode == 0 else ""
+
+
+def _clear_session_token(run: AwsRun) -> None:
+    """Empty the session token temporary credentials left; AWS refuses the user's key with it."""
+    if _profile_value("aws_session_token", run):
         run_aws_ok(
-            ["configure", "set", name, str(value), "--profile", PROVISIONER_PROFILE],
+            [
+                "configure",
+                "set",
+                "aws_session_token",
+                "",
+                "--profile",
+                PROVISIONER_PROFILE,
+            ],
             run=run,
-            failure=f"Could not write AWS profile {PROVISIONER_PROFILE!r}.",
+            failure=PROFILE_NOT_WRITTEN,
         )
-    _wait_for_profile(run)
 
 
 def _wait_for_profile(run: AwsRun) -> None:
@@ -392,5 +544,9 @@ def _wait_for_profile(run: AwsRun) -> None:
             return
         time.sleep(2)
     detail = (result.stderr or result.stdout or "").strip()
-    msg = f"New provisioner access key was not accepted by AWS. {detail}".strip()
+    msg = (
+        f"AWS did not accept profile {PROVISIONER_PROFILE!r}. {detail} Delete any "
+        f"session token line under [profile {PROVISIONER_PROFILE}] in ~/.aws/config, "
+        "then run this command again."
+    )
     raise click.ClickException(msg)

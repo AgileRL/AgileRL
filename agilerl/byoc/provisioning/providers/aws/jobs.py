@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
+from typing import Any
 
 import click
 
@@ -36,6 +38,8 @@ JOB_NETWORK_KEYS = frozenset(
 JOB_NETWORK_OPTIONAL_KEYS = frozenset({"egress", "regions"})
 # The on-demand vCPU quotas GPU job VMs count against: P, and G and VT.
 GPU_QUOTA_CODES = ("L-417A185B", "L-DB2E81BA")
+QUOTA_READ_TRIES = 3
+QUOTA_RETRY_SECONDS = 2
 UPGRADE_HINT = (
     " Clusters using per-job VMs require module 2.0.0 or later (which grants "
     "permissions for the Arena-assigned name prefix). Rerun the command with "
@@ -102,27 +106,10 @@ def region_has_gpu_quota(region: str, run: AwsRun) -> bool:
     region. A quota with no applied value is not listed; its value is AWS's
     default, which takes one more call.
     """
-    listed = run_aws(
-        [
-            "service-quotas",
-            "list-service-quotas",
-            "--service-code",
-            "ec2",
-            "--region",
-            region,
-            "--output",
-            "json",
-        ],
-        run=run,
-    )
-    if listed.returncode != 0:
-        detail = (listed.stderr or listed.stdout or "").strip()
-        codes = ", ".join(GPU_QUOTA_CODES)
-        msg = f"Could not read EC2 quotas {codes} in {region}. {detail}".strip()
-        raise click.ClickException(msg)
+    listed = _read_quotas(["service-quotas", "list-service-quotas"], region, run)
     applied = {
         quota["QuotaCode"]: float(quota["Value"])
-        for quota in json.loads(listed.stdout)["Quotas"]
+        for quota in listed["Quotas"]
         if quota["QuotaCode"] in GPU_QUOTA_CODES
     }
     return any(
@@ -133,20 +120,29 @@ def region_has_gpu_quota(region: str, run: AwsRun) -> bool:
 
 def default_gpu_quota(region: str, code: str, run: AwsRun) -> float:
     """Return AWS's default value of EC2 quota *code* in *region*."""
-    default = run_aws_json(
-        [
-            "service-quotas",
-            "get-aws-default-service-quota",
-            "--service-code",
-            "ec2",
-            "--quota-code",
-            code,
-            "--region",
-            region,
-        ],
+    default = _read_quotas(
+        ["service-quotas", "get-aws-default-service-quota", "--quota-code", code],
+        region,
         run,
     )
     return float(default["Quota"]["Value"])
+
+
+def _read_quotas(command: list[str], region: str, run: AwsRun) -> dict[str, Any]:
+    """Read EC2 quotas in *region*, trying again unless AWS refuses the caller."""
+    args = [*command, "--service-code", "ec2", "--region", region, "--output", "json"]
+    for attempt in range(QUOTA_READ_TRIES):
+        if attempt:
+            time.sleep(QUOTA_RETRY_SECONDS)
+        result = run_aws(args, run=run)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        detail = (result.stderr or result.stdout or "").strip()
+        if "not authorized" in detail:
+            break
+    codes = ", ".join(GPU_QUOTA_CODES)
+    msg = f"Could not read EC2 quotas {codes} in {region}. {detail}".strip()
+    raise click.ClickException(msg)
 
 
 def _tag(resource: dict[str, object], key: str) -> str | None:

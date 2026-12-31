@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import time
 from collections.abc import Callable
@@ -16,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import click
 
+from agilerl.byoc.provisioning.environment import access_key_environ
 from agilerl.byoc.provisioning.providers.aws.kubeconfig import (
     resolve_aws_executable,
 )
@@ -46,7 +46,7 @@ class TerraformStateCredentials:
     secret_access_key: str
 
     def environ(self) -> dict[str, str]:
-        """Return AWS CLI environment updates for this key."""
+        """Return this key as the AWS CLI reads it from the environment."""
         return {
             "AWS_ACCESS_KEY_ID": self.access_key_id,
             "AWS_SECRET_ACCESS_KEY": self.secret_access_key,
@@ -62,19 +62,25 @@ def run_aws(
     args: list[str],
     run: AwsRun,
     env: dict[str, str] | None = None,
+    stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the AWS CLI and return the result without checking the exit code."""
+    """Run the AWS CLI and return the result without checking the exit code.
+
+    :param env: The whole environment to run in; ``None`` runs as the caller.
+    :param stdin: What the command reads, for a secret: other users of the machine
+        can see a command's arguments.
+    """
     executable = resolve_aws_executable()
     if executable is None:
         msg = "AWS CLI not found. Install it and add aws to PATH."
         raise click.ClickException(msg)
-    subprocess_env = {**os.environ, **env} if env else None
     return run(
         [executable, *args],
         check=False,
         capture_output=True,
         text=True,
-        env=subprocess_env,
+        env=env,
+        input=stdin,
     )
 
 
@@ -322,7 +328,7 @@ def provision_tfstate_user(
             f"{user_name!r}; any working directory using a deleted key will generate "
             "a new one on its next run."
         )
-    credentials = _create_access_key(user_name, run=run)
+    credentials = create_access_key(user_name, run=run)
     _wait_for_access_key(credentials, spec.aws_cloud().region, run=run)
     return credentials
 
@@ -481,7 +487,8 @@ def iam_user_exists(user_name: str, run: AwsRun) -> bool:
     raise click.ClickException(msg)
 
 
-def _create_access_key(user_name: str, run: AwsRun) -> TerraformStateCredentials:
+def create_access_key(user_name: str, run: AwsRun) -> TerraformStateCredentials:
+    """Create an access key for an IAM user."""
     created = run_aws_json(
         ["iam", "create-access-key", "--user-name", user_name], run=run
     )
@@ -508,7 +515,7 @@ def _wait_for_access_key(
         result = run_aws(
             ["sts", "get-caller-identity", "--region", region],
             run=run,
-            env=credentials.environ(),
+            env=access_key_environ(credentials.environ()),
         )
         if result.returncode == 0:
             accepted += 1
@@ -522,9 +529,14 @@ def _wait_for_access_key(
     raise click.ClickException(msg)
 
 
-def run_aws_ok(args: list[str], run: AwsRun, failure: str | None = None) -> None:
+def run_aws_ok(
+    args: list[str],
+    run: AwsRun,
+    failure: str | None = None,
+    stdin: str | None = None,
+) -> None:
     """Run the AWS CLI and raise when it fails."""
-    result = run_aws(args, run=run)
+    result = run_aws(args, run=run, stdin=stdin)
     if result.returncode == 0:
         return
     detail = (result.stderr or result.stdout or "").strip()

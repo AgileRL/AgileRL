@@ -832,7 +832,7 @@ class World:
             "nebius": lambda: self.nebius(args),
             "kubectl": lambda: self.kubectl(args, text, env),
             "helm": lambda: self.helm(args, env),
-            "terraform": lambda: self.terraform(args, cwd),
+            "terraform": lambda: self.terraform(args, env, cwd),
         }
         try:
             if tool not in tools:
@@ -1238,7 +1238,9 @@ class World:
             raise Unsupported(read)
         return 0, json.dumps({"items": items} if items else {}), ""
 
-    def terraform(self, args: list[str], cwd: Path) -> tuple[int, str, str]:
+    def terraform(
+        self, args: list[str], env: dict[str, str], cwd: Path
+    ) -> tuple[int, str, str]:
         """Terraform on the module in *cwd*."""
         targets = [
             arg.removeprefix("-target=") for arg in args if arg.startswith("-target=")
@@ -1247,6 +1249,9 @@ class World:
         state = self.state.terraform
         verb = " ".join(words[:2]) if words[0] == "state" else words[0]
         if verb == "init":
+            # The state bucket's key has no session, so Nebius refuses it with one.
+            if env.get("AWS_SESSION_TOKEN") and (cwd / "backend.tf").is_file():
+                return 1, "", "Error: Unable to access object storage: Access Denied."
             return 0, "", ""
         if verb == "state list":
             if not state:
