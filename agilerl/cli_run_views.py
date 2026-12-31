@@ -262,7 +262,20 @@ def after_run_eval_text(evaluation: dict | None) -> str:
         message = None
     text = with_reason(evaluation["phase"], score or message)
     rows = training_rows(evaluation)
-    return f"{text}, on {rows}" if rows else text
+    text = f"{text}, on {rows}" if rows else text
+    return ". ".join(filter(None, (text, answer_key_note(evaluation))))
+
+
+def answer_key_note(line: dict) -> str | None:
+    """What a score with no answer key says beside it.
+
+    :param line: Arena's ``AfterRunEval`` or ``SuiteRunEvalView``.
+    :return: The words, or ``None`` without such a score.
+    """
+    # Arena leaves ``noAnswerKey`` out when false, and older versions never send it.
+    if line.get("noAnswerKey") and line["result"]:
+        return "No answer key: the judge's opinion, not accuracy"
+    return None
 
 
 def training_rows(evaluation: dict | None) -> str | None:

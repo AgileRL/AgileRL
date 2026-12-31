@@ -735,6 +735,49 @@ def test_an_eval_of_an_older_arena_has_no_line_for_its_system_prompt(
     ]
 
 
+NO_ANSWER_KEY = "No answer key: the judge's opinion, not accuracy"
+
+
+@pytest.mark.parametrize(
+    ("reused", "note"), [(False, NO_ANSWER_KEY), (True, f"reused. {NO_ANSWER_KEY}")]
+)
+def test_an_eval_run_notes_a_score_with_no_answer_key(
+    arena: FakeArena, reused: bool, note: str
+) -> None:
+    line = {**SUITE_EVAL, "noAnswerKey": True, "reused": reused}
+
+    lines = shown(arena, "show", SUITE_RUN, evals=[line])
+
+    assert without_prompts(lines)[-1] == (
+        f"triage-gold\tSucceeded\t0.82 (0.79 to 0.85)\t248\t{note}"
+    )
+
+
+def test_an_eval_run_notes_no_answer_key_only_beside_a_score(
+    arena: FakeArena,
+) -> None:
+    line = {
+        **SUITE_EVAL,
+        "noAnswerKey": True,
+        "phase": "Failed",
+        "message": "The judge refused.",
+        "result": None,
+    }
+
+    lines = shown(arena, "show", SUITE_RUN, evals=[line])
+
+    assert without_prompts(lines)[-1].split("\t")[-1] == "The judge refused."
+
+
+def test_an_eval_with_no_answer_key_says_so_under_its_score(arena: FakeArena) -> None:
+    serve_line(arena, {**SUITE_EVAL, "noAnswerKey": True})
+
+    assert show_eval(arena)[1:3] == [
+        "score: 0.82 (0.79 to 0.85)",
+        f"note: {NO_ANSWER_KEY}",
+    ]
+
+
 def against(arena: FakeArena, **changes: Any) -> str:
     """The line ``show --eval`` prints for a comparison with ``changes``."""
     serve_line(arena, {**SUITE_EVAL, "comparison": {**COMPARISON, **changes}})

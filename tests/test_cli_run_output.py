@@ -901,6 +901,22 @@ def test_runs_show_eval_is_its_phase_and_why(
     assert show(arena, afterRunEval=after)["eval"] == shown
 
 
+def test_runs_show_eval_says_its_score_has_no_answer_key(arena: FakeArena) -> None:
+    after = {
+        "evalRunId": EVAL_RUN,
+        "heldOut": None,
+        "noAnswerKey": True,
+        "phase": "Succeeded",
+        "message": None,
+        "result": EVAL_RESULT,
+    }
+
+    assert show(arena, afterRunEval=after)["eval"] == (
+        "Succeeded: 0.82 (0.79 to 0.85). "
+        "No answer key: the judge's opinion, not accuracy"
+    )
+
+
 @pytest.mark.parametrize("phase", ["Pending", "Running", "Succeeded"])
 def test_runs_show_names_the_eval_run_that_eval_runs_stop_takes(
     arena: FakeArena, phase: str

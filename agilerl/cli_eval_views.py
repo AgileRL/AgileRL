@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from agilerl.cli_agent_views import message_body, message_text
-from agilerl.cli_run_views import harness_text, with_reason
+from agilerl.cli_run_views import answer_key_note, harness_text, with_reason
 from agilerl.formatting import (
     count,
     first_token,
@@ -92,14 +92,15 @@ def with_pass_if(columns: Columns, evals: list[dict]) -> Columns:
 
 
 def eval_note(line: dict) -> str | None:
-    """Why an eval was skipped or failed, or that its result is an earlier run's.
+    """Why an eval was skipped or failed; else that its result is an earlier run's, or has no answer key.
 
     :param line: Arena's ``SuiteRunEvalView``.
     :return: The words, or ``None`` when there is nothing to say.
     """
     if line["skipped"]:
         return line["skipped"]["message"]
-    return line["message"] or ("reused" if line["reused"] else None)
+    notes = ["reused" if line["reused"] else None, answer_key_note(line)]
+    return line["message"] or ". ".join(filter(None, notes)) or None
 
 
 EVAL_COLUMNS: Columns = {
@@ -127,6 +128,7 @@ def eval_lines(view: dict, line: dict) -> Lines:
     return [
         ("Status", with_reason(view["phase"], view["message"])),
         ("Score", interval(result.get("score"))),
+        ("Note", answer_key_note(line)),
         *(rows_scored(summary) if summary else []),
         comparison_line(source),
         *(run_cost(summary) if summary else []),
