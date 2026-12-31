@@ -1212,18 +1212,138 @@ def test_stopping_a_run_says_an_eval_follows_and_how_to_stop_it(
     show_run = f"arena agent runs show {RUN} --agent {AGENT}"
     stop_eval = f"arena agent eval-runs stop EVAL_RUN_ID --agent {AGENT}"
 
-    assert printed(arena, "agent", "runs", "stop", RUN, *ON_AGENT) == [
-        "Stopping support-cispo.",
-        (
-            "Arena then evaluates its best checkpoint and charges you for the eval, "
-            "unless it skips the eval, as when there is no checkpoint or the run was "
-            "started with --eval none."
-        ),
-        (
-            f"To stop the eval, run '{show_run}' for its eval run ID once it starts, "
-            f"then '{stop_eval}'."
-        ),
+    said = " ".join(printed(arena, "agent", "runs", "stop", RUN, *ON_AGENT))
+
+    assert said.startswith("Stopping support-cispo. ")
+    assert (
+        "Arena then evaluates its best checkpoint and charges you for the eval, "
+        "unless it skips the eval, as when there is no checkpoint or the run was "
+        "started with --eval none."
+    ) in said
+    assert (
+        f"To stop the eval, run '{show_run}' for its eval run ID once it starts, "
+        f"then '{stop_eval}'."
+    ) in said
+
+
+@pytest.mark.parametrize("phase", ["Starting", "Running", "Stopping", "Finishing"])
+def test_stopping_a_run_says_how_to_skip_an_eval_that_has_not_started(
+    arena: FakeArena, phase: str
+) -> None:
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = {**RUN_VIEW, "phase": phase}
+
+    said = " ".join(printed(arena, "agent", "runs", "stop", RUN, *ON_AGENT))
+
+    commands = re.findall(rf"arena agent runs stop {RUN}[^'.]*", said)
+    assert [sorted(command.split()) for command in commands] == [
+        sorted(f"arena agent runs stop {RUN} --no-eval --agent {AGENT}".split())
     ]
+    ((_, _, body),) = arena.writes()
+    assert body in (None, {}, {"noEval": False})
+
+
+@pytest.mark.parametrize("phase", ["Running", "Finishing"])
+def test_stopping_a_run_that_gets_no_eval_prints_no_eval_advice(
+    arena: FakeArena, phase: str
+) -> None:
+    reply = {**RUN_VIEW, "phase": phase, "noEval": True}
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = reply
+
+    said = "\n".join(printed(arena, "agent", "runs", "stop", RUN, *ON_AGENT))
+
+    assert said.startswith("Stopping support-cispo.")
+    for advice in ("evaluates", "charges", "eval-runs stop", "--no-eval"):
+        assert advice not in said
+
+
+def test_stopping_with_no_eval_asks_arena_for_no_eval(arena: FakeArena) -> None:
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = {**RUN_VIEW, "noEval": True}
+
+    printed(arena, "agent", "runs", "stop", RUN, "--no-eval", *ON_AGENT)
+
+    assert arena.writes() == [("POST", f"{RUN_ROUTE}/stop", {"noEval": True})]
+
+
+@pytest.mark.parametrize(
+    "phase",
+    ["Pending", "Allocating", "Starting", "Running", "Stopping", "Finishing"],
+)
+def test_stopping_with_no_eval_says_no_eval_will_follow(
+    arena: FakeArena, phase: str
+) -> None:
+    reply = {**RUN_VIEW, "phase": phase, "noEval": True}
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = reply
+
+    said = "\n".join(
+        printed(arena, "agent", "runs", "stop", RUN, "--no-eval", *ON_AGENT)
+    )
+
+    assert said.startswith("Stopping support-cispo.")
+    assert "no eval will follow" in said.lower()
+    for advice in ("evaluates", "charges", "eval-runs stop"):
+        assert advice not in said
+
+
+def test_stopping_with_no_eval_as_json_is_arenas_reply(arena: FakeArena) -> None:
+    reply = {**RUN_VIEW, "stopRequested": True, "noEval": True}
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = reply
+
+    result = arena.agent("runs", "stop", RUN, "--no-eval", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == reply
+    assert result.stderr == ""
+
+
+# An Arena from before --no-eval answers without noEval, or never turns it on.
+OLDER_ARENAS_RUN = {key: value for key, value in RUN_VIEW.items() if key != "noEval"}
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "reply",
+    [OLDER_ARENAS_RUN, {**RUN_VIEW, "noEval": False}],
+    ids=["no-noEval", "noEval-false"],
+)
+@pytest.mark.parametrize("phase", ["Pending", "Running", "Finishing"])
+def test_no_eval_that_arena_did_not_take_warns_that_the_eval_runs_and_fails(
+    arena: FakeArena, phase: str, reply: dict[str, Any], json_output: bool
+) -> None:
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = {**reply, "phase": phase}
+
+    result = arena.agent("runs", "stop", RUN, "--no-eval", json_output=json_output)
+
+    assert arena.paths() == [("POST", f"{RUN_ROUTE}/stop")]
+    assert result.exit_code != 0
+    assert "still run" in result.stderr
+    assert "eval-runs stop" in result.stderr
+    assert "no eval will follow" not in result.stdout.lower()
+
+
+@pytest.mark.parametrize(
+    "reply", [RUN_VIEW, OLDER_ARENAS_RUN], ids=["noEval-false", "no-noEval"]
+)
+@pytest.mark.parametrize("phase", ["Stopped", "Failed"])
+def test_no_eval_on_an_ended_run_cancels_the_resume_and_says_it_changed_nothing(
+    arena: FakeArena, phase: str, reply: dict[str, Any]
+) -> None:
+    arena.routes[("POST", f"{RUN_ROUTE}/stop")] = {**reply, "phase": phase}
+
+    lines = printed(arena, "agent", "runs", "stop", RUN, "--no-eval", *ON_AGENT)
+
+    assert "Canceled pending resume for support-cispo." in lines
+    assert any("--no-eval" in line and "changed nothing" in line for line in lines)
+
+
+@pytest.mark.parametrize("phase", ["Running", "Stopping"])
+def test_runs_show_says_a_run_that_gets_no_eval_has_eval_none(
+    arena: FakeArena, phase: str
+) -> None:
+    shown = show(arena, phase=phase, noEval=True, afterRunEval=None)
+
+    assert {label.lower(): value for label, value in shown.items()}.get(
+        "eval"
+    ) == "none"
 
 
 @pytest.mark.parametrize("phase", ["Pending", "Admitted", "Allocating"])

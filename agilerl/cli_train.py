@@ -707,26 +707,53 @@ def named_metrics(metrics: list[dict], names: tuple[str, ...], run: str) -> list
 
 @runs_group.command("stop")
 @click.argument("run")
+@click.option(
+    "--no-eval",
+    is_flag=True,
+    help="Make no eval after the run stops, so none is billed. Only while the eval has not started.",
+)
 @yes_unneeded_option
 @agent_command
 @click.pass_obj
-def runs_stop(settings: Settings, agent: str, run: str) -> None:
-    """Stop RUN, saving a final checkpoint. Unless skipped, an eval of its best checkpoint follows and is billed; stop that with 'eval-runs stop'. On an ended run, cancels its pending resume."""
-    stopped = call_run(settings, "POST", agent, run, "stop")
+def runs_stop(settings: Settings, agent: str, run: str, no_eval: bool) -> None:
+    """Stop RUN, saving a final checkpoint. Unless skipped, an eval of its best checkpoint follows and is billed; skip it with --no-eval while it has not started, or stop it with 'eval-runs stop'. On an ended run, cancels its pending resume."""
+    body = {"noEval": True} if no_eval else None
+    stopped = call_run(settings, "POST", agent, run, "stop", json=body)
     # Arena takes the stop of an ended run only to withdraw its pending resume.
     ended = stopped["phase"] in ENDED_PHASES
+    # True too for a run started with --eval none.
+    skipped = stopped.get("noEval", False)
+    stop_eval = (
+        f"run '{suggested('runs', 'show', run)}' for its eval run ID once it starts, "
+        f"then '{suggested('eval-runs', 'stop', 'EVAL_RUN_ID')}'."
+    )
     said = "Canceled pending resume for" if ended else "Stopping"
     message = f"{said} {stopped['name']}."
+    if no_eval:
+        if ended:
+            message += "\n--no-eval changed nothing: the run had already ended."
+        elif skipped:
+            message += "\nNo eval will follow."
     # A run stopped before it has machines has nothing to evaluate.
-    if not ended and stopped["phase"] not in ("Pending", "Admitted", "Allocating"):
+    elif not (
+        ended or skipped or stopped["phase"] in ("Pending", "Admitted", "Allocating")
+    ):
         message += (
             "\nArena then evaluates its best checkpoint and charges you for the eval, "
             "unless it skips the eval, as when there is no checkpoint or the run was "
             "started with --eval none."
-            f"\nTo stop the eval, run '{suggested('runs', 'show', run)}' for its eval run "
-            f"ID once it starts, then '{suggested('eval-runs', 'stop', 'EVAL_RUN_ID')}'."
+            f"\nTo skip the eval while it has not started, run '{suggested('runs', 'stop', run, '--no-eval')}'."
+            f"\nTo stop the eval, {stop_eval}"
         )
     emit_change(stopped, message)
+    # An older Arena ignores --no-eval and answers without noEval.
+    if no_eval and not ended and not skipped:
+        print_text(
+            "Warning: Arena did not take --no-eval, so the eval will still run and be "
+            f"billed. To stop it, {stop_eval}",
+            err=True,
+        )
+        raise click.exceptions.Exit(1)
 
 
 @runs_group.command("archive")

@@ -294,6 +294,7 @@ RUN_VIEW: dict[str, Any] = {
     "failureReason": None,
     "failureCode": None,
     "stopRequested": False,
+    "noEval": False,
     "estimateUsd": 49.98,
     "costUsd": 27.53,
     "refundUsd": 0.0,

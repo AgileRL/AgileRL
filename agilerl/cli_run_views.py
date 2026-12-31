@@ -67,7 +67,11 @@ def run_lines(run: dict, eval_run: str | None) -> Lines:
         ("Compute", ", ".join(filter(None, compute))),
         ("Cost", cost_text(run)),
         ("Model version", result_text(run["result"])),
-        ("Eval", after_run_eval_text(run["afterRunEval"])),
+        (
+            "Eval",
+            after_run_eval_text(run["afterRunEval"])
+            or ("none" if run.get("noEval") else ""),
+        ),
         ("Eval run", eval_run),
         ("Created", moment(run["createdAt"])),
         ("ID", run["id"]),
