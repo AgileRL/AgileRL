@@ -266,8 +266,9 @@ def print_quote_notes(quote: dict, reasons: list[str]) -> None:
     if any(line.get("judge") for line in quote["evals"]):
         note = (
             "Judge prices assume the judge scores every row. A rubric of plain Python "
-            "that takes no judge doesn't call it to score, so that part isn't billed. "
-            "Comparing two versions, and simulating a user or a tool, still do."
+            "that takes no judge doesn't call it to score, and one with no criteria "
+            "doesn't call it to compare two versions, so those parts aren't billed. "
+            "Simulating a user or a tool still calls it."
         )
         print_text(note, err=True)
     print_warnings(quote)

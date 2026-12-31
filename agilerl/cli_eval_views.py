@@ -364,9 +364,14 @@ def quote_note(line: dict) -> str:
     if line["skipped"]:
         return f"skipped: {line['skipped']['message']}"
     scored = line["window"]
+    judge = line.get("judge")
+    compare_judge = line.get("compareJudge")
     notes = [
         "scores the compared version" if line["forComparison"] else "",
         "reuses an earlier run" if line["reusedEvalRunId"] else "",
+        f"compared by {compare_judge['model']}"
+        if compare_judge and compare_judge["model"] != judge["model"]
+        else "",
         "not yet priced" if line["estimateUsd"] is None else "",
         window(scored["from"], scored["to"]) if scored else "",
     ]

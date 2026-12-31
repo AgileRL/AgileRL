@@ -188,6 +188,37 @@ def test_eval_quote_prints_a_row_per_eval_then_the_total(arena: FakeArena) -> No
     ]
 
 
+@pytest.mark.parametrize("output", ["table", "compact"])
+@pytest.mark.parametrize(
+    "comparison", ["pair-judge", JUDGE, None], ids=["two", "same", "older"]
+)
+def test_eval_quote_names_each_judge_once(
+    arena: FakeArena, output: str, comparison: str | None
+) -> None:
+    """MKT39p P21. Show both distinct judges and accept an older API with just the scorer."""
+    line = dict(EVAL_QUOTE_LINE)
+    if comparison is not None:
+        line["compareJudge"] = {**line["judge"], "model": comparison}
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = {**EVAL_QUOTE, "evals": [line]}
+
+    row = printed(arena, "--output", output, "agent", *EVAL, "--quote", *ON_AGENT)[1]
+
+    assert row.count(JUDGE) == 1
+    assert row.count("pair-judge") == int(comparison == "pair-judge")
+
+
+def test_eval_quote_json_keeps_both_judges(arena: FakeArena) -> None:
+    """MKT39p P21. JSON preserves the whole reply including both judges and prices."""
+    judge = {"model": "pair-judge", "inputUsdPerMtok": 2, "outputUsdPerMtok": 7}
+    reply = {**EVAL_QUOTE, "evals": [{**EVAL_QUOTE_LINE, "compareJudge": judge}]}
+    arena.routes[("POST", f"{SUITE_RUNS}/quote")] = reply
+
+    result = arena.agent(*EVAL, "--quote", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == reply
+
+
 def test_eval_quote_says_none_for_an_eval_sent_with_no_system_prompt(
     arena: FakeArena,
 ) -> None:
