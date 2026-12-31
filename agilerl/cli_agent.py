@@ -993,9 +993,12 @@ def start_text(client: ArenaClient, agent: str, deployment: dict) -> str:
     starting = f"Starting revision {revision}."
     if deployment["phase"] != "Draining":
         return starting
-    restarts = f"Revision {revision} is still draining; it starts again once drained."
+    serves_again = (
+        f"Revision {revision} is still draining; it serves again, on new machines "
+        "if its own can't be kept."
+    )
     if not deployment["scaleToZero"]:
-        return restarts
+        return serves_again
     # A start does not undo a scale to zero, and only the revision's own view says why it drains.
     path = agent_path(agent, "deployments", deployment["id"])
     # Arena has taken the start, so a failed read must not fail the command.
@@ -1011,7 +1014,7 @@ def start_text(client: ArenaClient, agent: str, deployment: dict) -> str:
             for condition in view["conditions"]
         ):
             return f"Revision {revision} is scaling to zero; the next call wakes it."
-        return restarts
+        return serves_again
     return f"Revision {revision} is still draining."
 
 

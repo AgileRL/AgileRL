@@ -675,14 +675,17 @@ def start_while_draining(arena: FakeArena, view: Any, **changes: Any) -> str:
 @pytest.mark.parametrize(
     "scale_to_zero", [None, SCALES_TO_ZERO], ids=["always on", "scales to zero"]
 )
-def test_start_before_the_stop_drained_says_it_starts_again(
+def test_start_before_the_stop_drained_says_it_serves_again(
     arena: FakeArena, scale_to_zero: dict[str, int] | None
 ) -> None:
     view = revision_view("Draining", "serving stopped: stopped_by_user")
 
     line = start_while_draining(arena, view, scaleToZero=scale_to_zero)
 
-    assert "it starts again once drained" in line
+    assert "still draining" in line
+    assert "serves again" in line
+    assert "new machines" in line
+    assert "once drained" not in line
 
 
 @pytest.mark.parametrize(
