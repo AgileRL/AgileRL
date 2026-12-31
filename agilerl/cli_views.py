@@ -54,6 +54,12 @@ def credits_lines(billing: dict) -> Lines:
         "Billing",
         BILLING[mode] + (f"; invoices to {billed_to}" if billed_to else ""),
     )
+    if mode != "invoice" and billing.get("subscriptionSuspended"):
+        return [
+            ("Balance", money(billing["balanceUsd"])),
+            billing_line,
+            ("State", credit_state(billing)),
+        ]
     if mode in INVOICED_MODES:
         return [billing_line]
     unused = "" if mode == "payg" else f" (not used: billed through {BILLING[mode]})"

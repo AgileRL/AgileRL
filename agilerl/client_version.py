@@ -14,8 +14,8 @@ try:
 except PackageNotFoundError:  # A source checkout that was never installed.
     __version__ = "0+unknown"
 
-# 3.5.0 is the first release whose Nebius clusters don't give their nodes tenant admin.
+# 3.6.0 is the first release that understands aws.arena_single_zone at cluster creation.
 # Equal to MIN_CLIENT in platform/crates/api/src/client_version.rs.
-MIN_CLIENT = "3.5.0"
+MIN_CLIENT = "3.6.0"
 CLIENT_VERSION_HEADER = "X-Arena-Client-Version"
 UPGRADE_REQUIRED_ERROR = "client_upgrade_required"

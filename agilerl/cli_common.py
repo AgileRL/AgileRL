@@ -34,13 +34,15 @@ from agilerl.choices import (
     trace_window,
 )
 from agilerl.cli_data_views import shared_with
-from agilerl.client import ArenaClient, segment
+from agilerl.client import ArenaClient, auth_header, segment
 from agilerl.config import AGENT_ENV, resolve_agent, saved_agent, saved_agent_name
 from agilerl.exceptions import (
+    ArenaAPIError,
     ArenaConfigError,
     ArenaError,
     ArenaRouteMissingError,
     ArenaValidationError,
+    error_message,
 )
 from agilerl.formatting import money, printable
 from agilerl.manifest_flags import (
@@ -166,6 +168,32 @@ class Settings:
     timeout: float | None
 
 
+def hide_signup_credit(client: ArenaClient, reply: dict) -> bool:
+    """Check suspension only for a signup notice that would offer paid credit.
+
+    :param client: The command's client.
+    :param reply: A summary credit tile or a work refusal.
+    :return: Whether to omit the notice.
+    """
+    if not reply.get("signupCredit"):
+        return False
+    try:
+        # Allow up to 1s to connect and 4s to read, without the SDK's 429 retries.
+        response = client.http.get(
+            "billing/balance",
+            headers=auth_header(client.api_key),
+            timeout=httpx.Timeout(
+                min(client.timeout, 4), connect=min(client.timeout, 1)
+            ),
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        balance = response.json()
+    except (ArenaError, httpx.HTTPError, ValueError):
+        return False
+    return isinstance(balance, dict) and balance.get("subscriptionSuspended") is True
+
+
 @contextmanager
 def arena(settings: Settings) -> Iterator[ArenaClient]:
     """A client for one command; an Arena error is printed and the command exits 1.
@@ -178,6 +206,12 @@ def arena(settings: Settings) -> Iterator[ArenaClient]:
     )
     try:
         yield client
+    except ArenaAPIError as exc:
+        if exc.status_code == 402 and exc.body and hide_signup_credit(client, exc.body):
+            handle_error(
+                ArenaAPIError(error_message(exc.body), exc.status_code, exc.body)
+            )
+        handle_error(exc)
     except Exception as exc:
         handle_error(exc)
     finally:

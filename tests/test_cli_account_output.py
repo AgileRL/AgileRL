@@ -288,6 +288,60 @@ def test_credits_name_the_marketplace_that_bills(
     ]
 
 
+@pytest.mark.parametrize(
+    ("mode", "marketplace"),
+    [
+        ("aws", "AWS Marketplace"),
+        ("gcp", "Google Cloud Marketplace"),
+        ("snowflake", "Snowflake Marketplace"),
+        ("azure", "Azure Marketplace"),
+    ],
+)
+def test_credits_show_a_suspended_marketplace_buyer_their_balance(
+    arena: FakeArena, mode: str, marketplace: str
+) -> None:
+    """MKT39z. A suspended buyer spends credit, so they see what is left."""
+    lines = credits_with(arena, billingMode=mode, subscriptionSuspended=True)
+
+    assert lines[:2] == ["balance: $100.00", f"billing: {marketplace}"]
+
+
+@pytest.mark.parametrize("mode", ["aws", "gcp", "snowflake", "azure"])
+def test_credits_offer_a_suspended_marketplace_buyer_no_paid_credit(
+    arena: FakeArena, mode: str
+) -> None:
+    """MKT39z. A signup notice offers paid credit, which a suspended buyer isn't asked for."""
+    message = "Signup credit isn't available. You can add paid credit in Settings."
+    lines = credits_with(
+        arena,
+        billingMode=mode,
+        subscriptionSuspended=True,
+        signupCredit={"status": "declined", "message": message},
+    )
+
+    assert "balance: $100.00" in lines
+    assert "paid credit" not in "\n".join(lines)
+
+
+def test_credits_show_a_contract_with_a_suspended_subscription_only_billing(
+    arena: FakeArena,
+) -> None:
+    """MKT39z review, finding 2. The contract pays, whatever became of the marketplace."""
+    lines = credits_with(arena, billingMode="invoice", subscriptionSuspended=True)
+
+    assert lines == ["billing: invoice"]
+
+
+@pytest.mark.parametrize("mode", ["aws", "gcp", "snowflake"])
+def test_credits_show_an_active_marketplace_buyer_no_balance(
+    arena: FakeArena, mode: str
+) -> None:
+    """MKT39z. The marketplace bills an active subscription, so credit pays for nothing."""
+    lines = credits_with(arena, billingMode=mode, subscriptionSuspended=False)
+
+    assert not any(line.startswith("balance:") for line in lines)
+
+
 def test_credits_keep_the_balance_for_azure(arena: FakeArena) -> None:
     """MKT39h leaves Azure's credit display unchanged."""
     assert credits_with(arena, billingMode="azure")[:2] == [

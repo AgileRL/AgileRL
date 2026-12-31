@@ -65,6 +65,7 @@ from agilerl.cli_common import (
     every_row,
     file_option,
     follow_deployment,
+    hide_signup_credit,
     model_version_id,
     page_options,
     post_confirming_price,
@@ -305,9 +306,12 @@ def agent_summary(
             "agents/summary",
             params={"cursor": cursor, "pageSize": page_size, "sort": sort},
         )
-    if json_output_enabled():
-        emit_result(summary)
-        return
+        if json_output_enabled():
+            emit_result(summary)
+            return
+        credit_tile = summary["tiles"]["credits"]
+        if not credit_tile["invoiced"] and hide_signup_credit(client, credit_tile):
+            del credit_tile["signupCredit"]
     emit_lines(summary, lambda: tiles_lines(summary["tiles"]))
     click.echo()
     emit_page_rows(summary["agents"], SUMMARY_COLUMNS)

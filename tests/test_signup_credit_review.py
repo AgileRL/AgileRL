@@ -4,15 +4,17 @@
 """AF14.1260 customer copy, separate from the amount available for work."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 
+import httpx
 import pytest
 
 from agilerl.client import ArenaClient
 from agilerl.exceptions import ArenaAPIError
 from tests.test_cli_account_output import BALANCE, credits_with, printed
 from tests.test_cli_agent_summary import SUMMARY, shown
-from tests.test_cli_command_cleanup import FakeArena, serve
+from tests.test_cli_command_cleanup import AGENT, FakeArena, serve
 
 PENDING = (
     "We're checking your $100 signup credit. This usually takes one working day. "
@@ -104,3 +106,123 @@ def test_sdk_insufficient_credit_keeps_the_error_and_explains_the_award(
         with pytest.raises(ArenaAPIError, match="Out of credit") as error:
             client.request("POST", "agents/a/training-runs", json={})
     assert notice["message"] in str(error.value)
+
+
+def summary_with(arena: FakeArena, notice: dict[str, str]) -> str:
+    """What ``arena agent summary`` prints when the credits tile carries ``notice``."""
+    tiles = SUMMARY["tiles"]
+    tile = {**tiles["credits"], "signupCredit": notice}
+    return "\n".join(shown(arena, tiles={**tiles, "credits": tile}))
+
+
+def refusal_with(arena: FakeArena, notice: dict[str, str]) -> str:
+    """What a command prints when Arena refuses it for credit with ``notice``."""
+    body = {
+        "error": "insufficient_credit",
+        "description": "Out of credit.",
+        "signupCredit": notice,
+    }
+    arena.routes[("POST", f"agents/{AGENT}/deployments/current/start")] = lambda query: (
+        402,
+        body,
+    )
+    result = arena.agent("start")
+    assert result.exit_code == 1, result.output
+    assert "Out of credit." in result.output
+    return result.output
+
+
+NOTICED = pytest.mark.parametrize(
+    "output", [summary_with, refusal_with], ids=["summary", "402"]
+)
+Output = Callable[[FakeArena, dict[str, str]], str]
+
+
+@NOTICED
+def test_a_suspended_marketplace_buyer_is_offered_no_paid_credit(
+    arena: FakeArena, notice: dict[str, str], output: Output
+) -> None:
+    """MKT39z review, finding 3."""
+    arena.routes[("GET", "billing/balance")] = {
+        **BALANCE,
+        "billingMode": "aws",
+        "subscriptionSuspended": True,
+    }
+
+    assert "paid credit" not in output(arena, notice)
+
+
+@NOTICED
+def test_a_prepaid_buyer_still_sees_the_signup_notice(
+    arena: FakeArena, notice: dict[str, str], output: Output
+) -> None:
+    """MKT39z review, finding 3."""
+    arena.routes[("GET", "billing/balance")] = BALANCE
+
+    assert notice["message"] in output(arena, notice)
+
+
+@NOTICED
+@pytest.mark.parametrize("status", [429, 500])
+def test_a_failed_balance_read_keeps_the_signup_notice_without_a_retry(
+    arena: FakeArena,
+    notice: dict[str, str],
+    output: Output,
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MKT39z review, findings 1 and 4."""
+    monkeypatch.setattr("agilerl.client.time.sleep", lambda seconds: None)
+    body = {"error": "unavailable", "description": "Down."}
+    arena.routes[("GET", "billing/balance")] = lambda query: (status, body)
+
+    assert notice["message"] in output(arena, notice)
+    assert [path for _, path, _, _ in arena.calls].count("billing/balance") == 1
+
+
+@pytest.fixture
+def balance_limits(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """The timeouts of each balance read, none of which gets an answer."""
+    limits: list[dict[str, Any]] = []
+    real_handle = httpx.HTTPTransport.handle_request
+
+    def slow_balance(
+        transport: httpx.HTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        if request.url.path.endswith("/billing/balance"):
+            limits.append(request.extensions["timeout"])
+            message = "timed out"
+            raise httpx.ReadTimeout(message, request=request)
+        return real_handle(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", slow_balance)
+    return limits
+
+
+@NOTICED
+def test_a_slow_balance_read_gives_up_within_five_seconds(
+    arena: FakeArena,
+    notice: dict[str, str],
+    output: Output,
+    balance_limits: list[dict[str, Any]],
+) -> None:
+    """MKT39z review, finding 4. The balance route can itself wait 2 seconds for Stripe."""
+    assert notice["message"] in output(arena, notice)
+    [limit] = balance_limits
+    assert (limit["connect"], limit["read"]) == (1, 4)
+
+
+def test_a_slow_balance_read_keeps_a_shorter_client_timeout(
+    arena: FakeArena, notice: dict[str, str], balance_limits: list[dict[str, Any]]
+) -> None:
+    """MKT39z review, finding 4."""
+    tiles = SUMMARY["tiles"]
+    tile = {**tiles["credits"], "signupCredit": notice}
+    arena.routes[("GET", "agents/summary")] = {
+        **SUMMARY,
+        "tiles": {**tiles, "credits": tile},
+    }
+    lines = printed(arena, "--timeout", "2", "agent", "summary")
+    assert notice["message"] in "\n".join(lines)
+    [limit] = balance_limits
+    assert (limit["connect"], limit["read"]) == (1, 2)
