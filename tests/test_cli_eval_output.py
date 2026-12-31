@@ -906,18 +906,49 @@ def test_against_live_says_how_the_score_changed(
     assert against(arena, outcome=outcome, scoreChange=change) == said
 
 
-def test_against_live_leaves_out_the_wins_when_the_judge_did_not_compare(
-    arena: FakeArena,
+@pytest.mark.parametrize("judged", [1, 0], ids=["one verdict", "older job"])
+def test_too_few_verdicts_explain_the_missing_preference_after_the_change(
+    arena: FakeArena, judged: int
 ) -> None:
+    """MKT39ag 4. The score change survives too few verdicts, including old zero-verdict results."""
     line = against(
         arena,
         winOrTieRate=None,
         outcomes=None,
-        notJudged="no_criteria",
+        notJudged="too_few_judged",
+        judgedPairs=judged,
+    )
+
+    assert line == (
+        "improved by 0.05 (0.01 to 0.09), answers not compared: "
+        "the judge failed on too many rows"
+    )
+
+
+@pytest.mark.parametrize(
+    ("reason", "explanation"),
+    [
+        ("no_criteria", "the rubric gives the judge nothing to compare on"),
+        ("no_judge", "the rubric has no judge"),
+        ("environment", "environment evals aren't judged head to head"),
+        ("something_new", "not judged head to head"),
+    ],
+)
+def test_against_live_explains_why_the_answers_were_not_compared(
+    arena: FakeArena, reason: str, explanation: str
+) -> None:
+    """MKT39ag 6. The CLI gives the web's reason in place of a win rate."""
+    line = against(
+        arena,
+        winOrTieRate=None,
+        outcomes=None,
+        notJudged=reason,
         judgedPairs=0,
     )
 
-    assert line == "improved by 0.05 (0.01 to 0.09)"
+    assert (
+        line == f"improved by 0.05 (0.01 to 0.09), answers not compared: {explanation}"
+    )
 
 
 FAILED = {
@@ -930,6 +961,22 @@ PENDING = {
     "reason": "pending",
     "message": "The live eval is still running.",
 }
+
+
+def test_a_failed_judge_keeps_the_reason_and_advice_instead_of_a_change(
+    arena: FakeArena,
+) -> None:
+    """MKT39ag 2. A failed comparison shows the API's reason and message."""
+    message = (
+        "JudgeFailedError: The rubric's judge failed on all 2 rows: it could not be reached, "
+        "refused the call or gave no verdict Arena could read. If it runs on your own key or "
+        "cluster, check its address, key and model, then run the eval again."
+    )
+    serve_line(arena, {**SUITE_EVAL, "notCompared": {**FAILED, "message": message}})
+
+    assert against_lines(show_eval(arena)) == [f"against live: not compared: {message}"]
+
+
 # How the eval compared in the suite run that first made it, before this one reused it.
 ANOTHER_RUNS = {
     **COMPARISON,

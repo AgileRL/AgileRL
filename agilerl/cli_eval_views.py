@@ -20,6 +20,14 @@ from agilerl.output import Columns, Lines, short, without_empty
 
 PASS_IF = {"not-degraded": "not degraded"}
 
+# Why the judge didn't compare the answers, by the API's reason, in the web's words.
+NOT_JUDGED = {
+    "no_criteria": "the rubric gives the judge nothing to compare on",
+    "no_judge": "the rubric has no judge",
+    "too_few_judged": "the judge failed on too many rows",
+    "environment": "environment evals aren't judged head to head",
+}
+
 EVAL_RUN_COLUMNS: Columns = {
     "ID": lambda run: run["id"],
     "Model": lambda run: run["model"]["displayName"],
@@ -336,7 +344,7 @@ def comparison_line(source: dict) -> tuple[str, str]:
 
 
 def comparison_text(compared: dict) -> str:
-    """A version's change of score, and how often the judge preferred it or saw a tie.
+    """A version's change of score, and how often the judge preferred it or saw a tie, or why it didn't compare.
 
     :param compared: Arena's ``VersionComparison``.
     :return: ``improved by 0.05 (0.01 to 0.09), wins or ties 62%``.
@@ -348,7 +356,10 @@ def comparison_text(compared: dict) -> str:
         size = {**change, "point": change["point"].removeprefix("-")}
         text = f"{compared['outcome']} by {interval(size)}"
     rate = compared["winOrTieRate"]
-    return text if rate is None else f"{text}, wins or ties {float(rate):.0%}"
+    if rate is None:
+        why = NOT_JUDGED.get(compared["notJudged"], "not judged head to head")
+        return f"{text}, answers not compared: {why}"
+    return f"{text}, wins or ties {float(rate):.0%}"
 
 
 def prompt_text(line: dict) -> str:
