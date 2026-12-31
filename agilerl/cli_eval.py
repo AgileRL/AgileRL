@@ -56,6 +56,7 @@ from agilerl.output import (
     Columns,
     Lines,
     emit_change,
+    emit_done,
     emit_lines,
     emit_rows,
     json_output_enabled,
@@ -593,3 +594,18 @@ def eval_runs_stop(settings: Settings, agent: str, eval_run_id: str) -> None:
         path = agent_path(agent, "eval-suite-runs", eval_run_id, "stop")
         stopped = client.request("POST", path)
     emit_change(stopped, f"Stopping eval run {stopped['id']}.")
+
+
+@eval_runs_group.command("delete")
+@click.argument("eval_run_id")
+@yes_option
+@agent_command
+@click.pass_obj
+def eval_runs_delete(
+    settings: Settings, agent: str, eval_run_id: str, yes: bool
+) -> None:
+    """Delete an ended eval run, its comparison run, and the evals and files no other run or promotion keeps."""
+    with arena(settings) as client:
+        confirm(f"Delete eval run {eval_run_id}? Its files can't be recovered.", yes)
+        client.request("DELETE", agent_path(agent, "eval-suite-runs", eval_run_id))
+    emit_done(f"Deleted {eval_run_id}.", deleted=eval_run_id)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import get_args, get_type_hints
 
@@ -713,3 +714,53 @@ def test_agents_summary_types_and_returns_serving_stops_at() -> None:
     got = arena.agents.summary()
 
     assert got["tiles"]["credits"]["servingStopsAt"] == "2026-12-22T10:25:41Z"
+
+
+# AF14.156 B1 (docs/design/af14-156-delete-versions-and-suite-runs.md): delete a version or a suite run.
+
+SUITE_RUN = "01JS0000000000000000000001"
+DELETES: list[tuple[Callable[[Arena], object], str]] = [
+    (
+        lambda arena: arena.model_versions.delete(AGENT, VERSION),
+        f"/api/agents/{AGENT}/model-versions/{VERSION}",
+    ),
+    (
+        lambda arena: arena.eval_suite_runs.delete(AGENT, SUITE_RUN),
+        f"/api/agents/{AGENT}/eval-suite-runs/{SUITE_RUN}",
+    ),
+]
+DELETE_IDS = ["model-version", "suite-run"]
+REFUSALS = [
+    (403, "Only an owner or admin of the organization can do this."),
+    (404, "No such item."),
+    (
+        409,
+        "The model version is in use, so it can't be deleted: deployment 01JP0000000000000000000001.",
+    ),
+    (422, "An after-run suite run can't be deleted. It goes with its training run."),
+]
+REFUSAL_IDS = ["403", "404", "409", "422"]
+
+
+@pytest.mark.parametrize(("delete", "path"), DELETES, ids=DELETE_IDS)
+def test_delete_sends_one_delete_to_the_items_route(
+    delete: Callable[[Arena], object], path: str
+) -> None:
+    """Promise 13: ``ModelVersions.delete`` and ``EvalSuiteRuns.delete`` send ``DELETE`` on the item."""
+    sent: list[httpx.Request] = []
+
+    delete(arena_recording(sent))
+
+    assert [(r.method, r.url.path) for r in sent] == [("DELETE", path)]
+
+
+@pytest.mark.parametrize(("status", "text"), REFUSALS, ids=REFUSAL_IDS)
+@pytest.mark.parametrize(("delete", "path"), DELETES, ids=DELETE_IDS)
+def test_delete_raises_with_arenas_refusal_unchanged(
+    delete: Callable[[Arena], object], path: str, status: int, text: str
+) -> None:
+    """Promise 13: the API's 403, 404, 409 and 422 text is the error's message, as Arena wrote it."""
+    with pytest.raises(ArenaAPIError, match=re.escape(text)) as raised:
+        delete(arena_refusing(status, text))
+
+    assert raised.value.status_code == status, path

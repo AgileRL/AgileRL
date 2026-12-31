@@ -61,6 +61,7 @@ from agilerl.cli_common import (
     chosen_agent,
     confirm,
     confirmed,
+    confirmed_model_version,
     emit_deployment,
     emit_page_rows,
     every_row,
@@ -1430,11 +1431,27 @@ def model_versions_remove(
 ) -> None:
     """Remove MODEL_VERSION (label or ID) from the registry. It remains visible with 'list --all'."""
     with arena(settings) as client:
-        version = model_version_id(client, agent, model_version)
-        confirm(f"Remove model version {model_version} from the registry?", yes)
+        question = "Remove model version {} from the registry?"
+        version = confirmed_model_version(client, agent, model_version, question, yes)
         path = agent_path(agent, "model-versions", version)
         removed = client.request("PATCH", path, json={"inRegistry": False})
     emit_change(removed, f"Removed {model_version} from the registry.")
+
+
+@model_versions_group.command("delete")
+@click.argument("model_version")
+@yes_option
+@agent_command
+@click.pass_obj
+def model_versions_delete(
+    settings: Settings, agent: str, model_version: str, yes: bool
+) -> None:
+    """Delete MODEL_VERSION (a label or id), and its checkpoint's files once no other version uses them."""
+    with arena(settings) as client:
+        question = "Delete model version {}? Its files can't be recovered, and a stopped deployment of it can't be started again."
+        version = confirmed_model_version(client, agent, model_version, question, yes)
+        client.request("DELETE", agent_path(agent, "model-versions", version))
+    emit_done(f"Deleted {version}.", deleted=version)
 
 
 @model_versions_group.command("compare")

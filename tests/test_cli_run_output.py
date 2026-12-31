@@ -872,6 +872,12 @@ def test_runs_show_names_an_unlabelled_model_version_by_its_id(
     )
 
 
+def test_runs_show_says_when_its_model_version_was_deleted(arena: FakeArena) -> None:
+    result = {"modelVersionId": None, "label": None, "step": 2, "afterRunEval": None}
+
+    assert show(arena, result=result)["model version"] == "deleted, from step 2"
+
+
 @pytest.mark.parametrize(
     ("phase", "message", "shown"),
     [

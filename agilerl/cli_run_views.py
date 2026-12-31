@@ -237,11 +237,11 @@ def result_text(result: dict | None) -> str:
     """The model version a run made.
 
     :param result: Arena's ``TrainingRunResult``, or ``None`` before there is one.
-    :return: ``v3, from step 2``, or empty.
+    :return: ``v3, from step 2`` (``deleted, from step 2`` once the version is deleted), or empty.
     """
     if result is None:
         return ""
-    version = result["label"] or result["modelVersionId"]
+    version = result["label"] or result["modelVersionId"] or "deleted"
     return f"{version}, from step {count(result['step'])}"
 
 

@@ -746,6 +746,15 @@ class ModelVersions:
         path = agent_path(agent_id, "model-versions", model_version_id)
         return self.client.request("PATCH", path, json=body)
 
+    def delete(self, agent_id: str, model_version_id: str) -> None:
+        """Delete a model version, and its checkpoint's files once no other live version uses them.
+
+        :param agent_id: The agent's id.
+        :param model_version_id: The version's id.
+        """
+        path = agent_path(agent_id, "model-versions", model_version_id)
+        self.client.request("DELETE", path)
+
 
 class Deployments:
     """``/api/agents/{id}/deployments`` and rollback."""
@@ -1349,6 +1358,16 @@ class EvalSuiteRuns:
         """
         return self.client.request(
             "POST", agent_path(agent_id, "eval-suite-runs", suite_run_id, "stop")
+        )
+
+    def delete(self, agent_id: str, suite_run_id: str) -> None:
+        """Delete an ended suite run, its comparison run, and the eval runs and files nothing else keeps.
+
+        :param agent_id: The agent's id.
+        :param suite_run_id: The suite run's id.
+        """
+        self.client.request(
+            "DELETE", agent_path(agent_id, "eval-suite-runs", suite_run_id)
         )
 
 

@@ -1094,6 +1094,25 @@ def model_version_id(client: ArenaClient, agent: str, version: str) -> str:
     )["id"]
 
 
+def confirmed_model_version(
+    client: ArenaClient, agent: str, version: str, question: str, yes: bool
+) -> str:
+    """The id of one of the agent's model versions, once the user has confirmed.
+
+    :param client: The client.
+    :param agent: The agent's id.
+    :param version: The version's id, label or display name.
+    :param question: What to ask, with ``{}`` where the version's name and id go.
+    :param yes: ``--yes`` was given.
+    :return: The id.
+    """
+    found = model_version_id(client, agent, version)
+    if not yes:
+        shown = client.request("GET", agent_path(agent, "model-versions", found))
+        confirm(question.format(f"{shown.get('displayName', version)} ({found})"), yes)
+    return found
+
+
 def print_warnings(reply: dict) -> None:
     """Print each warning a quote or a run carries, on stderr.
 

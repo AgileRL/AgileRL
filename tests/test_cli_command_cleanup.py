@@ -10,6 +10,7 @@ canned body and records every request.
 from __future__ import annotations
 
 import json
+import re
 import signal
 import threading
 import time
@@ -1578,10 +1579,11 @@ def test_model_versions_label_with_a_label_and_clear_is_a_usage_error_without_a_
 def test_model_versions_remove_yes_takes_the_version_out_of_the_registry(
     arena: FakeArena,
 ) -> None:
-    """Promise 2: ``remove VERSION --yes`` sends ``{"inRegistry": false}`` without asking."""
+    """Promises 2 and 44 require one PATCH without a prompt or a lookup."""
     result = arena.agent("model-versions", "remove", VERSION, "--yes")
 
     assert result.exit_code == 0, result.output
+    assert arena.paths() == [("PATCH", VERSION_ROUTE)]
     assert arena.writes() == [("PATCH", VERSION_ROUTE, {"inRegistry": False})]
 
 
@@ -1775,3 +1777,125 @@ def test_train_offers_the_compute_arena_marks_for_the_agent(
     assert result.exit_code == 0, result.output
     [started] = [b for _, path, b in arena.writes() if path == f"{ROOT}/training-runs"]
     assert started["compute"] == agents
+
+
+# AF14.156 B1 (docs/design/af14-156-delete-versions-and-suite-runs.md): delete a version or a suite run.
+
+SUITE_RUN = "01JS0000000000000000000001"
+DELETE_COMMANDS = [
+    (("model-versions", "delete", VERSION), VERSION_ROUTE),
+    (("eval-runs", "delete", SUITE_RUN), f"{SUITE_RUNS}/{SUITE_RUN}"),
+]
+DELETE_COMMAND_IDS = ["model-version", "suite-run"]
+
+
+@pytest.mark.parametrize(("args", "route"), DELETE_COMMANDS, ids=DELETE_COMMAND_IDS)
+def test_delete_json_reports_the_deleted_id(
+    arena: FakeArena, args: tuple[str, ...], route: str
+) -> None:
+    """Both deletes report the id in JSON like checkpoint delete."""
+    arena.routes[("DELETE", route)] = 204
+
+    result = arena.agent(*args, "--yes", json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert arena.writes() == [("DELETE", route, None)]
+    assert json.loads(result.stdout) == {"deleted": args[-1]}
+
+
+@pytest.mark.parametrize(("args", "route"), DELETE_COMMANDS, ids=DELETE_COMMAND_IDS)
+def test_delete_yes_sends_one_delete_without_asking(
+    arena: FakeArena, args: tuple[str, ...], route: str
+) -> None:
+    """Promise 13: with ``--yes`` the delete is sent at once."""
+    arena.routes[("DELETE", route)] = 204
+
+    result = arena.agent(*args, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "[y/N]" not in result.output
+    assert arena.writes() == [("DELETE", route, None)]
+
+
+@pytest.mark.usefixtures("terminal")
+@pytest.mark.parametrize(
+    ("answer", "sends"), [("y\n", True), ("n\n", False)], ids=["confirmed", "declined"]
+)
+@pytest.mark.parametrize(("args", "route"), DELETE_COMMANDS, ids=DELETE_COMMAND_IDS)
+def test_delete_asks_first_and_sends_only_when_confirmed(
+    arena: FakeArena, args: tuple[str, ...], route: str, answer: str, sends: bool
+) -> None:
+    """Promise 13: without ``--yes`` the delete asks; declining sends nothing."""
+    arena.routes[("DELETE", route)] = 204
+
+    result = arena.agent(*args, terminal_input=answer)
+
+    assert "[y/N]" in result.output
+    assert arena.writes() == ([("DELETE", route, None)] if sends else []), result.output
+
+
+@pytest.mark.parametrize(
+    ("status", "text"),
+    [
+        (403, "Only an owner or admin of the organization can do this."),
+        (404, "No such item."),
+        (409, IN_USE),
+        (
+            422,
+            "An after-run suite run can't be deleted. It goes with its training run.",
+        ),
+    ],
+    ids=["403", "404", "409", "422"],
+)
+@pytest.mark.parametrize(("args", "route"), DELETE_COMMANDS, ids=DELETE_COMMAND_IDS)
+def test_delete_prints_arenas_refusal_unchanged(
+    arena: FakeArena, args: tuple[str, ...], route: str, status: int, text: str
+) -> None:
+    """Promise 13: the API's 403, 404, 409 and 422 text reaches the user as Arena wrote it."""
+    arena.routes[("DELETE", route)] = lambda _query: (
+        status,
+        {"error": "refused", "description": text},
+    )
+
+    result = arena.agent(*args, "--yes")
+
+    assert result.exit_code != 0
+    # The console wraps at 80 columns.
+    assert text in " ".join(result.output.split())
+
+
+# Promise 15: a version is named the same way wherever the CLI names it.
+
+
+@pytest.mark.usefixtures("terminal")
+@pytest.mark.parametrize("command", ["remove", "delete"])
+def test_model_versions_remove_and_delete_ask_naming_the_version_and_its_id(
+    arena: FakeArena, command: str
+) -> None:
+    """Promise 15: the prompt names the version as the list does, and gives its id."""
+    version = {"id": VERSION, "displayName": "tm-1782-smoke, last", "label": None}
+    arena.routes[("GET", VERSION_ROUTE)] = version
+    arena.routes[("GET", f"{ROOT}/model-versions")] = page(version)
+
+    result = arena.agent("model-versions", command, VERSION, terminal_input="n\n")
+
+    assert "[y/N]" in result.output, result.output
+    prompt = " ".join(result.output.split()).split("[y/N]")[0]
+    assert "tm-1782-smoke, last" in prompt, prompt
+    assert VERSION in prompt, prompt
+    assert arena.writes() == []
+
+
+@pytest.mark.usefixtures("terminal")
+def test_model_versions_delete_prompt_warns_that_a_stopped_deployment_cannot_be_started_again(
+    arena: FakeArena,
+) -> None:
+    """Amendment 1: the delete prompt says a stopped deployment of this version can't be started again."""
+    result = arena.agent("model-versions", "delete", VERSION, terminal_input="n\n")
+
+    assert "[y/N]" in result.output, result.output
+    prompt = " ".join(result.output.split()).split("[y/N]")[0]
+    assert re.search(
+        r"stopped deployment.*(can't|cannot) be started", prompt, re.IGNORECASE
+    ), prompt
+    assert arena.writes() == []
