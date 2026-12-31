@@ -152,6 +152,23 @@ def test_a_suspended_marketplace_buyer_is_offered_no_paid_credit(
     assert "paid credit" not in output(arena, notice)
 
 
+def test_a_summary_that_says_the_buyer_is_suspended_offers_no_paid_credit(
+    arena: FakeArena, notice: dict[str, str]
+) -> None:
+    """MKT39z part 3 gate. The credits tile itself says so, with no balance to read."""
+    tiles = SUMMARY["tiles"]
+    tile = {
+        **tiles["credits"],
+        "signupCredit": notice,
+        "billingMode": "aws",
+        "subscriptionSuspended": True,
+    }
+
+    lines = shown(arena, tiles={**tiles, "credits": tile})
+
+    assert "paid credit" not in "\n".join(lines)
+
+
 @NOTICED
 def test_a_prepaid_buyer_still_sees_the_signup_notice(
     arena: FakeArena, notice: dict[str, str], output: Output

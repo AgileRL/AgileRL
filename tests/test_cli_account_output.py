@@ -306,6 +306,134 @@ def test_credits_show_a_suspended_marketplace_buyer_their_balance(
     assert lines[:2] == ["balance: $100.00", f"billing: {marketplace}"]
 
 
+MARKETPLACES = [
+    ("aws", "AWS Marketplace"),
+    ("gcp", "Google Cloud Marketplace"),
+    ("snowflake", "Snowflake Marketplace"),
+    ("azure", "Azure Marketplace"),
+]
+EXHAUSTED = {"balanceUsd": 0.0, "creditState": "exhausted"}
+GRACE = {
+    "balanceUsd": 0.0,
+    "creditState": "grace",
+    "outOfCreditSince": "2026-12-31T00:45:00Z",
+    "servingStopsAt": "2026-12-31T01:45:00Z",
+}
+
+
+def without_restore_advice(lines: list[str], marketplace: str) -> list[str]:
+    """``lines`` but the one that tells a suspended buyer on ``marketplace`` what to restore."""
+    advice = (
+        f"Your {marketplace} subscription is suspended. "
+        "Restore the subscription to keep your agents running."
+    )
+    assert "\n".join(lines).count(advice) == 1, lines
+    return [line for line in lines if advice not in line]
+
+
+@pytest.mark.parametrize(("mode", "marketplace"), MARKETPLACES)
+@pytest.mark.parametrize(
+    ("credit", "balance", "state"),
+    [
+        ({}, "$100.00", []),
+        (EXHAUSTED, "$0.00", ["state: out of credit"]),
+        (
+            GRACE,
+            "$0.00",
+            [
+                "state: out of credit since 2026-12-31 00:45, serving stops at 2026-12-31 01:45"
+            ],
+        ),
+    ],
+    ids=["credit left", "exhausted", "grace"],
+)
+def test_credits_tell_a_suspended_buyer_which_subscription_to_restore(
+    arena: FakeArena,
+    credit: dict[str, Any],
+    balance: str,
+    state: list[str],
+    mode: str,
+    marketplace: str,
+) -> None:
+    """MKT39z, settled 31 December, point 1. Today's lines stay, and one is added."""
+    lines = credits_with(arena, billingMode=mode, subscriptionSuspended=True, **credit)
+
+    assert without_restore_advice(lines, marketplace) == [
+        f"balance: {balance}",
+        f"billing: {marketplace}",
+        *state,
+    ]
+
+
+def test_credits_on_a_marketplace_this_cli_does_not_know(arena: FakeArena) -> None:
+    """MKT39z part 3 review, finding 1. An installed CLI meets marketplaces Arena adds later."""
+    suspended = credits_with(
+        arena, billingMode="newcloud", subscriptionSuspended=True, **EXHAUSTED
+    )
+    other = credits_with(arena, billingMode="newcloud", subscriptionSuspended=False)
+
+    assert without_restore_advice(suspended, "marketplace") == [
+        "balance: $0.00",
+        "billing: newcloud",
+        "state: out of credit",
+    ]
+    assert "billing: newcloud" in other
+    assert "suspended" not in "\n".join(other)
+
+
+@pytest.mark.parametrize(("mode", "marketplace"), MARKETPLACES)
+def test_credits_as_json_stay_arenas_reply_for_a_suspended_buyer(
+    arena: FakeArena, mode: str, marketplace: str
+) -> None:
+    """MKT39z, settled 31 December, point 1. The reply already has the flag."""
+    reply = {**BALANCE, "billingMode": mode, "subscriptionSuspended": True, **EXHAUSTED}
+    arena.routes[("GET", "billing/balance")] = reply
+
+    output = "\n".join(printed(arena, "--json", "credits"))
+
+    assert json.loads(output) == reply
+    assert marketplace not in output
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [{"subscriptionSuspended": False}, {}],
+    ids=["not suspended", "older API"],
+)
+@pytest.mark.parametrize(
+    ("mode", "lines"),
+    [
+        (
+            "payg",
+            [
+                "balance: $0.00",
+                "billing: pay as you go",
+                "auto top-up: off",
+                "state: out of credit",
+            ],
+        ),
+        ("invoice", ["billing: invoice"]),
+        ("aws", ["billing: AWS Marketplace"]),
+        ("gcp", ["billing: Google Cloud Marketplace"]),
+        ("snowflake", ["billing: Snowflake Marketplace"]),
+        (
+            "azure",
+            [
+                "balance: $0.00 (not used: billed through Azure Marketplace)",
+                "billing: Azure Marketplace",
+                "auto top-up: off",
+                "state: out of credit",
+            ],
+        ),
+    ],
+)
+def test_credits_of_any_other_buyer_stay_as_they_are(
+    arena: FakeArena, mode: str, lines: list[str], flag: dict[str, bool]
+) -> None:
+    """MKT39z, settled 31 December, point 1. Once its subscription is cancelled a buyer is ``payg``."""
+    assert credits_with(arena, billingMode=mode, **EXHAUSTED, **flag) == lines
+
+
 @pytest.mark.parametrize("mode", ["aws", "gcp", "snowflake", "azure"])
 def test_credits_offer_a_suspended_marketplace_buyer_no_paid_credit(
     arena: FakeArena, mode: str

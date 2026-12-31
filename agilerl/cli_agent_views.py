@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from agilerl.cli_views import credit_state
+from agilerl.cli_views import credit_state, restore_advice
 from agilerl.formatting import (
     count,
     first_token,
@@ -161,6 +161,7 @@ def tiles_lines(tiles: dict) -> Lines:
             ("Signup credit", (balance.get("signupCredit") or {}).get("message", ""))
         )
     rows.append(("Runway", runway_text(balance)))
+    rows.append(("Subscription", restore_advice(balance)))
     return rows
 
 

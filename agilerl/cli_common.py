@@ -177,6 +177,8 @@ def hide_signup_credit(client: ArenaClient, reply: dict) -> bool:
     """
     if not reply.get("signupCredit"):
         return False
+    if "subscriptionSuspended" in reply:
+        return reply["subscriptionSuspended"] is True
     try:
         # Allow up to 1s to connect and 4s to read, without the SDK's 429 retries.
         response = client.http.get(

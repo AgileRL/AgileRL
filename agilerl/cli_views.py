@@ -41,6 +41,21 @@ USES = {
 INVOICED_MODES = frozenset({"invoice", "aws", "gcp", "snowflake"})
 
 
+def restore_advice(billing: dict) -> str:
+    """How a suspended marketplace buyer can restore service.
+
+    :param billing: The balance or the summary's credits tile.
+    :return: The advice, empty for other buyers and older summaries.
+    """
+    mode = billing.get("billingMode")
+    if not billing.get("subscriptionSuspended") or mode in (None, "invoice", "payg"):
+        return ""
+    return (
+        f"Your {BILLING.get(mode, 'marketplace')} subscription is suspended. "
+        "Restore the subscription to keep your agents running."
+    )
+
+
 def credits_lines(billing: dict) -> Lines:
     """What ``arena credits`` shows.
 
@@ -52,15 +67,16 @@ def credits_lines(billing: dict) -> Lines:
     billed_to = " ".join(filter(None, (name, f"<{email}>" if email else None)))
     billing_line = (
         "Billing",
-        BILLING[mode] + (f"; invoices to {billed_to}" if billed_to else ""),
+        BILLING.get(mode, mode) + (f"; invoices to {billed_to}" if billed_to else ""),
     )
-    if mode != "invoice" and billing.get("subscriptionSuspended"):
+    if advice := restore_advice(billing):
         return [
             ("Balance", money(billing["balanceUsd"])),
             billing_line,
             ("State", credit_state(billing)),
+            ("Subscription", advice),
         ]
-    if mode in INVOICED_MODES:
+    if mode in INVOICED_MODES or mode not in BILLING:
         return [billing_line]
     unused = "" if mode == "payg" else f" (not used: billed through {BILLING[mode]})"
     top_up = billing["autoTopUp"]

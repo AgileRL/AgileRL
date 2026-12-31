@@ -10,6 +10,12 @@ from collections.abc import Iterator
 
 import pytest
 
+from tests.test_cli_account_output import (
+    EXHAUSTED,
+    GRACE,
+    MARKETPLACES,
+    without_restore_advice,
+)
 from tests.test_cli_command_cleanup import FakeArena, serve
 
 MANAGED = "01M9GAHVHDQZVN1M3XCMH0259N"
@@ -254,6 +260,123 @@ def test_summary_credits_grace_shows_actual_serving_stops_at_and_exposes_it_in_j
         json.loads(as_json.stdout)["tiles"]["credits"]["servingStopsAt"]
         == "2026-12-22T10:25:41Z"
     )
+
+
+def summary_of(arena: FakeArena, **credit: object) -> list[str]:
+    """The tiles' lines once the credits tile has ``credit``."""
+    tile = {**SUMMARY["tiles"]["credits"], **credit}
+    lines = shown(arena, tiles={**SUMMARY["tiles"], "credits": tile})
+    return lines[: lines.index("")]
+
+
+TILES = [
+    "agents: 3 (2 serving, 1 draft)",
+    "training: 1",
+    "calls today: 8",
+    "spend this month: $0.56",
+]
+NO_RUNWAY = "runway: no credit spend in the last 7 days"
+
+
+@pytest.mark.parametrize(("mode", "marketplace"), MARKETPLACES)
+@pytest.mark.parametrize(
+    ("credit", "credits_line"),
+    [
+        ({}, "credits: $12.50"),
+        (EXHAUSTED, "credits: $0.00, out of credit"),
+        (
+            GRACE,
+            "credits: $0.00, out of credit since 2026-12-31 00:45, serving stops at 2026-12-31 01:45",
+        ),
+    ],
+    ids=["credit left", "exhausted", "grace"],
+)
+def test_a_suspended_buyer_is_told_which_subscription_to_restore(
+    arena: FakeArena,
+    credit: dict[str, object],
+    credits_line: str,
+    mode: str,
+    marketplace: str,
+) -> None:
+    """MKT39z, settled 31 December, point 1. Today's lines stay, and one is added."""
+    lines = summary_of(arena, billingMode=mode, subscriptionSuspended=True, **credit)
+
+    assert without_restore_advice(lines, marketplace) == [
+        *TILES,
+        credits_line,
+        NO_RUNWAY,
+    ]
+
+
+def test_a_suspended_buyer_on_a_marketplace_this_cli_does_not_know_is_told_to_restore(
+    arena: FakeArena,
+) -> None:
+    """MKT39z part 3 review, finding 1. An installed CLI meets marketplaces Arena adds later."""
+    lines = summary_of(
+        arena, billingMode="newcloud", subscriptionSuspended=True, **EXHAUSTED
+    )
+
+    assert without_restore_advice(lines, "marketplace") == [*TILES, *CREDIT]
+
+
+@pytest.mark.parametrize(("mode", "marketplace"), MARKETPLACES)
+def test_json_is_the_routes_reply_for_a_suspended_buyer(
+    arena: FakeArena, mode: str, marketplace: str
+) -> None:
+    """MKT39z, settled 31 December, point 1."""
+    tile = {
+        **SUMMARY["tiles"]["credits"],
+        **EXHAUSTED,
+        "billingMode": mode,
+        "subscriptionSuspended": True,
+    }
+    reply = {**SUMMARY, "tiles": {**SUMMARY["tiles"], "credits": tile}}
+    arena.routes[("GET", "agents/summary")] = reply
+
+    result = arena.cli("--json", "agent", "summary")
+
+    assert json.loads(result.stdout) == reply
+    assert marketplace not in result.stdout
+
+
+INVOICED = "runway: invoiced (not paid from credits)"
+CREDIT = ["credits: $0.00, out of credit", NO_RUNWAY]
+
+
+@pytest.mark.parametrize(
+    ("credit", "lines"),
+    [
+        ({}, CREDIT),
+        ({"billingMode": "payg", "subscriptionSuspended": False}, CREDIT),
+        ({"billingMode": "azure", "subscriptionSuspended": False}, CREDIT),
+        *(
+            (
+                {"billingMode": mode, "subscriptionSuspended": False, "invoiced": True},
+                [INVOICED],
+            )
+            for mode in ("aws", "gcp", "snowflake", "invoice")
+        ),
+        (
+            {"billingMode": "invoice", "subscriptionSuspended": True, "invoiced": True},
+            [INVOICED],
+        ),
+    ],
+    ids=[
+        "older API",
+        "prepaid",
+        "azure",
+        "aws",
+        "gcp",
+        "snowflake",
+        "invoice",
+        "contract beside a suspension",
+    ],
+)
+def test_the_summary_of_any_other_buyer_stays_as_it_is(
+    arena: FakeArena, credit: dict[str, object], lines: list[str]
+) -> None:
+    """MKT39z, settled 31 December, point 1. Once its subscription is cancelled a buyer is ``payg``."""
+    assert summary_of(arena, **{**EXHAUSTED, **credit}) == [*TILES, *lines]
 
 
 def test_calls_arena_has_not_counted_say_so(arena: FakeArena) -> None:
