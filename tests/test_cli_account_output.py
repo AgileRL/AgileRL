@@ -416,15 +416,7 @@ def test_credits_as_json_stay_arenas_reply_for_a_suspended_buyer(
         ("aws", ["billing: AWS Marketplace"]),
         ("gcp", ["billing: Google Cloud Marketplace"]),
         ("snowflake", ["billing: Snowflake Marketplace"]),
-        (
-            "azure",
-            [
-                "balance: $0.00 (not used: billed through Azure Marketplace)",
-                "billing: Azure Marketplace",
-                "auto top-up: off",
-                "state: out of credit",
-            ],
-        ),
+        ("azure", ["billing: Azure Marketplace"]),
     ],
 )
 def test_credits_of_any_other_buyer_stay_as_they_are(
@@ -451,6 +443,22 @@ def test_credits_offer_a_suspended_marketplace_buyer_no_paid_credit(
     assert "paid credit" not in "\n".join(lines)
 
 
+@pytest.mark.parametrize("mode", ["aws", "gcp", "snowflake", "azure"])
+def test_credits_hide_the_signup_notice_from_an_active_marketplace_buyer(
+    arena: FakeArena, mode: str
+) -> None:
+    """AZ33. Its usage is invoiced, so signup credit pays for nothing."""
+    message = "Signup credit isn't available. You can add paid credit in Settings."
+    lines = credits_with(
+        arena,
+        billingMode=mode,
+        subscriptionSuspended=False,
+        signupCredit={"status": "declined", "message": message},
+    )
+
+    assert message not in "\n".join(lines)
+
+
 def test_credits_show_a_contract_with_a_suspended_subscription_only_billing(
     arena: FakeArena,
 ) -> None:
@@ -460,7 +468,7 @@ def test_credits_show_a_contract_with_a_suspended_subscription_only_billing(
     assert lines == ["billing: invoice"]
 
 
-@pytest.mark.parametrize("mode", ["aws", "gcp", "snowflake"])
+@pytest.mark.parametrize("mode", ["aws", "gcp", "snowflake", "azure"])
 def test_credits_show_an_active_marketplace_buyer_no_balance(
     arena: FakeArena, mode: str
 ) -> None:
@@ -468,14 +476,6 @@ def test_credits_show_an_active_marketplace_buyer_no_balance(
     lines = credits_with(arena, billingMode=mode, subscriptionSuspended=False)
 
     assert not any(line.startswith("balance:") for line in lines)
-
-
-def test_credits_keep_the_balance_for_azure(arena: FakeArena) -> None:
-    """MKT39h leaves Azure's credit display unchanged."""
-    assert credits_with(arena, billingMode="azure")[:2] == [
-        "balance: $100.00 (not used: billed through Azure Marketplace)",
-        "billing: Azure Marketplace",
-    ]
 
 
 @pytest.mark.parametrize(

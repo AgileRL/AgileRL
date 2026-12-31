@@ -38,9 +38,6 @@ USES = {
 }
 
 
-INVOICED_MODES = frozenset({"invoice", "aws", "gcp", "snowflake"})
-
-
 def restore_advice(billing: dict) -> str:
     """How a suspended marketplace buyer can restore service.
 
@@ -76,9 +73,8 @@ def credits_lines(billing: dict) -> Lines:
             ("State", credit_state(billing)),
             ("Subscription", advice),
         ]
-    if mode in INVOICED_MODES or mode not in BILLING:
+    if mode != "payg":
         return [billing_line]
-    unused = "" if mode == "payg" else f" (not used: billed through {BILLING[mode]})"
     top_up = billing["autoTopUp"]
     if top_up["enabled"]:
         auto = f"{money(top_up['amountUsd'])} when the balance falls below {money(top_up['thresholdUsd'])}"
@@ -86,7 +82,7 @@ def credits_lines(billing: dict) -> Lines:
         reason = top_up["disabledReason"]
         auto = f"off ({reason})" if reason else "off"
     return [
-        ("Balance", money(billing["balanceUsd"]) + unused),
+        ("Balance", money(billing["balanceUsd"])),
         billing_line,
         ("Auto top-up", auto),
         ("State", credit_state(billing)),

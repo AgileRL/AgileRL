@@ -348,13 +348,12 @@ CREDIT = ["credits: $0.00, out of credit", NO_RUNWAY]
     [
         ({}, CREDIT),
         ({"billingMode": "payg", "subscriptionSuspended": False}, CREDIT),
-        ({"billingMode": "azure", "subscriptionSuspended": False}, CREDIT),
         *(
             (
                 {"billingMode": mode, "subscriptionSuspended": False, "invoiced": True},
                 [INVOICED],
             )
-            for mode in ("aws", "gcp", "snowflake", "invoice")
+            for mode in ("aws", "gcp", "snowflake", "azure", "invoice")
         ),
         (
             {"billingMode": "invoice", "subscriptionSuspended": True, "invoiced": True},
@@ -364,10 +363,10 @@ CREDIT = ["credits: $0.00, out of credit", NO_RUNWAY]
     ids=[
         "older API",
         "prepaid",
-        "azure",
         "aws",
         "gcp",
         "snowflake",
+        "azure",
         "invoice",
         "contract beside a suspension",
     ],
