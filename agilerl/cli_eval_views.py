@@ -128,6 +128,7 @@ def eval_lines(view: dict, line: dict) -> Lines:
     return [
         ("Status", with_reason(view["phase"], view["message"])),
         ("Score", interval(result.get("score"))),
+        *(score_split(summary) if summary else []),
         ("Note", answer_key_note(line)),
         *(rows_scored(summary) if summary else []),
         comparison_line(source),
@@ -137,6 +138,46 @@ def eval_lines(view: dict, line: dict) -> Lines:
         ("Created", moment(view["createdAt"])),
         ("ID", view["id"]),
     ]
+
+
+def hidden_rows(summary: dict) -> int:
+    """How many rows an eval hid, errored ones included.
+
+    :param summary: Arena's ``EvalSummary``.
+    :return: The count, 0 for an eval that hides none.
+    """
+    hidden = summary.get("hidden")
+    return hidden["conversations"] + hidden["errored"] if hidden else 0
+
+
+def score_split(summary: dict) -> Lines:
+    """The scores of the rows people can read and of the hidden ones.
+
+    :param summary: Arena's ``EvalSummary``.
+    :return: One line, or none for an eval that hides no rows.
+    """
+    visible, hidden = summary.get("visible"), summary.get("hidden")
+    if visible is None or hidden is None:
+        return []
+    read = rows_score(visible, "rows you can read")
+    unread = (
+        rows_score(hidden, "hidden rows")
+        if hidden_rows(summary)
+        else "no rows were hidden"
+    )
+    return [("Score split", f"{read}, {unread}")]
+
+
+def rows_score(rows: dict, kind: str) -> str:
+    """The score of an eval's visible or hidden rows, in words.
+
+    :param rows: Arena's ``EvalRowsScore``.
+    :param kind: What to call the rows.
+    :return: The score and its row count, or that none could be scored.
+    """
+    if rows["score"] is None:
+        return f"none of the {count(rows['errored'])} {kind} could be scored"
+    return f"{interval(rows['score'])} on {count(rows['conversations'])} {kind}"
 
 
 CHECK_COLUMNS: Columns = {

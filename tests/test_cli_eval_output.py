@@ -1,7 +1,7 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
-"""What ``agent eval``, ``eval-runs`` and ``eval-suites resolve`` print (docs/design/af14-760-cli-output.md, "MR 3 in detail", Evals; docs/design/af7-33-eval-run-answers.md, promise 12)."""
+"""What ``agent eval``, ``eval-runs`` and ``eval-suites resolve`` print (docs/design/af14-760-cli-output.md, "MR 3 in detail", Evals; docs/design/af7-33-eval-run-answers.md, promise 12; docs/design/af7-54-hidden-test-rows.md)."""
 
 from __future__ import annotations
 
@@ -612,6 +612,99 @@ def test_an_eval_prints_its_score_judge_and_costs_with_its_run_id_last(
     ]
 
 
+# Hidden rows (docs/design/af7-54-hidden-test-rows.md, "What people see")
+
+VISIBLE_ROWS = {
+    "score": {"point": "0.8200", "lower": "0.7600", "upper": "0.8800"},
+    "conversations": 140,
+    "errored": 0,
+}
+HIDDEN_ROWS = {
+    "score": {"point": "0.7400", "lower": "0.6300", "upper": "0.8500"},
+    "conversations": 60,
+    "errored": 3,
+}
+NO_ROWS = {"score": None, "conversations": 0, "errored": 0}
+
+
+def hiding(hidden: dict[str, Any]) -> dict[str, Any]:
+    """The result and report of an eval of 140 visible rows and ``hidden`` ones, 0.80 over all."""
+    score = {"point": "0.7960", "lower": "0.7400", "upper": "0.8500"}
+    scored = 140 + hidden["conversations"]
+    summary = {
+        **EVAL_REPORT["summary"],
+        "score": score,
+        "conversations": scored,
+        "errored": hidden["errored"],
+        "heldOut": scored + hidden["errored"],
+        "visible": VISIBLE_ROWS,
+        "hidden": hidden,
+    }
+    return {
+        "result": {**EVAL_RESULT, "score": score, "judged": scored},
+        "report": {**EVAL_REPORT, "summary": summary},
+    }
+
+
+def test_an_eval_that_hides_rows_gains_one_line_with_both_scores(
+    arena: FakeArena,
+) -> None:
+    lines = show_eval(arena, **hiding(HIDDEN_ROWS))
+
+    both = (
+        "score split: 0.82 (0.76 to 0.88) on 140 rows you can read, "
+        "0.74 (0.63 to 0.85) on 60 hidden rows"
+    )
+    assert both in lines
+    assert [line for line in lines if line != both] == [
+        "status: Succeeded",
+        "score: 0.80 (0.74 to 0.85)",
+        "rows scored: 200",
+        "rows failed: 3",
+        "judge: zai-org/GLM-5.3-Flash",
+        "time to first token: p50 336 ms, p95 480 ms",
+        "model cost: $1.23",
+        "system prompt: support:v4",
+        "created: 2026-12-17 07:19",
+        f"id: {EVAL_RUN}",
+    ]
+
+
+def test_an_eval_whose_hidden_rows_all_failed_says_none_could_be_scored(
+    arena: FakeArena,
+) -> None:
+    hidden = {"score": None, "conversations": 0, "errored": 60}
+
+    lines = show_eval(arena, **hiding(hidden))
+
+    assert (
+        "score split: 0.82 (0.76 to 0.88) on 140 rows you can read, "
+        "none of the 60 hidden rows could be scored" in lines
+    )
+
+
+def test_an_eval_whose_share_left_no_hidden_row_says_no_rows_were_hidden(
+    arena: FakeArena,
+) -> None:
+    lines = show_eval(arena, **hiding(NO_ROWS))
+
+    assert (
+        "score split: 0.82 (0.76 to 0.88) on 140 rows you can read, "
+        "no rows were hidden" in lines
+    )
+
+
+def test_json_of_an_eval_that_hides_rows_is_arenas_reply(arena: FakeArena) -> None:
+    view = {**EVAL_RUN_VIEW, **hiding(HIDDEN_ROWS)}
+    arena.routes[("GET", EVAL_RUN_ROUTE)] = view
+
+    result = arena.agent(*SHOW_EVAL, json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == view
+    assert result.stderr == ""
+
+
 def test_an_eval_leaves_out_a_time_and_a_cost_arena_did_not_measure(
     arena: FakeArena,
 ) -> None:
@@ -968,6 +1061,23 @@ def test_an_eval_prints_each_checks_pass_rate_in_the_rubrics_order(
         "Check\tPass rate\tPassed\tFailed\tDidn't apply\tNot answered",
         "polite\t0.89 (0.57 to 0.98)\t8\t1\t1\t2",
         "cites_source\t0.40 (0.17 to 0.69)\t4\t6\t0\t0",
+    ]
+
+
+def test_the_checks_of_an_eval_that_hides_rows_say_they_cover_the_rows_you_can_read(
+    arena: FakeArena,
+) -> None:
+    never = check_rate("polite", 0, 0, notApplicable=140)
+    scored = hiding(HIDDEN_ROWS)
+    scored["report"]["summary"]["checks"] = [never]
+
+    lines = show_eval(arena, **scored)
+
+    after = [line for line in lines[lines.index(f"id: {EVAL_RUN}") + 1 :] if line]
+    assert after == [
+        "Checks cover the rows you can read.",
+        "Check\tPass rate\tPassed\tFailed\tDidn't apply\tNot answered",
+        "polite\t\t0\t0\t140\t0",
     ]
 
 

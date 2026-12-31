@@ -41,6 +41,7 @@ from agilerl.cli_eval_views import (
     answer_lines,
     eval_lines,
     eval_run_lines,
+    hidden_rows,
     left_out,
     quote_rows,
     sent_prompt,
@@ -50,7 +51,7 @@ from agilerl.cli_eval_views import (
 from agilerl.cli_run_views import training_rows
 from agilerl.client import ArenaClient
 from agilerl.exceptions import ArenaConfigError, ArenaNotFoundError
-from agilerl.formatting import money
+from agilerl.formatting import count, money
 from agilerl.output import (
     Columns,
     Lines,
@@ -473,6 +474,8 @@ def eval_runs_show(
     checks = summary.get("checks")
     if checks:
         click.echo()
+        if summary.get("hidden"):
+            click.echo("Checks cover the rows you can read.")
         emit_rows(shown, checks, CHECK_COLUMNS)
     warning = (shown["result"] or {}).get("warning")
     if warning:
@@ -516,7 +519,7 @@ def eval_runs_answers(
     cursor: str | None,
     page_size: int | None,
 ) -> None:
-    """Show every row an eval scored, lowest score first, with the checks it failed. Rows with no score come last, with their error."""
+    """Show every row an eval scored, lowest score first, with the checks it failed. Rows with no score come last, with their error. Hidden rows aren't listed."""
     with arena(settings) as client:
         run = client.request("GET", agent_path(agent, "eval-suite-runs", eval_run_id))
         eval_run = named_eval(run, eval_name)["evalRunId"]
@@ -531,7 +534,13 @@ def eval_runs_answers(
                 "pageSize": page_size,
             },
         )
-    emit_answers(page)
+        emit_answers(page)
+        if json_output_enabled():
+            return
+        shown = client.request("GET", agent_path(agent, "eval-runs", eval_run))
+    hidden = hidden_rows(shown["report"]["summary"]) if shown["report"] else 0
+    if hidden:
+        click.echo(f"{count(hidden)} hidden rows aren't listed.")
 
 
 def named_eval(run: dict, name: str) -> dict:

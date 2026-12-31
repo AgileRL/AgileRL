@@ -1,7 +1,7 @@
 # Copyright 2026 AgileRL
 # SPDX-License-Identifier: Apache-2.0
 
-"""What ``agent eval-runs answers`` asks for and prints (docs/design/af7-33-eval-run-answers.md, "CLI"; promises 5 and 11)."""
+"""What ``agent eval-runs answers`` asks for and prints (docs/design/af7-33-eval-run-answers.md, "CLI"; promises 5 and 11; docs/design/af7-54-hidden-test-rows.md, "What people see")."""
 
 from __future__ import annotations
 
@@ -16,7 +16,9 @@ from tests.arena_views import (
     AGENT,
     EVAL_ANSWER,
     EVAL_ANSWERS,
+    EVAL_REPORT,
     EVAL_RUN,
+    EVAL_RUN_VIEW,
     SUITE_EVAL,
     SUITE_RUN,
     SUITE_RUN_VIEW,
@@ -24,7 +26,8 @@ from tests.arena_views import (
 from tests.test_cli_command_cleanup import ROOT, FakeArena, serve
 
 SUITE_RUN_ROUTE = f"{ROOT}/eval-suite-runs/{SUITE_RUN}"
-ANSWERS_ROUTE = f"{ROOT}/eval-runs/{EVAL_RUN}/answers"
+EVAL_RUN_ROUTE = f"{ROOT}/eval-runs/{EVAL_RUN}"
+ANSWERS_ROUTE = f"{EVAL_RUN_ROUTE}/answers"
 ANSWERS = ("eval-runs", "answers", SUITE_RUN, "--eval", "triage-gold")
 LEFT_OUT = "Conversations are left out. Add --conversations to include them."
 FAILED_ROW: dict[str, Any] = {
@@ -44,6 +47,7 @@ def arena() -> Iterator[FakeArena]:
     fake = FakeArena()
     fake.routes |= {
         ("GET", SUITE_RUN_ROUTE): SUITE_RUN_VIEW,
+        ("GET", EVAL_RUN_ROUTE): EVAL_RUN_VIEW,
         ("GET", ANSWERS_ROUTE): EVAL_ANSWERS,
     }
     yield from serve(fake)
@@ -195,6 +199,69 @@ def test_both_outputs_say_once_that_conversations_are_left_out(
     assert [
         line for line in result.stderr.splitlines() if not line.startswith("agent: ")
     ] == [LEFT_OUT]
+
+
+# Hidden rows
+
+
+def serve_hidden(arena: FakeArena, conversations: int, errored: int) -> None:
+    """The eval run scored ``conversations`` of its hidden rows and failed on ``errored``."""
+    score = {"point": "0.7400", "lower": "0.6300", "upper": "0.8500"}
+    summary = {
+        **EVAL_REPORT["summary"],
+        "visible": {"score": score, "conversations": 140, "errored": 0},
+        "hidden": {
+            "score": score if conversations else None,
+            "conversations": conversations,
+            "errored": errored,
+        },
+    }
+    arena.routes[("GET", EVAL_RUN_ROUTE)] = {
+        **EVAL_RUN_VIEW,
+        "report": {**EVAL_REPORT, "summary": summary},
+    }
+
+
+def test_answers_end_with_how_many_hidden_rows_are_not_listed(
+    arena: FakeArena,
+) -> None:
+    serve_hidden(arena, conversations=57, errored=3)
+
+    result = arena.agent(*ANSWERS)
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[-1] == "60 hidden rows aren't listed."
+
+
+def test_answers_of_an_eval_that_hides_nothing_say_nothing_of_hidden_rows(
+    arena: FakeArena,
+) -> None:
+    result = arena.agent(*ANSWERS)
+
+    assert result.exit_code == 0, result.output
+    assert "hidden" not in result.output
+
+
+def test_answers_say_nothing_of_hidden_rows_when_the_share_left_none(
+    arena: FakeArena,
+) -> None:
+    serve_hidden(arena, conversations=0, errored=0)
+
+    result = arena.agent(*ANSWERS)
+
+    assert result.exit_code == 0, result.output
+    assert "hidden" not in result.output
+
+
+def test_json_of_an_eval_that_hides_rows_is_arenas_reply(
+    arena: FakeArena,
+) -> None:
+    serve_hidden(arena, conversations=57, errored=3)
+
+    result = arena.agent(*ANSWERS, json_output=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == EVAL_ANSWERS
 
 
 # --json
