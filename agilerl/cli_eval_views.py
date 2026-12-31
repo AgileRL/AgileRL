@@ -252,6 +252,22 @@ def rows_scored(summary: dict) -> Lines:
     ]
 
 
+def left_out(summary: dict) -> str | None:
+    """How many conversations an eval left out for their recorded prompt.
+
+    :param summary: Arena's ``EvalSummary``.
+    :return: The sentence, or ``None`` when it left out none.
+    """
+    # Absent when none was left out.
+    unknown = summary.get("promptUnknown")
+    if not unknown:
+        return None
+    return (
+        f"{count(unknown)} of {count(summary['heldOut'] + unknown)} conversations left out: "
+        "Arena can't tell which prompt they were recorded with"
+    )
+
+
 def run_cost(summary: dict) -> Lines:
     """An eval's judge, and how fast and at what cost the model answered.
 

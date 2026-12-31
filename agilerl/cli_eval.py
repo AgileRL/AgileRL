@@ -41,6 +41,7 @@ from agilerl.cli_eval_views import (
     answer_lines,
     eval_lines,
     eval_run_lines,
+    left_out,
     quote_rows,
     sent_prompt,
     suite_lines,
@@ -83,11 +84,13 @@ def eval_suite_resolve(settings: Settings, agent: str, reference: str) -> None:
 
 def prompt_line(line: dict[str, Any]) -> str | None:
     """What a quoted eval sends the model as its system prompt, as one line; ``None`` when Arena names no kind this CLI knows."""
-    prompt = line.get("prompt")
+    prompt = sent_prompt(line.get("prompt"))
     sent = {
-        "promptAndAnswer": sent_prompt(prompt),
+        "promptAndAnswer": prompt,
         "environment": "system prompt not used (environment)",
-        "traces": "rows sent as recorded (traces)",
+        "traces": prompt
+        if line.get("takesPrompt")
+        else "rows sent as recorded (traces)",
     }.get(line.get("sourceKind"))
     if sent is None:
         return None
@@ -145,7 +148,7 @@ def prompt_line(line: dict[str, Any]) -> str | None:
     "--prompt",
     default=None,
     metavar="NAME[:vN]|none",
-    help="System prompt for evals on prompt-and-answer datasets, or none. Default: the live deployment's prompt, or none if unset.",
+    help="System prompt for evals on prompt-and-answer datasets and live traffic, or none. Default: the live deployment's prompt, or none if unset; live traffic is sent as recorded.",
 )
 @yes_option
 @agent_command
@@ -463,7 +466,11 @@ def eval_runs_show(
     emit_lines(shown, lambda: eval_lines(shown, line))
     if json_output_enabled():
         return
-    checks = shown["report"] and shown["report"]["summary"].get("checks")
+    summary = shown["report"]["summary"] if shown["report"] else {}
+    unknown = left_out(summary)
+    if unknown:
+        print_text(unknown)
+    checks = summary.get("checks")
     if checks:
         click.echo()
         emit_rows(shown, checks, CHECK_COLUMNS)

@@ -1049,27 +1049,48 @@ def test_eval_prints_the_system_prompt_each_eval_sends(
 
 @pytest.mark.parametrize("live", [False, True], ids=["candidate", "live side"])
 @pytest.mark.parametrize(
-    ("kind", "prompt", "said"),
+    ("kind", "takes", "prompt", "said"),
     [
-        ("promptAndAnswer", "support:v3", "system prompt support:v3"),
-        ("promptAndAnswer", None, "no system prompt"),
-        ("environment", None, "system prompt not used (environment)"),
-        ("traces", None, "rows sent as recorded (traces)"),
+        ("promptAndAnswer", True, "support:v3", "system prompt support:v3"),
+        ("promptAndAnswer", True, None, "no system prompt"),
+        ("environment", False, None, "system prompt not used (environment)"),
+        ("traces", True, "support:v3", "system prompt support:v3"),
+        ("traces", True, None, "no system prompt"),
+        ("traces", False, None, "rows sent as recorded (traces)"),
+        ("traces", None, None, "rows sent as recorded (traces)"),
     ],
-    ids=["a prompt", "no prompt", "environment", "traces"],
+    ids=[
+        "a prompt",
+        "no prompt",
+        "environment",
+        "traces, a prompt",
+        "traces, no prompt",
+        "traces as recorded",
+        "traces from an older Arena",
+    ],
 )
 def test_eval_says_what_each_kind_of_eval_sends_and_marks_the_live_side(
-    fake_arena: FakeArena, kind: str, prompt: str | None, said: str, live: bool
+    fake_arena: FakeArena,
+    kind: str,
+    takes: bool | None,
+    prompt: str | None,
+    said: str,
+    live: bool,
 ) -> None:
-    """Promise 22: one line per eval, worded from its kind; the live side's ends with ``(live)``."""
+    """Promise 22, and S16 of docs/design/prompt-aware-evals.md: one line per eval, worded from its kind and whether it takes a prompt; the live side's ends with ``(live)``.
+
+    An older Arena sends no ``takesPrompt``, ``None`` here.
+    """
     checkout = {
         **QUOTE["evals"][0],
         "name": "checkout",
         "forComparison": live,
         "sourceKind": kind,
         "prompt": prompt,
-        "takesPrompt": kind == "promptAndAnswer",
+        "takesPrompt": takes,
     }
+    if takes is None:
+        del checkout["takesPrompt"]
     fake_arena.quote = {**QUOTE, "evals": [QUOTE["evals"][0], checkout]}
 
     result = run(fake_arena, "eval", "--version", MODEL, "--yes")

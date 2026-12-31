@@ -1276,7 +1276,7 @@ class EvalSuiteRuns:
         :param window: The hours, by when each conversation started, that its evals on traces datasets score; Arena's default otherwise.
         :param harness: The harness environment evals play, ``NAME`` or ``NAME@VERSION``; ``None`` plays none unless ``harness_config`` names one.
         :param harness_config: ``NAME``, ``NAME:vN`` or ``NAME:v0``.
-        :param prompt: The system prompt its evals on prompt-and-answer datasets send, ``NAME`` or ``NAME:vN``; ``"none"`` sends none, ``None`` is Arena's default.
+        :param prompt: The system prompt its evals on prompt-and-answer datasets and the agent's live traffic send, ``NAME`` or ``NAME:vN``; ``"none"`` sends none, ``None`` is Arena's default, which sends live traffic as recorded.
         :param base_model: A catalog model to score, by Hub id, in place of ``model_version_id``.
         :return: Each eval's line with the judge that scores it and that judge's prices, each scored model version's GPU price, and the total.
         """
@@ -1321,7 +1321,7 @@ class EvalSuiteRuns:
         :param window: The hours, by when each conversation started, that its evals on traces datasets score; Arena's default otherwise.
         :param harness: The harness environment evals play, ``NAME`` or ``NAME@VERSION``; ``None`` plays none unless ``harness_config`` names one.
         :param harness_config: ``NAME``, ``NAME:vN`` or ``NAME:v0``.
-        :param prompt: The system prompt its evals on prompt-and-answer datasets send, ``NAME`` or ``NAME:vN``; ``"none"`` sends none, ``None`` is Arena's default.
+        :param prompt: The system prompt its evals on prompt-and-answer datasets and the agent's live traffic send, ``NAME`` or ``NAME:vN``; ``"none"`` sends none, ``None`` is Arena's default, which sends live traffic as recorded.
         :param base_model: A catalog model to score, by Hub id, in place of ``model_version_id``; its score is saved under the agent's base version of it.
         :return: The new suite run.
         """

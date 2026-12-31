@@ -633,6 +633,23 @@ def test_an_eval_leaves_out_a_time_and_a_cost_arena_did_not_measure(
     ]
 
 
+def test_an_eval_says_how_many_conversations_were_left_out_for_their_prompt(
+    arena: FakeArena,
+) -> None:
+    """docs/design/prompt-aware-evals.md, S23: 188 held out and 12 left out are 200."""
+    summary = {
+        **EVAL_REPORT["summary"],
+        "conversations": 188,
+        "heldOut": 188,
+        "promptUnknown": 12,
+    }
+
+    assert (
+        "12 of 200 conversations left out: "
+        "Arena can't tell which prompt they were recorded with"
+    ) in show_eval(arena, report={**EVAL_REPORT, "summary": summary})
+
+
 def test_an_eval_prints_its_failed_rows_comparison_and_harness(
     arena: FakeArena,
 ) -> None:
