@@ -234,6 +234,45 @@ def test_classes_list_prints_hardware_and_the_id_other_commands_take(
     ]
 
 
+@pytest.mark.parametrize(
+    ("shape", "label"),
+    [
+        ("l4x1", "l4x1"),
+        ("l4x1-32c", "l4x1-32c"),
+        (None, "g6-8xlarge (not for training)"),
+    ],
+)
+@pytest.mark.parametrize("output", ["compact", "table"])
+def test_classes_list_labels_training_choices_without_changing_json(
+    arena: FakeArena, output: str, shape: str | None, label: str
+) -> None:
+    row = {
+        **CLASS_VIEW,
+        "name": "g6-8xlarge",
+        "slug": "pool-1",
+        "shape": shape,
+        "machine": {
+            "numCpus": 32,
+            "memoryBytes": 128 << 30,
+            "numGpus": 1,
+            "gpuType": "nvidia-l4",
+            "gpuMemoryGib": 24,
+        },
+    }
+    arena.routes[("GET", CLASSES)] = [row]
+    args = ("clusters", "classes", "list", CLUSTER)
+
+    raw = arena.cli("--json", *args)
+    assert raw.exit_code == 0, raw.output
+    assert json.loads(raw.stdout) == [row]
+
+    result = arena.cli("--output", output, *args)
+    assert result.exit_code == 0, result.output
+    _, line = result.stdout.splitlines()
+    separator = "\t" if output == "compact" else "  "
+    assert line.partition(separator)[0] == label
+
+
 def test_classes_suggested_prints_each_suggestion_alone_when_nothing_is_wrong(
     arena: FakeArena,
 ) -> None:

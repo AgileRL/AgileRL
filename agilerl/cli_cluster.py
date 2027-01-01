@@ -524,7 +524,18 @@ def classes_list(settings: Settings, cluster_id: str) -> None:
     """List a cluster's resource classes."""
     with arena(settings) as client:
         classes = client.request("GET", cluster_path(cluster_id, "resource-classes"))
-    emit_rows(classes, classes, {**CLUSTER_CLASS_COLUMNS, "ID": lambda cls: cls["id"]})
+    columns: Columns = {
+        **CLUSTER_CLASS_COLUMNS,
+        "Class": listed_class_label,
+        "ID": lambda cls: cls["id"],
+    }
+    emit_rows(classes, classes, columns)
+
+
+def listed_class_label(cls: dict) -> str:
+    """Older servers omit shape. A null shape marks a class that cannot train."""
+    shape = cls.get("shape", cls["name"])
+    return shape if shape is not None else f"{cls['name']} (not for training)"
 
 
 @classes_group.command("suggested")
