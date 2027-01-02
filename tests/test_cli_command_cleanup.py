@@ -1864,6 +1864,57 @@ def test_delete_prints_arenas_refusal_unchanged(
     assert text in " ".join(result.output.split())
 
 
+@pytest.mark.usefixtures("terminal")
+@pytest.mark.parametrize(
+    ("flags", "json_output"),
+    [((), False), (("--yes",), False), (("--yes",), True)],
+    ids=["confirmed", "yes", "json"],
+)
+def test_checkpoint_delete_refusal_preserves_the_reason_on_stderr(
+    arena: FakeArena, flags: tuple[str, ...], json_output: bool
+) -> None:
+    """AF14.156 P70. Even a confirmed delete can be refused."""
+    reason = (
+        "Deleting this checkpoint would also delete its model version. "
+        "Ask an owner or admin to delete step 50."
+    )
+    route = f"{ROOT}/training-runs/{RUN}/checkpoints/{CHECKPOINT}"
+    arena.routes[("DELETE", route)] = lambda _query: (
+        403,
+        {"error": "forbidden", "description": reason},
+    )
+
+    result = arena.agent(
+        "runs",
+        "checkpoints",
+        "delete",
+        RUN,
+        CHECKPOINT,
+        *flags,
+        json_output=json_output,
+        terminal_input=None if flags else "y\n",
+    )
+
+    assert result.exit_code == 1, result.output
+    assert reason in " ".join(result.stderr.split())
+    assert f"Deleted {CHECKPOINT}." not in result.output
+    assert '"deleted"' not in result.output
+    if flags:
+        assert result.stdout == ""
+
+
+def test_checkpoint_delete_json_reports_the_id_on_success(arena: FakeArena) -> None:
+    route = f"{ROOT}/training-runs/{RUN}/checkpoints/{CHECKPOINT}"
+    arena.routes[("DELETE", route)] = 204
+
+    result = arena.agent(
+        "runs", "checkpoints", "delete", RUN, CHECKPOINT, "--yes", json_output=True
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"deleted": CHECKPOINT}
+
+
 # Promise 15: a version is named the same way wherever the CLI names it.
 
 

@@ -27,6 +27,7 @@ from agilerl.exceptions import (
     ArenaRouteMissingError,
     ArenaValidationError,
 )
+from tests.arena_views import AGENT, CHECKPOINT, RUN
 
 PROXY_ERROR = json.dumps(
     {"error": {"message": "Out of credit.", "type": "insufficient_quota"}}
@@ -328,6 +329,33 @@ def use_transport(
         transport=httpx.MockTransport(handler),
     )
     old.close()
+
+
+CHECKPOINT_PATH = f"agents/{AGENT}/training-runs/{RUN}/checkpoints/{CHECKPOINT}"
+
+
+def test_checkpoint_delete_raises_with_the_permission_reason() -> None:
+    """AF14.156 P70. Preserve the server's explanation for SDK callers."""
+    reason = (
+        "Deleting this checkpoint would also delete its model version. "
+        "Ask an owner or admin to delete step 50."
+    )
+    reply = {"error": "forbidden", "description": reason}
+    with ArenaClient(api_key="test-key", base_url="https://arena.test") as client:
+        use_transport(client, lambda _: httpx.Response(403, json=reply))
+
+        with pytest.raises(ArenaPermissionError, match="owner or admin") as raised:
+            client.request("DELETE", CHECKPOINT_PATH)
+
+    assert raised.value.status_code == 403
+    assert raised.value.detail == reason
+
+
+def test_checkpoint_delete_returns_none_on_success() -> None:
+    with ArenaClient(api_key="test-key", base_url="https://arena.test") as client:
+        use_transport(client, lambda _: httpx.Response(204))
+
+        assert client.request("DELETE", CHECKPOINT_PATH) is None
 
 
 def capture_limits(client: ArenaClient) -> list[dict[str, float | None]]:
