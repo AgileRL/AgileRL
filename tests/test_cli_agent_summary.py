@@ -10,13 +10,18 @@ from collections.abc import Iterator
 
 import pytest
 
+from agilerl.client import ArenaClient
 from tests.test_cli_account_output import (
+    BALANCE,
     EXHAUSTED,
     GRACE,
     MARKETPLACES,
+    credits_with,
+    printed,
     without_restore_advice,
 )
 from tests.test_cli_command_cleanup import FakeArena, serve
+from tests.test_sdk import arena_answering
 
 MANAGED = "01M9GAHVHDQZVN1M3XCMH0259N"
 BYOC = "01M9GAHVHDQZVN1M3XCMH0259P"
@@ -253,6 +258,7 @@ def test_summary_credits_grace_shows_actual_serving_stops_at_and_exposes_it_in_j
     assert "2026-12-22 09:25" in credits_line
     assert "2026-12-22 10:25" in credits_line
     assert "24 hours" not in credits_line
+    assert "Usage until then is still charged." in "\n".join(lines)
 
     as_json = arena.cli("--json", "agent", "summary")
     assert as_json.exit_code == 0, as_json.output
@@ -430,3 +436,278 @@ def test_a_draft_with_a_run_in_progress_is_training(arena: FakeArena) -> None:
 
     [line] = [line for line in lines if "tpm-train-first" in line]
     assert line.split("\t")[1] == "Training"
+
+
+@pytest.mark.parametrize("kind", ["creditGrace", "creditSuspended"])
+def test_summary_explains_why_the_agent_needs_credit(
+    arena: FakeArena, kind: str
+) -> None:
+    grace = kind == "creditGrace"
+    deadline = "2026-12-23T10:25:41Z" if grace else None
+    item = {
+        **SUMMARY["attention"]["items"][0],
+        "agentName": "fixture-agent",
+        "kind": kind,
+        "servingStopsAt": deadline,
+    }
+    tile = {
+        **SUMMARY["tiles"]["credits"],
+        "balanceUsd": 0.0,
+        "creditState": "grace" if grace else "exhausted",
+        "outOfCreditSince": "2026-12-22T10:25:41Z" if grace else None,
+        "servingStopsAt": deadline,
+    }
+    lines = shown(
+        arena,
+        tiles={**SUMMARY["tiles"], "credits": tile},
+        attention={"items": [item], "hasMore": False},
+    )
+    [line] = [row for row in lines if "fixture-agent" in row]
+    assert kind not in line
+    assert "credit" in line.lower()
+    if grace:
+        assert "2026-12-23 10:25" in line
+    else:
+        assert "suspend" in line.lower() or "stop" in line.lower()
+        assert "Usage until then is still charged." not in "\n".join(lines)
+
+
+def test_pending_credits_and_agent_summary_use_the_servers_charging_sentence(
+    arena: FakeArena,
+) -> None:
+    charge = "Usage before this deadline still counts against your credits."
+    grace = {
+        **GRACE,
+        "billingMode": "gcp",
+        "subscriptionSuspended": False,
+        "graceCharge": charge,
+    }
+    item = {
+        **SUMMARY["attention"]["items"][0],
+        "agentName": "fixture-agent",
+        "kind": "creditGrace",
+        "servingStopsAt": GRACE["servingStopsAt"],
+        "graceCharge": charge,
+    }
+    tile = {**SUMMARY["tiles"]["credits"], **grace}
+    summary = shown(
+        arena,
+        tiles={**SUMMARY["tiles"], "credits": tile},
+        attention={"items": [item], "hasMore": False, "total": 1},
+    )
+    balance_lines = credits_with(arena, **grace)
+    for lines in (balance_lines, summary):
+        output = "\n".join(lines)
+        assert "2026-12-31 01:45" in output
+        assert charge in output
+        assert "Usage until then is still charged." not in output
+        assert "add credits" not in output.lower()
+
+
+def test_summary_counts_attention_items_beyond_the_first_twenty(
+    arena: FakeArena,
+) -> None:
+    items = [
+        {
+            **SUMMARY["attention"]["items"][0],
+            "agentId": f"01M9GAHVHDQZVN1M3XCMH025{n:02}",
+            "agentName": f"draft-{n:02}",
+        }
+        for n in range(20)
+    ]
+    lines = shown(arena, attention={"items": items, "hasMore": True, "total": 27})
+
+    assert len([line for line in lines if line.startswith("draft-")]) == 20
+    assert "and 7 more" in "\n".join(lines).lower()
+    assert arena.paths() == [("GET", "agents/summary")]
+
+
+def test_attention_reports_credit_suspension_before_the_deployment_stops(
+    arena: FakeArena,
+) -> None:
+    """Serving still describes the deployment when the grace deadline has just passed."""
+    item = {
+        "kind": "creditSuspended",
+        "resourceId": "01M9GAHVHDQZVN1M3XCMH0259Q",
+        "since": "2026-12-31T01:45:00Z",
+        "servingStopsAt": None,
+    }
+    agent = row(MANAGED, "tpm-managed", None)
+    agent["deployment"] = {
+        "id": item["resourceId"],
+        "phase": "Serving",
+        "reachable": True,
+        "suspendedBy": None,
+    }
+    agent["attention"] = [item]
+    attention = {**item, "agentId": MANAGED, "agentName": agent["name"]}
+    tile = {**SUMMARY["tiles"]["credits"], **EXHAUSTED}
+    lines = shown(
+        arena,
+        agents=agents(agent),
+        tiles={**SUMMARY["tiles"], "credits": tile},
+        attention={"items": [attention], "total": 1, "hasMore": False},
+    )
+
+    notices = lines[lines.index("Needs attention:") + 1 :]
+    [notice] = [line.lower() for line in notices if agent["name"] in line]
+    assert "credit" in notice
+    assert "suspend" in notice or "stop" in notice
+    assert "creditsuspended" not in notice
+    assert "serving stops at" not in "\n".join(lines).lower()
+    assert "Usage until then is still charged." not in "\n".join(lines)
+    assert arena.paths() == [("GET", "agents/summary")]
+
+
+PENDING = {
+    "message": "Usage still comes out of credits until the subscription is active.",
+    "action": "View billing",
+    "billingUrl": "/settings?tab=billing",
+}
+PENDING_CHARGE = "Usage before this deadline still counts against your credits."
+
+
+def pending_credits(during_grace: bool) -> dict:
+    return {
+        **(GRACE if during_grace else EXHAUSTED),
+        "billingMode": "gcp",
+        "subscriptionSuspended": False,
+        "pendingSubscription": PENDING,
+        **({"graceCharge": PENDING_CHARGE} if during_grace else {}),
+    }
+
+
+@pytest.mark.parametrize("during_grace", [True, False], ids=["grace", "stopped"])
+@pytest.mark.parametrize("command", ["credits", "summary"])
+def test_pending_subscription_is_not_invoiced_or_offered_a_purchase(
+    arena: FakeArena, during_grace: bool, command: str
+) -> None:
+    credit_fields = pending_credits(during_grace)
+    if command == "credits":
+        lines = credits_with(arena, **credit_fields)
+    else:
+        tile = {**SUMMARY["tiles"]["credits"], **credit_fields}
+        lines = shown(arena, tiles={**SUMMARY["tiles"], "credits": tile})
+    output = "\n".join(lines)
+    assert "add credits" not in output.lower()
+    assert "runway: invoiced" not in output.lower()
+    assert "Usage until then is still charged." not in output
+    if during_grace:
+        assert "2026-12-31 01:45" in output
+        assert PENDING_CHARGE in output
+    else:
+        assert "serving stops at" not in output.lower()
+        assert PENDING_CHARGE not in output
+    assert PENDING["message"] in output
+
+
+def pending_output(arena: FakeArena, command: str, fields: dict) -> str:
+    """Check the original reply separately from the human-readable notices."""
+    credit_fields = {"billingMode": "gcp", "subscriptionSuspended": False, **fields}
+    if command == "credits":
+        balance = {**BALANCE, **credit_fields}
+        output = "\n".join(credits_with(arena, **credit_fields))
+        assert json.loads("\n".join(printed(arena, "--json", "credits"))) == balance
+        with ArenaClient(base_url=arena.url, api_key="test") as client:
+            assert client.request("GET", "billing/balance") == balance
+        return output
+
+    tile = {**SUMMARY["tiles"]["credits"], **credit_fields}
+    tiles = {**SUMMARY["tiles"], "credits": tile}
+    output = "\n".join(shown(arena, tiles=tiles))
+
+    reply = {**SUMMARY, "tiles": tiles}
+    raw = arena.cli("--json", "agent", "summary")
+    assert raw.exit_code == 0, raw.output
+    assert json.loads(raw.stdout) == reply
+    assert arena_answering([], reply).agents.summary() == reply
+    return output
+
+
+@pytest.mark.parametrize("command", ["summary", "credits"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param(
+            {
+                "balanceUsd": 0,
+                "creditState": "never_funded",
+                "neverFundedReason": "no_grant",
+            },
+            id="unfunded",
+        ),
+        pytest.param({"balanceUsd": 25, "creditState": "ok"}, id="funded"),
+        pytest.param(
+            {"balanceUsd": 25, "creditState": "ok", "subscriptionSuspended": True},
+            id="pending-beside-suspended",
+        ),
+        pytest.param({**GRACE, "graceCharge": PENDING_CHARGE}, id="grace"),
+    ],
+)
+def test_pending_decline_shows_decision_support_and_usage_once(
+    arena: FakeArena, command: str, state: dict
+) -> None:
+    decision = "Signup credit isn't available."
+    support = "For help, contact support."
+    decline = {
+        "organizationId": "01J00000000000000000000001",
+        "status": "declined",
+        "message": f"{decision} {PENDING['message']} {support}",
+        "billingUrl": PENDING["billingUrl"],
+    }
+    fields = {**state, "pendingSubscription": PENDING, "signupCredit": decline}
+    output = pending_output(arena, command, fields)
+
+    if state["creditState"] == "grace":
+        assert output.count("serving stops at 2026-12-31 01:45") == 1
+        assert output.count(PENDING_CHARGE) == 1
+        assert "Usage until then is still charged." not in output
+    assert "add credits" not in output.lower()
+    assert "add paid credit" not in output.lower()
+    assert output.count(PENDING["message"]) == 1
+    assert output.count(decision) == 1
+    assert output.count(support) == 1
+
+
+@pytest.mark.parametrize("command", ["summary", "credits"])
+@pytest.mark.parametrize(
+    ("extra", "charge"),
+    [
+        pytest.param({}, "Usage until then is still charged.", id="neither"),
+        pytest.param(
+            {"pendingSubscription": PENDING},
+            "Usage until then is still charged.",
+            id="pending-only",
+        ),
+        pytest.param({"graceCharge": PENDING_CHARGE}, PENDING_CHARGE, id="charge-only"),
+    ],
+)
+def test_older_pending_replies_keep_the_deadline_and_charge(
+    arena: FakeArena, command: str, extra: dict, charge: str
+) -> None:
+    output = pending_output(arena, command, {**GRACE, **extra})
+
+    assert "add credits" not in output.lower()
+    assert "add paid credit" not in output.lower()
+    deadline = "serving stops at 2026-12-31 01:45"
+    assert (output.count(deadline), output.count(charge)) == (1, 1)
+
+
+def test_summary_sdk_and_cli_json_keep_the_pending_warning(arena: FakeArena) -> None:
+    item = {
+        **SUMMARY["attention"]["items"][0],
+        "kind": "creditGrace",
+        "servingStopsAt": GRACE["servingStopsAt"],
+        "graceCharge": PENDING_CHARGE,
+    }
+    tile = {**SUMMARY["tiles"]["credits"], **pending_credits(True)}
+    reply = {
+        **SUMMARY,
+        "tiles": {**SUMMARY["tiles"], "credits": tile},
+        "attention": {"items": [item], "hasMore": False, "total": 1},
+    }
+    assert arena_answering([], reply).agents.summary() == reply
+    arena.routes[("GET", "agents/summary")] = reply
+    result = arena.cli("--json", "agent", "summary")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == reply

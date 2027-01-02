@@ -60,6 +60,7 @@ class Deployment(TypedDict):
     servingMode: str
     servedBy: NotRequired[ServedBy]
     managedModel: NotRequired[str | None]
+    creditHoldMessage: NotRequired[str]
     phase: str
     compute: str
     replicas: NotRequired[Replicas | None]
@@ -386,6 +387,14 @@ class SignupCredit(TypedDict):
     billingUrl: str
 
 
+class PendingSubscription(TypedDict):
+    """Billing guidance while usage still draws on credits."""
+
+    message: str
+    action: str
+    billingUrl: str
+
+
 class CreditsTile(TypedDict):
     """Credit balance, runway and UTC serving deadline during grace."""
 
@@ -395,9 +404,11 @@ class CreditsTile(TypedDict):
     creditState: str
     outOfCreditSince: str | None
     servingStopsAt: str | None
+    graceCharge: NotRequired[str]
     neverFundedReason: str | None
     # Absent unless the caller's own sign-up credit is being checked or was declined.
     signupCredit: NotRequired[SignupCredit]
+    pendingSubscription: NotRequired[PendingSubscription]
     autoTopUp: dict[str, Any]
 
 

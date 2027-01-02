@@ -20,6 +20,7 @@ from agilerl.formatting import (
 )
 from agilerl.output import Columns, Lines
 
+GRACE_CHARGE = "Usage until then is still charged."
 PLANS = {"Enterprise": "Enterprise", "Payg": "Pay as you go"}
 BILLING = {
     "payg": "pay as you go",
@@ -38,12 +39,14 @@ USES = {
 }
 
 
-def restore_advice(billing: dict) -> str:
-    """How a suspended marketplace buyer can restore service.
+def subscription_advice(billing: dict) -> str:
+    """How a marketplace subscription affects credit usage.
 
     :param billing: The balance or the summary's credits tile.
     :return: The advice, empty for other buyers and older summaries.
     """
+    if pending := billing.get("pendingSubscription"):
+        return pending["message"]
     mode = billing.get("billingMode")
     if not billing.get("subscriptionSuspended") or mode in (None, "invoice", "payg"):
         return ""
@@ -51,6 +54,35 @@ def restore_advice(billing: dict) -> str:
         f"Your {BILLING.get(mode, 'marketplace')} subscription is suspended. "
         "Restore the subscription to keep your agents running."
     )
+
+
+def credit_advice(billing: dict, advice: str = "") -> str:
+    """Show charging advice only while the server reports a serving deadline."""
+    if billing.get("creditState") == "grace" and billing.get("servingStopsAt"):
+        charge = billing.get("graceCharge", GRACE_CHARGE)
+        return f"{charge} {advice}".rstrip()
+    return advice
+
+
+def credit_notices(billing: dict) -> Lines:
+    """Signup, subscription and grace notices for the balance and summary.
+
+    :param billing: The balance or the summary's credits tile.
+    :return: Notices that apply to the current billing state.
+    """
+    signup = (billing.get("signupCredit") or {}).get("message", "")
+    advice = subscription_advice(billing)
+    if billing.get("pendingSubscription") and advice in signup:
+        advice = ""
+    elif billing.get("billingMode") not in (None, "payg"):
+        # Older marketplace notices can offer paid credit.
+        signup = ""
+    lines: Lines = []
+    if signup:
+        lines.append(("Signup credit", signup))
+    if message := credit_advice(billing, advice):
+        lines.append(("Subscription" if advice else "Grace period", message))
+    return lines
 
 
 def credits_lines(billing: dict) -> Lines:
@@ -66,15 +98,16 @@ def credits_lines(billing: dict) -> Lines:
         "Billing",
         BILLING.get(mode, mode) + (f"; invoices to {billed_to}" if billed_to else ""),
     )
-    if advice := restore_advice(billing):
+    if mode != "payg":
+        notices = credit_notices(billing)
+        if mode == "invoice" or not notices:
+            return [billing_line]
         return [
             ("Balance", money(billing["balanceUsd"])),
             billing_line,
             ("State", credit_state(billing)),
-            ("Subscription", advice),
+            *notices,
         ]
-    if mode != "payg":
-        return [billing_line]
     top_up = billing["autoTopUp"]
     if top_up["enabled"]:
         auto = f"{money(top_up['amountUsd'])} when the balance falls below {money(top_up['thresholdUsd'])}"
@@ -86,6 +119,7 @@ def credits_lines(billing: dict) -> Lines:
         billing_line,
         ("Auto top-up", auto),
         ("State", credit_state(billing)),
+        ("Grace period", credit_advice(billing)),
         ("Signup credit", (billing.get("signupCredit") or {}).get("message", "")),
     ]
 

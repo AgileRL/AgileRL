@@ -168,6 +168,20 @@ class Settings:
     timeout: float | None
 
 
+def hide_summary_signup_credit(client: ArenaClient, tile: dict) -> bool:
+    """Let the shared credit formatter filter pending notices even during suspension.
+
+    :param client: The command's client.
+    :param tile: The summary's credits tile.
+    :return: Whether to omit the signup notice before formatting.
+    """
+    return (
+        not tile["invoiced"]
+        and not tile.get("pendingSubscription")
+        and hide_signup_credit(client, tile)
+    )
+
+
 def hide_signup_credit(client: ArenaClient, reply: dict) -> bool:
     """Check suspension only for a signup notice that would offer paid credit.
 

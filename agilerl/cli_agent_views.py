@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from agilerl.cli_views import credit_state, restore_advice
+from agilerl.cli_views import GRACE_CHARGE, credit_notices, credit_state
 from agilerl.formatting import (
     count,
     first_token,
@@ -18,6 +18,8 @@ from agilerl.formatting import (
 )
 from agilerl.output import Columns, Lines, cell
 
+CREDIT_HOLD = "Your deployment is waiting for credit. It starts automatically when credit is available."
+
 ATTENTION = {
     "evalReadyToPromote": "eval ready to promote",
     "trainingDataReady": "training data ready",
@@ -25,6 +27,8 @@ ATTENTION = {
     "draftWithoutModel": "nothing deployed",
     "deployFailed": "deploy failed",
     "deployStarting": "deploy starting",
+    "creditSuspended": "suspended for lack of credit, starts automatically when credit is available",
+    "creditGrace": "out of credit",
 }
 
 
@@ -56,8 +60,16 @@ def agent_lines(agent: dict, version: str | None) -> Lines:
     """
     deployment = agent["deployment"]
     state = agent_status(agent)
-    if deployment and deployment["unreachableReason"]:
+    if deployment and deployment.get("creditHoldMessage"):
+        state = deployment["creditHoldMessage"]
+    elif deployment and deployment["unreachableReason"]:
         state = with_reach(state, deployment)
+    elif agent["suspendedBy"] == "credits" and agent["deploymentPhase"] in (
+        "Pending",
+        "Provisioning",
+        "Starting",
+    ):
+        state = CREDIT_HOLD
     elif agent["suspendedBy"] == "credits":
         state = f"{state}, out of credit"
     saves = "no"
@@ -157,11 +169,8 @@ def tiles_lines(tiles: dict) -> Lines:
     ]
     if not balance["invoiced"]:
         rows.append(("Credits", ", ".join(credit)))
-        rows.append(
-            ("Signup credit", (balance.get("signupCredit") or {}).get("message", ""))
-        )
+        rows.extend(credit_notices(balance))
     rows.append(("Runway", runway_text(balance)))
-    rows.append(("Subscription", restore_advice(balance)))
     return rows
 
 
@@ -184,6 +193,8 @@ def summary_status(row: dict) -> str:
     :param row: A row of the summary's ``agents``.
     :return: The words.
     """
+    if (row["deployment"] or {}).get("creditHoldMessage"):
+        return "Waiting for credit"
     if (row["deployment"] or {}).get("unreachableReason"):
         return f"{status(row['status'])}, not reachable"
     if row["status"] == "draft" and row["trainingRunsInProgress"] > 0:
@@ -209,9 +220,29 @@ SUMMARY_COLUMNS: Columns = {
     "Spend this month": lambda row: money(row["spendThisMonthUsd"]),
     "Last active": lambda row: moment(row["lastActiveAt"]),
 }
+
+
+def attention_overflow(attention: dict) -> str:
+    """Older servers flag overflow without giving a total."""
+    if (total := attention.get("total")) is None:
+        return "More items need attention than shown."
+    return f"and {total - len(attention['items'])} more"
+
+
+def attention_text(item: dict) -> str:
+    """Why this agent needs attention, including any serving deadline."""
+    kind = item["kind"]
+    if kind == "creditWaiting":
+        return item.get("creditHoldMessage") or CREDIT_HOLD
+    if kind == "creditGrace" and (deadline := item.get("servingStopsAt")):
+        charge = item.get("graceCharge", GRACE_CHARGE)
+        return f"out of credit, serving stops at {moment(deadline)}. {charge}"
+    return ATTENTION.get(kind, kind)
+
+
 ATTENTION_COLUMNS: Columns = {
     "Agent": lambda item: item["agentName"],
-    "What": lambda item: ATTENTION.get(item["kind"], item["kind"]),
+    "What": attention_text,
     "Since": lambda item: moment(item["since"]),
 }
 

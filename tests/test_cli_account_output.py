@@ -365,6 +365,21 @@ def test_credits_tell_a_suspended_buyer_which_subscription_to_restore(
     ]
 
 
+def test_credits_warn_while_a_marketplace_subscription_is_pending(
+    arena: FakeArena,
+) -> None:
+    lines = credits_with(
+        arena,
+        billingMode="gcp",
+        subscriptionSuspended=False,
+        graceCharge="Usage until then is still charged.",
+        **GRACE,
+    )
+    output = "\n".join(lines)
+    assert "2026-12-31 01:45" in output
+    assert "Usage until then is still charged." in output
+
+
 def test_credits_on_a_marketplace_this_cli_does_not_know(arena: FakeArena) -> None:
     """MKT39z part 3 review, finding 1. An installed CLI meets marketplaces Arena adds later."""
     suspended = credits_with(
@@ -526,15 +541,15 @@ def test_credits_show_a_state_that_is_not_ok(
 def test_credits_grace_shows_actual_serving_stops_at_instead_of_fixed_24_hours(
     arena: FakeArena, stops_at: str, shown_stop: str
 ) -> None:
-    state = credits_with(
+    lines = credits_with(
         arena,
         balanceUsd=0.0,
         creditState="grace",
         outOfCreditSince="2026-12-22T09:25:41Z",
         servingStopsAt=stops_at,
-    )[-1]
-
-    assert state.startswith("state: ")
+    )
+    [state] = [line for line in lines if line.startswith("state: ")]
+    assert "Usage until then is still charged." in "\n".join(lines)
     assert "2026-12-22 09:25" in state
     assert shown_stop in state
     assert "24 hours" not in state
@@ -542,6 +557,9 @@ def test_credits_grace_shows_actual_serving_stops_at_instead_of_fixed_24_hours(
     as_json = arena.cli("--json", "credits")
     assert as_json.exit_code == 0, as_json.output
     assert json.loads(as_json.stdout)["servingStopsAt"] == stops_at
+    assert "Usage until then is still charged." not in "\n".join(
+        credits_with(arena, balanceUsd=0.0, creditState="exhausted")
+    )
 
 
 @pytest.mark.parametrize(
